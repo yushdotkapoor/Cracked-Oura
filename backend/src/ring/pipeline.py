@@ -879,10 +879,11 @@ class _Run:
             c.execute(
                 f"UPDATE ring_decode_state SET last_batch_pk = ?, decoder_version = ?, fail_count = 0, "
                 f"next_try_at_ms = NULL, last_run_at_ms = ?, last_ok_at_ms = ?, last_error = ?, lock_stops = 0, "
-                f"zone_data_version = ?, {counters}, "
+                f"zone_data_version = ?, dropped_anchors = ?, {counters}, "
                 f"redecode_from_ms = CASE WHEN redecode_requests = ? THEN NULL ELSE redecode_from_ms END "
                 f"WHERE ring_id = ?",
                 (self.B, layouts.DECODER_VERSION, now, now, last_error, self.zone_version,
+                 sum(state == "dropped" for state, _ in self.t_new.placed.values()),
                  *[self.counters[name] for name in _COUNTERS], self.N0, self.ring_id))
             c.execute("UPDATE ring_decode_state SET pending = (EXISTS (SELECT 1 FROM ring_upload_batch "
                       "WHERE ring_id = ? AND id > ?) OR redecode_from_ms IS NOT NULL) WHERE ring_id = ?",

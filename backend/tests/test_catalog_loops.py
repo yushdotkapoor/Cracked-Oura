@@ -1,6 +1,6 @@
 """
 The catalogue-loop guard (own scores): no code outside metric_catalog.py may load the whole CATALOG, so the own
-ids (metric_catalog's `own=True` entries) never reach a picker, a correlation or the advisor's metric list.
+ids (metric_catalog's `own=True` entries) never reach a catalogue-wide list, a baseline or a summary.
 Catalogue-wide loops use SHARED. Allowed: CATALOG[mid], CATALOG.get(mid) and `mid in CATALOG` / `not in`.
 """
 

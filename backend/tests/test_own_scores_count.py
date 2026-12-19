@@ -1,6 +1,7 @@
 """
 WP-OS0 (backend/src/devtools/own_scores_count.py and .sql): on a planted database it prints counts, tags,
-upload days and interval bins only, with hand-counted values, and leaves the database file unchanged.
+upload days, interval and jitter bins and in/out-of-night counts only,
+with hand-counted values, and leaves the database file unchanged.
 """
 
 import hashlib
@@ -13,6 +14,8 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine
+from test_ring_pipeline import Ring, anchors_every, bedtime, ms, wrec
+from test_ring_pipeline import env as pipeline_env  # noqa: F401 (a fixture)
 
 from backend.src.devtools import own_scores_count
 from backend.src.models import Base
@@ -83,7 +86,7 @@ def _run(data_dir: Path) -> subprocess.CompletedProcess:
 
 
 def _tables(stdout: str) -> list:
-    """The three printed tables, each a list of tuples, header first."""
+    """The five printed tables, each a list of tuples, header first."""
     blocks = [b for b in stdout.strip("\n").split("\n\n")]
     return [[tuple(line.split("\t")) for line in block.splitlines()] for block in blocks]
 
@@ -95,7 +98,9 @@ def test_hand_counted_output_and_unchanged_file(planted):
     assert (done.returncode, done.stderr) == (0, "")
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before
     assert sorted(os.listdir(planted)) == ["oura_database.db"]
-    presence, cadence, nights = _tables(done.stdout)
+    presence, cadence, nights, jitter, places = _tables(done.stdout)
+    assert places == [("tag", "place", "records", "nights_with", "ring_nights")] + [
+        (tag, place, "0", "0", "0") for tag in ("0x60", "0x72") for place in ("in a night", "outside", "undated")]
     assert presence == [
         ("tag", "status", "upload_day", "records"),
         ("0x41", "stored only", "2025-12-06", "1"), ("0x41", "stored only", "2025-12-07", "1"),
@@ -115,13 +120,18 @@ def test_hand_counted_output_and_unchanged_file(planted):
         ("0x6c", ">600", "2"),
     ]
     assert nights == [("ring_nights", "null_tst_nights"), ("3", "1")]
+    # 199 exact pairs in part 1; 99 + 79 pairs that alternate 30 s +-600 ms in the jittered parts.
+    assert jitter == [("tag", "jitter_ms", "pairs"), ("0x47", "0", "199"), ("0x47", "1-10", "0"),
+                      ("0x47", "11-100", "0"), ("0x47", "101-300", "0"), ("0x47", "301-1000", "178"),
+                      ("0x47", "1001-5000", "0")]
 
 
 def test_output_holds_only_counts_bins_tags_and_days(planted):
     out = _run(planted).stdout
     assert "SNH" not in out and "PLANTED" not in out
     cell = re.compile(r"0x[0-9a-f]{2}|decoded|decoded \(0x24 only\)|stored only|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]+"
-                      r"|<=0|>600|other|tag|status|upload_day|records|interval_s|pairs|ring_nights|null_tst_nights")
+                      r"|<=0|>600|other|tag|status|upload_day|records|interval_s|pairs|ring_nights|null_tst_nights"
+                      r"|jitter_ms|1-10|11-100|101-300|301-1000|1001-5000|place|in a night|outside|undated|nights_with")
     for line in out.splitlines():
         for value in filter(None, line.split("\t")):
             assert cell.fullmatch(value), value
@@ -160,6 +170,11 @@ def test_a_missing_database_prints_only_the_class_name(tmp_path):
     ("interval_s", ["<=0", ">600", "other", "0", "10", "90", "100", "590", "600"],
      ["5", "05", "605", "610", "700", "1000", "-10", "<0", ">60"]),
     ("tag", ["0x00", "0xff"], ["0xFF", "0x1", "43"]),
+    ("place", ["in a night", "outside", "undated"], ["Undated", "", "inside", "in a night ", "Outside",
+                                                     "2025-12-06 23:00:00"]),
+    ("nights_with", ["0", "12"], ["", "-1", "1.5"]),
+    ("jitter_ms", ["0", "1-10", "11-100", "101-300", "301-1000", "1001-5000"],
+     ["", "1", "10", "0-10", "1001-5001", ">5000", "-5"]),
 ])
 def test_cell_allow_lists(column, good, bad):
     pattern = own_scores_count._ALLOWED[column]
@@ -234,3 +249,129 @@ def test_a_fresh_data_dir_is_not_created(tmp_path):
     done = _run(fresh)
     assert (done.returncode, done.stdout, done.stderr) == (1, "FileNotFoundError\n", "")
     assert not fresh.exists()
+
+
+# --- Statement 4: 0x47 per-record jitter ---
+
+def _jitter_db(tmp_path, deliveries: list) -> Path:
+    """One batch per (ring_id, tag, ring_ms list), delivered in list order."""
+    data = tmp_path / "jitter"
+    data.mkdir()
+    db = data / "oura_database.db"
+    engine = create_engine(f"sqlite:///{db}")
+    Base.metadata.create_all(engine)
+    engine.dispose()
+    conn = sqlite3.connect(db)
+    for pk, (ring, tag, times) in enumerate(deliveries, 1):
+        conn.execute(
+            "INSERT INTO ring_upload_batch (id, batch_id, device_id, ring_id, session_id, session_seq, final, "
+            "captured_at_ms, received_at_ms, record_count, new_count, max_ring_ms, body_sha256, cursor_start_ms, "
+            "cursor_end_ms, header) VALUES (?, ?, 'd', ?, 's', ?, 1, 0, ?, 1, 1, NULL, ?, 0, 0, '{}')",
+            (pk, f"b{pk}", ring, pk, DAY1_MS, "0" * 64))
+        for seq, ring_ms in enumerate(times):
+            conn.execute("INSERT INTO ring_record (ring_id, tag, ring_ms, body, ctl, flags, batch_pk, seq) "
+                         "VALUES (?, ?, ?, ?, 0, 0, ?, ?)", (ring, tag, ring_ms, bytes([pk]), pk, seq))
+    conn.commit()
+    conn.close()
+    return db
+
+
+def _times(intervals: list, start: int = 1_000_000) -> list:
+    out = [start]
+    for gap in intervals:
+        out.append(out[-1] + gap)
+    return out
+
+
+def _bins(db: Path) -> list:
+    """Statement 4's counts, in printed order."""
+    lines = own_scores_count.run(db)
+    start = lines.index("tag\tjitter_ms\tpairs") + 1
+    rows = [line.split("\t") for line in lines[start:lines.index("", start)]]
+    assert [r[:2] for r in rows] == [["0x47", b] for b in
+                                     ("0", "1-10", "11-100", "101-300", "301-1000", "1001-5000")]
+    return [int(r[2]) for r in rows]
+
+
+def test_jitter_bins_of_known_intervals_and_unchanged_file(tmp_path):
+    gaps = [30_000] + [30_000 + sign * d for d in (5, 50, 200, 700, 3000) for sign in (1, -1)]
+    db = _jitter_db(tmp_path, [(1, 0x47, _times(gaps + [31_000, 60_000])),
+                               (1, 0x46, _times([30_000] * 5))])  # another tag never counts
+    before = hashlib.sha256(db.read_bytes()).hexdigest()
+    done = _run(db.parent)
+    assert (done.returncode, done.stderr) == (0, "")
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == before
+    assert os.listdir(db.parent) == ["oura_database.db"]
+    assert _bins(db) == [1, 2, 2, 2, 3, 2]  # 31 s is in 301-1000; 60 s is outside the window
+
+
+@pytest.mark.parametrize("sign", [1, -1])
+def test_jitter_bin_edges(tmp_path, sign):
+    distances = (1, 10, 11, 100, 101, 300, 301, 1000, 1001, 5000, 5001)
+    db = _jitter_db(tmp_path, [(1, 0x47, _times([30_000 + sign * d for d in distances]))])
+    assert _bins(db) == [0, 2, 2, 2, 2, 2]  # 5001 is outside
+
+
+def test_a_reboot_or_a_second_ring_makes_no_jitter_pair(tmp_path):
+    # Ring 1 reboots after 130 s. In ring_ms order 70 000 -> 100 000 would be a false 30-s pair, and so would
+    # ring 1's last record (70 000) -> ring 2's first (100 000).
+    db = _jitter_db(tmp_path, [(1, 0x47, [100_000, 130_000]), (1, 0x47, [400, 70_000]), (2, 0x47, [100_000])])
+    assert _bins(db) == [1, 0, 0, 0, 0, 0]
+
+
+def test_a_jitter_label_outside_the_allow_list_prints_only_the_class_name(tmp_path, monkeypatch, capsys):
+    from backend.src import paths
+
+    db = _jitter_db(tmp_path, [(1, 0x47, [0, 30_000])])
+    sql = tmp_path / "leak.sql"
+    sql.write_text("SELECT '0x47' AS tag, '30000' AS jitter_ms, 1 AS pairs;\n")
+    monkeypatch.setattr(own_scores_count, "SQL_PATH", sql)
+    monkeypatch.setattr(paths, "READ_ONLY", paths.READ_ONLY)
+    monkeypatch.setattr(paths, "get_user_data_dir", lambda: db.parent)
+    assert own_scores_count.main() == 1
+    assert capsys.readouterr() == ("ValueError\n", "")
+
+
+# --- Statement 5: 0x60 and 0x72 inside and outside ring nights ---
+
+def test_records_are_counted_inside_and_outside_ring_nights(pipeline_env):  # noqa: F811
+    """
+    Three nights of 23:00-07:00 New York time (04:00-12:00 UTC), dated and written by the real pipeline, plus a
+    1-hour nap. The third night has neither tag; the second has 0x60 only.
+    """
+    origin = ms(2025, 12, 1)
+    ring = Ring(ms(2025, 12, 1), tz="America/New_York")
+    hour = 3_600_000
+    starts = [ms(2025, 12, d, 4) for d in (3, 4, 5)]
+    records = anchors_every(origin, ms(2025, 12, 3), ms(2025, 12, 5, 14), step_ms=hour)
+    records += [bedtime(origin, start + 8 * hour + 60_000, start, start + 8 * hour) for start in starts]
+    nap = ms(2025, 12, 3, 18)
+    records.append(bedtime(origin, nap + hour + 60_000, nap, nap + hour))
+
+    def put(tag, *times):
+        records.extend(wrec(t - origin, tag, SECRET + bytes([i])) for i, t in enumerate(times))
+
+    first, second = starts[0], starts[1]
+    put(0x60, first, first + hour, first + 8 * hour - 1000, second + hour,  # in: both bounds' inner edges
+        first - 1000, first + 8 * hour, nap + 60_000, ms(2025, 12, 4, 2))   # out, out, the nap (in), out
+    put(0x72, first + 2 * hour, first + 7 * hour,  # 06:00 local, in; read as UTC it would be outside
+        ms(2025, 12, 3, 15), ms(2025, 12, 4, 16))
+    put(0x60, ms(2026, 1, 20))  # its clock puts it weeks after the batch arrived: the server cannot date it
+    ring.upload(records, received_ms=ms(2025, 12, 5, 15))
+    ring.run()
+    assert len(ring.sessions()) == 4
+
+    lines = own_scores_count.run(Path(own_scores_count.paths.get_user_data_dir()) / "oura_database.db")
+    at = lines.index("tag\tplace\trecords\tnights_with\tring_nights")
+    assert lines[at:] == [
+        "tag\tplace\trecords\tnights_with\tring_nights",
+        "0x60\tin a night\t5\t2\t3",
+        "0x60\toutside\t3\t2\t3",
+        "0x60\tundated\t1\t2\t3",
+        "0x72\tin a night\t2\t1\t3",
+        "0x72\toutside\t2\t1\t3",
+        "0x72\tundated\t0\t1\t3",
+        "",
+    ]
+    out = "\n".join(lines[at:])
+    assert "SNH" not in out and "PLANTED" not in out and "2025" not in out

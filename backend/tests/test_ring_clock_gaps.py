@@ -2,6 +2,8 @@
 The ring clock: cases the tests of test_ring_clock.py leave open (design v3 E1 rule 4 and the dating rules, as
 restated by amendment 3 C3-E1; C3-F2 step 2 b). Every number here is invented.
 """
+import pytest
+
 from backend.src.ring import clock
 from backend.src.ring.clock import Anchor, Change, Dated
 
@@ -23,9 +25,16 @@ def shape(table):
     return [(s.kind, [a.id for a in s.anchors]) for s in table.segments]
 
 
+@pytest.fixture
+def no_check(monkeypatch):
+    """The anchors of a test that uses this are inconsistent on purpose, to reach a rule that the PKG-8 check
+    (clock._inconsistent) would otherwise pre-empt by leaving a phone anchor out."""
+    monkeypatch.setattr(clock, "_inconsistent", lambda anchors: set())
+
+
 # --- Segment order (v3 E1 rule 4: by the unix_ms of the first anchor; ties: R before P, then first anchor id) -----
 
-def test_segments_with_the_same_first_unix_and_kind_are_ordered_by_first_anchor_id():
+def test_segments_with_the_same_first_unix_and_kind_are_ordered_by_first_anchor_id(no_check):
     # Two boots with one anchor at the same instant: rule 1 sorts by (unix_ms, ring_ms, id), so the anchor with the
     # lower ring_ms (id 2) opens the first segment it creates. Rule 4 orders by first anchor id: id 1 comes first.
     table = clock.build_segments([R(0, U0, 2), R(5 * HOUR, U0, 1)])
@@ -48,7 +57,7 @@ def test_segments_with_the_same_first_unix_are_ordered_by_their_first_anchors_id
                                   ("R", 6): ("kept", 1)}
 
 
-def test_segments_are_ordered_by_their_first_anchor_not_their_last():
+def test_segments_are_ordered_by_their_first_anchor_not_their_last(no_check):
     # A ring segment from U0 to U0 + 10 h, and a phone anchor 4 h late against it (not absorbed) at U0 + 5 h: the
     # ring segment starts first and ends last. Ordered by the first anchor it comes first.
     table = clock.build_segments([R(0, U0, 1), R(10 * HOUR, U0 + 10 * HOUR, 2), P(HOUR, U0 + 5 * HOUR, 7)])
@@ -61,7 +70,7 @@ def test_segments_are_ordered_by_their_first_anchor_not_their_last():
 
 # --- Rules 2 and 3 at a segment's own edges, with segments that overlap in time ------------------------------------
 
-def test_rule_2_does_not_apply_at_the_segments_own_hi():
+def test_rule_2_does_not_apply_at_the_segments_own_hi(no_check):
     """Rule 2 applies only when r > S.hi. A record at the ring_ms of S's last anchor is dated by S even when S's
     last anchor lies more than 30 minutes after the next segment's first anchor."""
     table = clock.build_segments([R(0, U0, 1), R(10 * HOUR, U0 + 10 * HOUR, 2), P(HOUR, U0 + 5 * HOUR, 7)])
@@ -79,7 +88,7 @@ def test_rule_2_does_not_apply_at_the_segments_own_hi():
     assert clock.date_record(table, hi + 1, U0 + 20 * HOUR, run) == Dated(U0 + 14 * HOUR + 1, 1, True, False)
 
 
-def test_rule_3_does_not_apply_at_the_segments_own_lo():
+def test_rule_3_does_not_apply_at_the_segments_own_lo(no_check):
     """Rule 3 applies only when r < S.lo. A record at the ring_ms of S's first anchor is dated by S even when S's
     first anchor lies more than 30 minutes before the previous segment's last anchor."""
     table = clock.build_segments([P(0, U0, 21), P(10 * HOUR, U0 + 10 * HOUR, 22),

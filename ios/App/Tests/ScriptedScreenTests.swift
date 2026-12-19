@@ -25,8 +25,10 @@ final class ScriptedScreenTests: XCTestCase {
 
         func show(_ next: AppNavigation) {
             if at.pane == .today, next.pane != .today { screens.today.disappeared() }
-            if at.pane == .ring, next.pane != .ring { screens.wizard.leave() }
-            if at.statusPath == [.server], next.statusPath.isEmpty { hostWhenPopped = screens.server.hosts.host }
+            // The wizard is on screen while the Ring tab shows it pushed.
+            func wizard(_ n: AppNavigation) -> Bool { n.pane == .ring && n.ringPath.last == .setup }
+            if wizard(at), !wizard(next) { screens.wizard.leave() }
+            if at.ringPath == [.server], next.ringPath.isEmpty { hostWhenPopped = screens.server.hosts.host }
             at = next
             history.append(next)
         }
@@ -101,19 +103,50 @@ final class ScriptedScreenTests: XCTestCase {
 
     func testStatusAndServer() async throws {
         try await play(.status) { shell in
-            XCTAssertEqual(shell.at.pane, .status)
-            XCTAssertEqual(shell.at.statusPath, [])
+            XCTAssertEqual(shell.at.pane, .ring)
+            XCTAssertEqual(shell.at.ringPath, [])
         }
         try await play(.server) { shell in
-            XCTAssertEqual(shell.at.statusPath, [.server])
+            XCTAssertEqual(shell.at.pane, .ring)
+            XCTAssertEqual(shell.at.ringPath, [.server])
             XCTAssertNil(shell.screens.server.hosts.host)
+        }
+    }
+
+    /// Sleep, Trends and the metric screen over the captured detail bodies. The test asks for what each view asks for.
+    func testTheDetailScreens() async throws {
+        try await play(.sleep) { shell in
+            XCTAssertEqual(shell.at.pane, .sleep)
+            let dashboard = shell.screens.today.dashboard
+            await dashboard.show([shell.at.night.path])
+            let night = try XCTUnwrap(dashboard.face(shell.at.night.path).night)
+            XCTAssertEqual(night.day.text, "2026-08-09")
+            let sleep = SleepFace(night)
+            XCTAssertEqual(sleep.title, "Sun, Aug 9, 2026")
+            XCTAssertTrue(sleep.previous != nil && sleep.next != nil, "both arrows")
+        }
+        try await play(.trends) { shell in
+            XCTAssertEqual(shell.at.pane, .trends)
+            let dashboard = shell.screens.today.dashboard, week = DashboardPath.week(end: shell.at.weekEnd)
+            await dashboard.show([week, .metrics])
+            let face = WeekFace(try XCTUnwrap(dashboard.face(week).week))
+            XCTAssertEqual(face.title, "Mon, Aug 3, 2026 – Sun, Aug 9, 2026")
+            XCTAssertTrue(face.previous != nil && face.next != nil, "both arrows")
+            XCTAssertEqual(try XCTUnwrap(dashboard.face(.metrics).metrics).groups.count, 6)
+        }
+        try await play(.metric) { shell in
+            XCTAssertEqual(shell.at.pane, .today)
+            XCTAssertEqual(shell.at.todayPath, [ScriptedScreen.metricRoute])
+            let dashboard = shell.screens.today.dashboard, path = MetricFace.path(ScriptedScreen.metricRoute, days: .thirty)
+            await dashboard.show([path])
+            XCTAssertEqual(try XCTUnwrap(dashboard.face(path).metric).label, "Sleep score")
         }
     }
 
     /// Popping Server leaves the host question open, and the pushed screen asks it again.
     func testTheHostQuestionSurvivesAPop() async throws {
         try await play(.hostAgain) { shell in
-            XCTAssertEqual(shell.history.map(\.statusPath), [[.server], [], [.server]])
+            XCTAssertEqual(shell.history.map(\.ringPath), [[.server], [], [.server]])
             XCTAssertEqual(shell.hostWhenPopped, ScriptedFakes.host)
             XCTAssertEqual(shell.screens.server.hosts.host, ScriptedFakes.host)
             XCTAssertTrue(shell.screens.server.hosts.answer(true), "it still takes the answer")
@@ -124,13 +157,16 @@ final class ScriptedScreenTests: XCTestCase {
     func testTheWizardsWaitingPage() async throws {
         try await play(.waiting) { shell in
             let wizard = shell.screens.wizard
+            XCTAssertEqual(shell.at.pane, .ring)
+            XCTAssertEqual(shell.at.ringPath, [.setup])
             await waitUntil("the waiting page") { wizard.page.kind == .waiting }
             XCTAssertEqual(wizard.page.text, PairingFlow.finishingSyncText)
         }
         try await play(.left) { shell in
             let wizard = shell.screens.wizard
             await waitUntil("the run's end") { wizard.page.kind == .stopped }
-            XCTAssertEqual(shell.history.map(\.pane), [.ring, .status, .ring])
+            XCTAssertEqual(shell.history.map(\.pane), [.ring, .trends, .ring])
+            XCTAssertEqual(shell.history.map(\.ringPath), [[.setup], [.setup], [.setup]], "the wizard stays pushed")
             XCTAssertEqual(wizard.page.step, .syncWait)
             XCTAssertEqual(wizard.page.text, PairingFlow.leftText)
             XCTAssertNotNil(wizard.page.button(.retry))

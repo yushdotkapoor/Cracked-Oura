@@ -4,7 +4,8 @@ deploy/update.sh end to end, on a scratch checkout (WP-UPD).
 Each test makes, under pytest's tmp_path: a bare "origin" repository; a clone of it standing in for the
 server's checkout, holding a copy of update.sh and a fake deploy/backup-data.sh, with its deployed commit
 recorded; a scratch data directory with a small database (the ring_decode_state columns the schema query
-checks, and schema_meta); and a bin directory first on PATH with a fake systemctl, journalctl, uv and npm.
+checks, and schema_meta); and a bin directory first on PATH with a fake systemctl, journalctl, uv and npm (npm
+only to show it is never called).
 The fake systemctl refuses every unit but the scratch one. Its `restart` reads the file `behaviour` of the
 commit checked out at that moment, so a commit can stand for code that comes up, comes up slowly, never
 answers, logs an ERROR, migrates the schema (at once or after the health wait) and then fails. The fake
@@ -71,7 +72,14 @@ state = os.environ["FAKE_STATE"]
 args = sys.argv[1:]
 with open(state + "/calls.log", "a") as log:
     log.write(json.dumps(["systemctl"] + args) + "\n")
-if args[:1] != ["--user"] or args[-1] != "{unit}":
+# The scope probe: the system manager has the unit loaded only when the test says so (FAKE_SCOPE).
+scope = os.environ.get("FAKE_SCOPE", "--user")
+if args == ["--system", "show", "-p", "LoadState", "--value", "{unit}"]:
+    if scope == "broken":  # the system bus cannot be reached
+        sys.exit(1)
+    print("loaded" if scope == "--system" else "not-found")
+    sys.exit(0)
+if args[:1] != [scope] or args[-1] != "{unit}":
     sys.exit(97)
 verb = args[1]
 db_path = os.environ["CRACKED_OURA_DATA_DIR"] + "/oura_database.db"
@@ -141,7 +149,7 @@ if verb == "restart":
         health("up-after:%f" % (time.time() + 2))
     elif behaviour == "inactive":
         health("up-inactive")
-    elif behaviour in ("ok", "npm-fails", "journal-unreadable", "journal-slow", "schema-nullable",
+    elif behaviour in ("ok", "pip-fails", "journal-unreadable", "journal-slow", "schema-nullable",
                        "schema-meta-broken") or \
             behaviour.startswith("journal:"):
         health("up")
@@ -168,7 +176,7 @@ args = sys.argv[1:]
 {journal}
 with open(state + "/calls.log", "a") as log:
     log.write(json.dumps(["journalctl"] + args) + "\n")
-if "--user" not in args or args[args.index("-u") + 1] != "{unit}":
+if os.environ.get("FAKE_SCOPE", "--user") not in args or args[args.index("-u") + 1] != "{unit}":
     sys.exit(97)
 with open(os.environ["FAKE_CHECKOUT"] + "/behaviour") as f:
     behaviour = f.read().strip()
@@ -194,9 +202,9 @@ with open(state + "/journal") as f:
             print(text)
 '''
 
-# uv, npm and the venv's python: record the call; `npm ci` fails for a commit whose behaviour is npm-fails (or
-# for every commit with state/npm-always-fails), and takes a minute for an `ok` one with state/npm-slow; `npm run
-# build:web` writes frontend/dist; the venv's python has pip only when its pyvenv.cfg names no uv.
+# uv, npm and the venv's python: record the call; `pip install` fails for a commit whose behaviour is pip-fails (or
+# for every commit with state/pip-always-fails), and takes a minute for an `ok` one with state/pip-slow; the venv's
+# python has pip only when its pyvenv.cfg names no uv.
 FAKE_TOOL = r'''#!{python}
 import json, os, sys, time
 name = os.path.basename(sys.argv[0])
@@ -208,18 +216,14 @@ if name == "python" and args[:2] == ["-m", "pip"]:
     with open(os.path.join(os.path.dirname(sys.argv[0]), "..", "pyvenv.cfg")) as f:
         if "uv = " in f.read():
             sys.exit("No module named pip")
-if name == "npm" and args[:1] == ["ci"]:
-    with open("../behaviour") as f:
+if name == "python" and args[:3] == ["-m", "pip", "install"]:
+    with open(os.environ["FAKE_CHECKOUT"] + "/behaviour") as f:
         behaviour = f.read().strip()
-    if behaviour == "npm-fails" or os.path.exists(state + "/npm-always-fails"):
-        sys.exit("npm ERR! code ERESOLVE")
-    if behaviour == "ok" and os.path.exists(state + "/npm-slow"):
-        open(state + "/npm-slow-started", "w").close()
+    if behaviour == "pip-fails" or os.path.exists(state + "/pip-always-fails"):
+        sys.exit("ERROR: ResolutionImpossible")
+    if behaviour == "ok" and os.path.exists(state + "/pip-slow"):
+        open(state + "/pip-slow-started", "w").close()
         time.sleep(60)
-if name == "npm" and args == ["run", "build:web"]:
-    os.makedirs("dist", exist_ok=True)
-    with open("dist/index.html", "w") as f:
-        f.write("built")
 '''
 
 FAKE_BACKUP = r'''#!/usr/bin/env bash
@@ -314,8 +318,8 @@ def _make_db(db: Path) -> None:
 class Server:
     """The scratch origin, the server's checkout (`srv`), its data directory and the fakes."""
 
-    def __init__(self, base: Path, uv: bool):
-        self.base = base
+    def __init__(self, base: Path, uv: bool, scope: str = "--user"):
+        self.base, self.scope = base, scope
         self.origin, self.dev, self.srv = base / "origin.git", base / "dev", base / "srv"
         self.data, self.state, self.bin = base / "data", base / "state", base / "bin"
         for d in (self.data, self.state, self.bin, base / "home", base / "backups"):
@@ -338,9 +342,7 @@ class Server:
         _executable(self.dev / "deploy" / "backup-data.sh", FAKE_BACKUP)
         (self.dev / "backend").mkdir()
         (self.dev / "backend" / "requirements.txt").write_text("fastapi\n")
-        (self.dev / "frontend").mkdir()
-        (self.dev / "frontend" / "package.json").write_text('{"name": "f"}\n')
-        (self.dev / ".gitignore").write_text("venv/\nnode_modules/\ndist/\n")
+        (self.dev / ".gitignore").write_text("venv/\n")
         self.old = self.commit("ok", "first")
         # Cloned an hour ago: HEAD's reflog then names the first commit (see started()).
         subprocess.run(["git", "clone", "-q", str(self.origin), str(self.srv)], check=True, capture_output=True,
@@ -384,6 +386,7 @@ class Server:
             "FAKE_STATE": str(self.state),
             "FAKE_SANDBOX": str(self.base),
             "FAKE_CHECKOUT": str(self.srv),
+            "FAKE_SCOPE": self.scope,
         }
 
     def run(self, *args: str, wait_s: int = 5) -> subprocess.CompletedProcess:
@@ -459,14 +462,27 @@ def uv_server(tmp_path):
     s.close()
 
 
+@pytest.fixture
+def system_server(tmp_path):
+    """The service runs as the system unit deploy/systemd/system-unit.sh installs (Q5)."""
+    s = Server(tmp_path, uv=False, scope="--system")
+    yield s
+    s.close()
+
+
 def _names(calls: list) -> list:
     """Each call as one line: the tool and its arguments, without the working directory."""
     return [" ".join(a for a in c if not a.startswith("@")) for c in calls]
 
 
+PROBE = f"systemctl --system show -p LoadState --value {UNIT}"
 SHOW = f"systemctl --user show -p WorkingDirectory --value {UNIT}"
 RESTART = f"systemctl --user restart {UNIT}"
 STOP = f"systemctl --user stop {UNIT}"
+
+
+def _pip_install(server) -> str:
+    return f"python -m pip install -r {server.srv / 'backend' / 'requirements.txt'}"
 
 
 def test_happy_path_updates_backs_up_restarts_and_prints_the_summary(server):
@@ -485,15 +501,13 @@ def test_happy_path_updates_backs_up_restarts_and_prints_the_summary(server):
     # Steps in the order of docs/setup.md section 7.1, once each.
     req = server.srv / "backend" / "requirements.txt"
     order = [SHOW, "python -m pip --version", "backup-data.sh --check", f"python -m pip install -r {req}",
-             "npm ci --legacy-peer-deps", "npm run build:web", "backup-data.sh ", RESTART,
+             "backup-data.sh ", RESTART,
              f"systemctl --user is-active --quiet {UNIT}"]
     assert [n for n in names if n in order] == order, names
     assert names.index(order[-1]) < max(i for i, n in enumerate(names) if n.startswith("journalctl --user -u"))
     assert STOP not in names
     assert not [c for c in calls if c[0] == "uv"]
-    npm = [c for c in calls if c[0] == "npm"]
-    assert npm == [["npm", "ci", "--legacy-peer-deps", "@" + str(server.srv / "frontend")],
-                   ["npm", "run", "build:web", "@" + str(server.srv / "frontend")]]
+    assert not [c for c in calls if c[0] == "npm"], "there is no web UI to build"
     journal = next(c for c in calls if c[0] == "journalctl")
     assert journal[journal.index("--since") + 1].startswith("@")
     assert not list(server.base.glob("cracked-oura-update.*")), "the log of a successful update is removed"
@@ -515,7 +529,7 @@ def test_nothing_new_means_no_rebuild_and_no_restart(server):
     result = server.run()
     assert result.returncode == 0, result.stdout + result.stderr
     assert f"{server.old[:7]} is deployed and nothing is new; nothing to do." in result.stdout
-    assert _names(server.calls()) == [SHOW, "python -m pip --version", "backup-data.sh --check"]
+    assert _names(server.calls()) == [PROBE, SHOW, "python -m pip --version", "backup-data.sh --check"]
 
 
 def test_the_first_run_rebuilds_and_restarts_even_when_nothing_is_new(server):
@@ -524,7 +538,7 @@ def test_the_first_run_rebuilds_and_restarts_even_when_nothing_is_new(server):
     assert result.returncode == 0, result.stdout + result.stderr
     assert "no deployed commit is recorded yet" in result.stdout
     names = _names(server.calls())
-    assert names.count(RESTART) == 1 and names.count("npm run build:web") == 1
+    assert names.count(RESTART) == 1 and names.count(_pip_install(server)) == 1
     assert server.deployed() == server.old
     assert server.record.read_text() == f"{server.old} 1\n"
 
@@ -562,7 +576,7 @@ def test_a_first_run_with_no_way_back_stops_without_a_rollback(server, started):
     assert f"the service is stopped (systemctl --user stop {UNIT}); the checkout stays on {new[:7]}" in err
     assert "Do nothing else: send this output and ask." in err and "ROLLED BACK" not in err
     names = _names(server.calls())
-    assert names.count(RESTART) == 1 and names.count("npm ci --legacy-peer-deps") == 1
+    assert names.count(RESTART) == 1 and names.count(_pip_install(server)) == 1
     text = server.marker.read_text()
     assert server.head() == new and "no way back" in text
     # The line docs/setup.md section 7.1 reads the way back from.
@@ -604,7 +618,7 @@ def test_health_that_never_answers_rolls_back_to_the_deployed_commit(server):
     first, second = (i for i, n in enumerate(names) if n == RESTART)
     stops = [i for i, n in enumerate(names) if n == STOP]
     assert len(stops) == 1 and first < stops[0] < second  # the failing new code is stopped before going back
-    assert names.count("npm ci --legacy-peer-deps") == 2 and names.count("npm run build:web") == 2
+    assert names.count(_pip_install(server)) == 2
     assert (server.state / "health").read_text() == "up"
     assert not server.marker.exists()
 
@@ -702,6 +716,21 @@ def test_without_timeout_nothing_changes(server, tmp_path):
     assert server.head() == server.old and not (server.state / "calls.log").exists()
 
 
+def test_an_update_needs_no_npm(server, tmp_path):
+    """There is no web UI to build: a server without npm (none on PATH at all) updates."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for folder in server.env(1)["PATH"].split(os.pathsep):
+        for tool in Path(folder).glob("*"):
+            if tool.name != "npm" and not (tools / tool.name).exists():
+                (tools / tool.name).symlink_to(tool)
+    new = server.commit("ok", "second")
+    result = subprocess.run([shutil.which("bash"), str(server.srv / "deploy" / "update.sh")],
+                            env={**server.env(5), "PATH": str(tools)}, capture_output=True, text=True, timeout=120)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert server.head() == new and server.deployed() == new
+
+
 def test_a_journal_that_cannot_be_read_rolls_back(server):
     server.commit("journal-unreadable", "journal unreadable")
     result = server.run()
@@ -724,27 +753,27 @@ def test_a_unit_that_is_not_active_rolls_back(server):
     assert f"{UNIT} is not active after the restart" in result.stderr and "ROLLED BACK" in result.stderr
 
 
-def test_an_npm_ci_failure_rolls_back(server):
-    new = server.commit("npm-fails", "breaks npm ci")
+def test_a_pip_install_failure_rolls_back(server):
+    new = server.commit("pip-fails", "breaks pip install")
     result = server.run()
     assert result.returncode == 1, result.stdout + result.stderr
-    assert f"the rebuild of {new[:7]} failed (npm ci)" in result.stderr
+    assert f"the rebuild of {new[:7]} failed (pip install)" in result.stderr
     assert "ROLLED BACK" in result.stderr
     assert server.head() == server.old and server.deployed() == server.old
     names = _names(server.calls())
-    assert "npm run build:web" in names and names.count(RESTART) == 1  # the deployed commit's, only
+    assert names.count(_pip_install(server)) == 2 and names.count(RESTART) == 1  # the deployed commit's, only
     assert STOP not in names
 
 
 def test_a_failed_rollback_stops_with_the_marker_and_says_why(server):
     new = server.commit("ok", "second")
-    (server.state / "npm-always-fails").write_text("")
+    (server.state / "pip-always-fails").write_text("")
     result = server.run()
     assert result.returncode == 3, result.stdout + result.stderr
     err = result.stderr
     old = server.old[:7]
-    assert f"FAILED: the rebuild of {new[:7]} failed (npm ci)" in err
-    assert f"THE ROLLBACK FAILED TOO: the rebuild of {old} failed (npm ci)" in err
+    assert f"FAILED: the rebuild of {new[:7]} failed (pip install)" in err
+    assert f"THE ROLLBACK FAILED TOO: the rebuild of {old} failed (pip install)" in err
     assert f"the service was not restarted and still runs {old}." in err and "may be down" not in err
     assert err.index("Do nothing else: send this output and ask.") < err.index("docs/setup.md section 7.1")
     assert RESTART not in _names(server.calls())
@@ -850,7 +879,7 @@ def test_a_dirty_checkout_is_refused_before_anything_changes(server, change):
     assert result.returncode == 2, result.stdout + result.stderr
     assert "has changes" in result.stderr
     assert server.head() == server.old
-    assert _names(server.calls()) == [SHOW]
+    assert _names(server.calls()) == [PROBE, SHOW]
 
 
 @pytest.mark.parametrize("where", ["elsewhere", "no-branch"])
@@ -868,7 +897,7 @@ def test_a_detached_head_is_refused_unless_a_rollback_left_it(server, where):
     assert result.returncode == 2, result.stdout + result.stderr
     assert expected in result.stderr and "Send this output and ask." in result.stderr
     assert server.head() == at
-    assert _names(server.calls()) == [SHOW]
+    assert _names(server.calls()) == [PROBE, SHOW]
 
 
 def test_a_failing_backup_check_refuses_before_the_pull(server):
@@ -878,7 +907,7 @@ def test_a_failing_backup_check_refuses_before_the_pull(server):
     assert result.returncode == 2, result.stdout + result.stderr
     assert "backup-data.sh --check failed" in result.stderr
     assert server.head() == server.old
-    assert not [c for c in server.calls() if c[0] in ("npm", "journalctl")]
+    assert not [c for c in server.calls() if c[0] == "journalctl" or c[1:4] == ["-m", "pip", "install"]]
     assert RESTART not in _names(server.calls())
 
 
@@ -940,7 +969,7 @@ def test_the_units_working_directory_must_be_this_checkout(server, workdir):
     if workdir == "elsewhere":
         assert result.returncode == 2, result.stdout + result.stderr
         assert f"its WorkingDirectory is '{server.dev}'" in result.stderr
-        assert _names(server.calls()) == [SHOW]
+        assert _names(server.calls()) == [PROBE, SHOW]
     else:
         assert result.returncode == 0, result.stdout + result.stderr
         assert "nothing to do" in result.stdout
@@ -987,10 +1016,10 @@ def test_a_run_interrupted_during_the_health_wait_leaves_the_marker(server, sig)
     assert server.calls() == []
 
 
-def test_a_hangup_during_the_rollbacks_npm_ci_leaves_the_marker(server):
+def test_a_hangup_during_the_rollbacks_pip_install_leaves_the_marker(server):
     new = server.commit("down", "never answers")
-    (server.state / "npm-slow").write_text("")  # the deployed commit's npm ci, in the rollback
-    rc, out, err = _interrupt(server.start(wait_s=1), signal.SIGHUP, path=server.state / "npm-slow-started")
+    (server.state / "pip-slow").write_text("")  # the deployed commit's pip install, in the rollback
+    rc, out, err = _interrupt(server.start(wait_s=1), signal.SIGHUP, path=server.state / "pip-slow-started")
     assert rc == 3, out + err
     assert f"INTERRUPTED: the service may be stopped or running {new[:7]} or {server.old[:7]}." in err
     assert server.marker.exists() and server.deployed() == server.old
@@ -1162,3 +1191,53 @@ def test_a_first_run_that_migrates_stops_without_a_rollback(server):
     assert result.returncode == 3, result.stdout + result.stderr
     assert "from 1 to 2" in result.stderr and "ROLLED BACK" not in result.stderr
     assert server.head() == new
+
+
+# --- The system unit (Q5): every call names the scope the unit is loaded in ---------------------------------
+
+
+def test_the_system_unit_is_updated_in_the_system_scope(system_server):
+    new = system_server.commit("ok", "second")
+    result = system_server.run()
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert system_server.deployed() == new and "health: OK" in result.stdout
+    names = _names(system_server.calls())
+    assert names[0] == PROBE
+    assert SHOW.replace("--user", "--system") in names and RESTART.replace("--user", "--system") in names
+    assert f"systemctl --system is-active --quiet {UNIT}" in names
+    assert any(n.startswith(f"journalctl --system -u {UNIT}") for n in names)
+    assert not [n for n in names if "--user" in n], "the user manager is never asked once the system unit is in use"
+
+
+def test_a_system_unit_that_fails_rolls_back_and_prints_system_commands(system_server):
+    system_server.commit("down", "broken")
+    result = system_server.run(wait_s=2)
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "ROLLED BACK" in result.stderr and system_server.head() == system_server.old
+    assert system_server.journal_command(result).startswith(f"journalctl --system -u {UNIT} --since")
+    assert system_server.paste(system_server.journal_command(result)).returncode == 0
+    names = _names(system_server.calls())
+    assert names.count(RESTART.replace("--user", "--system")) == 2 and STOP.replace("--user", "--system") in names
+
+
+def test_a_system_unit_migration_stop_names_the_system_scope(system_server):
+    system_server.commit("migrate-down", "migrates and breaks")
+    result = system_server.run(wait_s=2)
+    assert result.returncode == 3, result.stdout + result.stderr
+    err = result.stderr
+    assert f"The service is stopped (systemctl --system stop {UNIT})" in err
+    assert f"stop the service (systemctl --system stop {UNIT})" in err
+    assert f"start the service (systemctl --system start {UNIT})" in err
+    assert "--user" not in err
+
+
+def test_a_scope_probe_that_fails_refuses_and_restarts_nothing(server):
+    """Review 17189700 item 2: no guess at --user when the system manager cannot be asked."""
+    server.scope = "broken"
+    server.commit("ok", "second")
+    result = server.run()
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "refused: systemctl --system show -p LoadState" in result.stderr
+    assert "nothing was changed or restarted" in result.stderr
+    assert _names(server.calls()) == [PROBE]
+    assert server.head() == server.old and not server.marker.exists()

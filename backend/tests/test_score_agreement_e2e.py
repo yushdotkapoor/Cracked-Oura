@@ -79,8 +79,8 @@ def test_v1_v2_v3_run_on_both_eras(both_eras, capsys):
 # --- Activity (own-activity-1): its own subcommand; sleep and readiness byte-identical to own-2 ---
 
 # The digest below of every sleep and readiness score and contributor, both eras, and of the `oura --part
-# development` output without its meta lines, on this fixture's data. It was computed at the commit before activity
-# (own-2) and is unchanged by the activity build: it pins the sleep and readiness values.
+# development` output without its meta lines, on this fixture's data. It was computed without activity (own-2, on
+# both main and the commit the activity branch started from) and is unchanged by it: it pins sleep and readiness.
 SLEEP_READINESS_SHA256 = "302416ca6f9dfb542a9fd5e9798090c1bfbdc1d86b0a6cd755d86a40633a90f6"
 
 

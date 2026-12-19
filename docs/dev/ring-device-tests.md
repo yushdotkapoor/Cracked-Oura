@@ -19,11 +19,11 @@ keyed one by J3's result (step R6): `KEYED_PROBE_REPLY` is now `.refused`, set f
 |---|---|---|---|
 | J1 to J4 | firmware, serial, hardware id; nonce; `0c 00`; the four read-only probes | **Ring J test** (this page) | yes, still keyed by Oura |
 | J5 | background connections overnight | after the switch-over, the normal app (see J5) | yes, with our key |
-| J6 | pairing bundle import and the server's status over mobile data | the normal app, **Ring Sync** | no |
+| J6 | pairing bundle import and the server's status over mobile data | the normal app, **Cracked Oura** | no |
 | step d | one generated batch from the phone to the scratch server | not built (see step d) | no |
-| A3 (**not run**) | the iPhone's monotonic clock: sleep, a clock change, a restart, its rate over three days | the normal app, **Ring Sync**, updated as in [setup.md](../setup.md) 7.4 | no |
-| WP-DIAG | "Send sync log" and the log the phone keeps (check 4 not run) | the normal app, **Ring Sync** | check 6 |
-| Device run 1 | Take over on the phone that syncs the ring (case d) | the normal app, **Ring Sync** | yes, with our key |
+| A3 (**not run**) | the iPhone's monotonic clock: sleep, a clock change, a restart, its rate over three days | the normal app, **Cracked Oura**, updated as in [setup.md](../setup.md) 7.4 | no |
+| WP-DIAG | "Send sync log" and the log the phone keeps (check 4 not run) | the normal app, **Cracked Oura** | check 6 |
+| Device run 1 | Take over on the phone that syncs the ring (case d) | the normal app, **Cracked Oura** | yes, with our key |
 
 ## What the J build can and cannot send
 
@@ -44,11 +44,11 @@ above. It has no key, no saved state, no server and no background mode. It conne
 tap **Run**, and it disconnects when the run is over.
 
 It has its own bundle id: the live app's, from `ios/Local.xcconfig`, plus `.jtest`. Installing or
-deleting it never touches the **Ring Sync** app or its data.
+deleting it never touches the **Cracked Oura** app or its data.
 
 ## Before you start
 
-- **Do not** reset the ring, tap **Start** on the Ring Sync app's Ring tab, or "Forget This
+- **Do not** reset the ring, tap **Start** on the Cracked Oura app's Ring tab, or "Forget This
   Device" in iOS Settings. Nothing in these tests needs any of that.
 - Let the Oura app sync one last time. The ring keeps recording while the Oura app is cut off,
   and the Oura app picks it up afterwards.
@@ -140,7 +140,7 @@ A run that ends early (`the write failed`, `the link was lost`) is neither: run 
 1. Settings > Privacy & Security > Bluetooth > **Oura**: on. Open the Oura app and let it sync.
 2. Report whether it synced as before. That shows the tests left the ring as it was.
 3. Once the Project Agent has confirmed the report, delete **Ring J test** (touch and hold its
-   icon > Remove App > Delete App). This deletes nothing of the Ring Sync app. Do not keep it
+   icon > Remove App > Delete App). This deletes nothing of the Cracked Oura app. Do not keep it
    around for the reset day.
 
 ### What to send back
@@ -174,7 +174,7 @@ J5 therefore runs **after the switch-over, with the normal app**, which has its 
 and its real sync. It does not block the reset.
 
 1. On the first night after the wizard has finished, leave the iPhone next to the ring. Lock it
-   and do not open the Ring Sync app until the morning. Do not force-quit it either: iOS does not
+   and do not open the Cracked Oura app until the morning. Do not force-quit it either: iOS does not
    wake an app that was swiped away.
 2. In the morning, connect the iPhone to the Mac and collect the night's log:
 
@@ -249,7 +249,7 @@ imports is the app's real one; don't repeat those steps afterwards.
    [setup.md](../setup.md) step 4.
 3. Step 5.5 of setup.md, up to the import. The server can't AirDrop: copy the bundle to the Mac with
    `scp` into `~/oura-bundle`, AirDrop it from the Mac (Wi-Fi and Bluetooth on: AirDrop needs both)
-   and open it on the iPhone with **Ring Sync**.
+   and open it on the iPhone with **Cracked Oura**.
 4. Now turn **Wi-Fi off** on the iPhone (Settings > Wi-Fi), so that the import goes over mobile data.
    On the Server screen, type the password (read it on the server; never copy the password file to the
    Mac), tap **Import** and confirm the host when asked. The import then calls
@@ -261,7 +261,7 @@ imports is the app's real one; don't repeat those steps afterwards.
 6. Delete both other copies of the bundle, as setup.md step 5.7 says (the app deletes its own): on the Mac
    `rm -r ~/oura-bundle`, and on the server the `rm -r /tmp/oura-app-bundle.<random>` line that
    `add-app` printed.
-7. **Do not** tap **Start** on the Ring tab: J6 does not pair. J3's `.refused` is committed, so on a
+7. **Do not** tap **Start** in Ring setup: J6 does not pair. J3's `.refused` is committed, so on a
    build with it **Start** begins the real switch-over. (A build from before that commit stops before
    its reset page, with "This build does not pair: KEYED_PROBE_REPLY must be .refused (test J3, …)".)
 
@@ -318,7 +318,7 @@ M 22 needs only the iPhone.
 
 ### Collect the sync log within a day
 
-**With the button (no Mac).** On the phone: **Status**, then **Send sync log**. It says "Sent.". Then, on the server, from `~/Oura`:
+**With the button (no Mac).** On the phone: **Ring**, then **Send sync log** (⋯ menu, top right). It says "Sent.". Then, on the server, from `~/Oura`:
 
     backend/venv/bin/python -m backend.src.cli ring diag > ~/ring-sync.txt
 
@@ -454,7 +454,7 @@ is decisive only on a ring that logs the clock command (M 10).
 
 **The reset-day check, after R16.** Note the time you reset the ring (R2 to R4): the `new` limit
 below depends on it. Run the file after R16 and before the next background sync, about 3 hours
-later. Before you run it, check that the app's Status tab shows `Batches waiting: 0.` and no
+later. Before you run it, check that the app's Ring tab shows `Batches waiting: 0.` (under Details) and no
 `Rejected batches:` line. Until then some of R16's records have not reached the server. A
 `Rejected batches:` line means some never will: stop and ask. If `Batches waiting` does not reach
 0, stop and ask. A Q8f with no row is not a pass: stop and ask. On reset day the server holds only
@@ -502,7 +502,7 @@ PKG-7a will compare the ring's clock with the phone's **monotonic clock**: one t
 phone sleeps, and that no clock setting moves. That it does both on an iPhone is known only from Apple's
 sources, so this check measures it.
 
-Ring Sync never stores a reading of this clock: a reading holds only until the app is closed. Nothing on the
+The Cracked Oura app never stores a reading of this clock: a reading holds only until the app is closed. Nothing on the
 phone is wrong after a failed check. But the app decides several things by this clock:
 
 - **Today's lock.** Away for 5 minutes or more by this clock, and Today asks for Face ID. If the log says
@@ -514,7 +514,7 @@ phone is wrong after a failed check. But the app decides several things by this 
   and reading time: it counts as no move at all. A larger gap is taken out, but up to 2 s plus 50 ppm of the time
   between two syncs (this clock's drift against network time) it is not logged as `the phone's clock moved`. After
   the app was closed, nothing links the two, so a phone clock set forward by more than a few seconds looks like a
-  ring restart, and records the ring stored meanwhile can stay unread. Status then shows one line, "The ring
+  ring restart, and records the ring stored meanwhile can stay unread. The Ring tab then shows one line, "The ring
   restarted, or its clock jumped, on …. Some records may not have been read since. If this phone's clock was
   changed, set it right first (Settings, General, Date & Time, Set Automatically).", with one button, **Read the
   ring again from the start**. Set the phone's clock right, then tap it. It asks first, then re-checks the ring's
@@ -530,7 +530,7 @@ phone is wrong after a failed check. But the app decides several things by this 
   stops at "It was read again from the start on …".) A phone clock set back heals by itself
   once the clock is right.
 
-Each time **Today** or **Status** opens or is pulled down, Ring Sync logs one line (category `background`):
+Each time **Today** or **Ring** opens or is pulled down, the Cracked Oura app logs one line (category `background`):
 
     clocks: wall <Unix ms> ms, monotonic <ms> ms, no boot id
 
@@ -542,7 +542,7 @@ or, if the phone's monotonic clock cannot be read:
 two readings only while it has not been closed. In this check `difference` (wall - monotonic) shows a restart:
 it grows by at least the time the phone had been on.
 
-A "reading" below is one pull-down of the **Status** tab. For each, write down the step and the time the
+A "reading" below is one pull-down of the **Ring** tab. For each, write down the step and the time the
 iPhone shows. Opening the tab logs a line too, so a step can have two lines close together: use the later one.
 The server need not answer.
 
@@ -562,7 +562,7 @@ comes before the app's install anyway.
 5. Settings > Bluetooth: **on**.
 6. Restart the iPhone, unlock it, take reading **e**. It is also the first reading of part 2. Do
    not restart the phone again until part 2 is over.
-7. The same day, on the phone: **Status**, then **Send sync log**. It says "Sent.". Then, on the server:
+7. The same day, on the phone: **Ring**, then **Send sync log** (⋯ menu, top right). It says "Sent.". Then, on the server:
 
        cd ~/Oura
        backend/venv/bin/python -m backend.src.cli ring diag > ~/ring-sync-1.txt
@@ -579,7 +579,7 @@ comes before the app's install anyway.
 
 Turn automatic iOS updates off for these days (Settings > General > Software Update > Automatic Updates): an
 update restarts the phone. Use the phone as usual for at least three days (sleep, charging, **Set
-Automatically** on). Do not restart it and do not change its clock. Updating Ring Sync is fine. Take a reading
+Automatically** on). Do not restart it and do not change its clock. Updating the Cracked Oura app is fine. Take a reading
 once or twice a day, and one at the end. After the last one, **Send sync log** again. Then, on the server:
 
     cd ~/Oura
@@ -649,10 +649,10 @@ Check 4 is not run: the owner dropped it with A3 on 18 Dec 2026.
 
 | # | do | expected | it is a problem when |
 |---|---|---|---|
-| 1 | **Status** > **Send sync log**. Then run **A** on the server | The phone says "Sent. On your server, `cli ring diag` shows it." **A** names this phone, says it was received just now, and ends with lines of the last minutes. The "received" time is the server's local time, the lines are in UTC, and the phone may show a third zone | another text shows, the phone's name or the time is wrong, or a line shows a host name, a serial or a health value |
+| 1 | **Ring** > ⋯ > **Send sync log**. Then run **A** on the server | The phone says "Sent. On your server, `cli ring diag` shows it." **A** names this phone, says it was received just now, and ends with lines of the last minutes. The "received" time is the server's local time, the lines are in UTC, and the phone may show a third zone | another text shows, the phone's name or the time is wrong, or a line shows a host name, a serial or a health value |
 | 2 | Close the app in the app switcher and open it, three times. Send the log and run **B**. Finish with the app open; a force-quit app is not woken for the ring. | One `background launch: app …` line for each of the three, with the app's version, the iOS version and the phone's model | an opening has no line, or two |
 | 3 | Run **C** on the Mac, with the app open on the iPhone. Run it again some days later, when it shows `sync.log.1` (the log rolls at 512 KiB) | `Log`, `sync.log` and, after a roll, `sync.log.1` each show `NSFileProtectionCompleteUntilFirstUserAuthentication`. `Log` shows `NSURLIsExcludedFromBackupKey = 1`, which covers the files in it: the app sets the flag on folders only | any of the three shows another protection class or none, also after a roll, or `Log` shows `0` |
-| 4 | **Not run.** Restart the iPhone, unlock it once and open Ring Sync. Lock it and leave it next to the ring for 4 hours without unlocking it. Then send the log and run **A** | Lines from the locked hours, `drain session ended: …` among them | the server received ring data in those hours, and the log has no line from them |
+| 4 | **Not run.** Restart the iPhone, unlock it once and open Cracked Oura. Lock it and leave it next to the ring for 4 hours without unlocking it. Then send the log and run **A** | Lines from the locked hours, `drain session ended: …` among them | the server received ring data in those hours, and the log has no line from them |
 | 5 | Start only after check 1 said "Sent.". Make a bundle from another CA with **D** and import it: setup.md 5.5 and 5.6, with Wi-Fi left on. Use the passphrase **D** printed, not 5.6's step 3. Here, `Not imported: …` is the right answer. Then turn on airplane mode, with Wi-Fi off, and tap **Send sync log** | The import ends with "Not imported: the server did not answer the test call (tls, refused by this app). Nothing changed." Our own check refuses such a server, so there are no numbers. If iOS ends the connection first, it says `tls, error <n>, stream <n>` instead: send both numbers. In airplane mode: "No answer from your server (network, error -1009).", perhaps with a `stream` number | the import succeeds, it says `tls` and nothing more, or a text shows a host name or an address inside the brackets |
 | 6 | What writing the log costs: each line is written to the file before the app goes on. It needs the ring, but no restart. Measure with **E** on the Mac. The install does not wait for this check | Only calls on the log's own file, `Log/sync.log`, count. **Launch:** all of them up to the first screen, under 50 ms. **Sync:** those of any one line, under 20 ms, and all of them together, under 1% of the sync's length. **Expiry:** in logs sent later, from `refresh task: expired` to `refresh task: completed after …`, by the times in front of the lines, under 1 second; iOS decides when one expires. We chose these limits; nothing is measured yet | a number is higher, or a `refresh task: expired` has no `completed` line after it. Send the numbers: the log then needs its own queue |
 
@@ -673,7 +673,7 @@ more: "Sent." shows that the phone still uses your own server. Then delete the o
     cd ~/Oura
     backend/venv/bin/python -m backend.src.cli ring diag | grep -F 'launch: app'
 
-**C, on the Mac.** Connect the iPhone and open Ring Sync on it. Keep the iPhone unlocked, don't do this during a sync, and
+**C, on the Mac.** Connect the iPhone and open Cracked Oura on it. Keep the iPhone unlocked, don't do this during a sync, and
 choose Detach before you unplug the cable. In Xcode, open `ios/OuraRing.xcodeproj` and choose the iPhone at the top.
 Then **Debug** > **Attach to Process by PID or Name…**, type `OuraRing` and click **Attach**. Once it is attached, choose
 **Debug** > **Pause**, and paste these lines into the console at the bottom, one at a time. Each only reads. `nil` is
@@ -705,11 +705,11 @@ Do **not** run the `sudo … install` line it prints. The last line is the passp
 
 **E, on the Mac.** **Not tried yet**: Apple describes the template and what it records
 ([Reducing disk writes](https://developer.apple.com/documentation/xcode/reducing-disk-writes)), but nobody has run these
-steps with this app. Connect the iPhone and close Ring Sync in the app switcher.
+steps with this app. Connect the iPhone and close Cracked Oura in the app switcher.
 
 1. In Xcode, choose **Xcode** > **Open Developer Tool** > **Instruments**, then the **File Activity** template. At the top,
-   choose the iPhone and Ring Sync, and click record: that opens the app. Wait for its first screen.
-2. Keep recording until a whole sync with the ring is over: `Last sync:` on **Status** shows a new time. Then stop. If the
+   choose the iPhone and Cracked Oura, and click record: that opens the app. Wait for its first screen.
+2. Keep recording until a whole sync with the ring is over: `Last sync:` on **Ring** shows a new time. Then stop. If the
    trace holds only the last seconds, look in the recording options for a setting like "last … seconds", turn it off and
    record again.
 3. Select **Filesystem Activity**. It lists each call with its size, its duration and its backtrace (the code that made
@@ -717,7 +717,7 @@ steps with this app. Connect the iPhone and close Ring Sync in the app switcher.
    count the calls whose backtrace holds `SyncLogFile`. If it shows only numbers, stop and say so.
 4. Add up the durations as check 6 says. Calls that follow each other at once belong to one line. Apple names reads, writes
    and mapped files; if opening a file is not listed, say so with the numbers.
-5. Open Ring Sync on the iPhone again: a force-quit app is not woken for the ring.
+5. Open Cracked Oura on the iPhone again: a force-quit app is not woken for the ring.
 
 If the template cannot record this app, or shows neither names nor a backtrace, stop there and say which: that is no failure.
 The **Expiry** number needs no Mac.
@@ -737,13 +737,13 @@ iPhone. Type each command line as shown, one line at a time. The only value you 
 ring's serial, on the phone.
 
 **Never, during this run:** tap Forget This Device; reset the ring; give the Oura app Bluetooth access;
-delete or reinstall Ring Sync; force-quit Ring Sync; run `cli ring mark-reset`, `allow-reset`, `set-key`
-or `end-ownership`; install an older build of Ring Sync while a take-over is open. If a page or a step
+delete or reinstall Cracked Oura; force-quit Cracked Oura; run `cli ring mark-reset`, `allow-reset`, `set-key`
+or `end-ownership`; install an older build of Cracked Oura while a take-over is open. If a page or a step
 asks for anything this run does not name, stop and ask.
 
 ### Part A. Before you start (the day before is fine)
 
-**A1 [phone]** Open Ring Sync, **Status** tab. Pull down to refresh. Note the line `Ring` followed by
+**A1 [phone]** Open Cracked Oura, **Ring** tab. Pull down to refresh. Note the line `Ring` followed by
 letters and digits: that is the ring's serial, which you type in D2. Note `Last sync: …` and
 `Batches waiting: …`.
 
@@ -812,7 +812,7 @@ deploy/update.sh; echo "exit $?"
 ```sh
 cd ~/Oura
 git merge-base --is-ancestor 10c93aa refs/cracked-oura/deployed && echo "the server runs the take-over"
-journalctl --user -u cracked-oura --since "-2 hours" | grep "Migrations"
+journalctl -u cracked-oura --since "-2 hours" | grep "Migrations"   # the user unit: journalctl --user -u ...
 backend/venv/bin/python -m backend.src.cli ring status
 deploy/doctor.sh
 ```
@@ -853,20 +853,20 @@ git merge-base --is-ancestor 77c9dc9 HEAD && echo "the Mac built the take-over"
 first run: follow setup.md 7.4 exactly. Exit 1, 3 or 4: setup.md 7.4; never delete the app to make an
 install work. Send the script's screen output (not its log files).
 
-**C2 [phone]** Open Ring Sync once and look at the **Status** tab: the same as A1, no warning line. Lock
-the phone, write down the time, and leave it next to the ring without opening Ring Sync for about 3
-hours. Then the **Status** tab must show a `Last sync:` time later than the one you wrote down: the new
+**C2 [phone]** Open Cracked Oura once and look at the **Ring** tab: the same as A1, no warning line. Lock
+the phone, write down the time, and leave it next to the ring without opening Cracked Oura for about 3
+hours. Then the **Ring** tab must show a `Last sync:` time later than the one you wrote down: the new
 build's background sync works before the take-over.
 
 ### Part D. The take-over
 
 **D1 [phone] Prepare.** Put the ring on its charger, next to the phone. Settings > Privacy & Security >
 Bluetooth > **Oura**: off (it already is). Close the Oura app in the app switcher (swipe it up). Do **not**
-close Ring Sync. There is one Ring Sync icon on the phone, the one you use: delete nothing. Ring Sync,
-**Status** tab, pull down to refresh: **no** line starting `Ring sync is paused` or `Ring sync is stopped`.
+close Cracked Oura. There is one Cracked Oura icon on the phone, the one you use: delete nothing. Cracked Oura,
+**Ring** tab, pull down to refresh: **no** line starting `Ring sync is paused` or `Ring sync is stopped`.
 If there is one, stop and ask.
 
-**D2 [phone]** Ring Sync, **Ring** tab. Type the serial from A1 into **Ring serial**. Tap **Take over**
+**D2 [phone]** Cracked Oura, **Ring** tab. Type the serial from A1 into **Ring serial**. Tap **Take over**
 (not Start).
 
 **D3 [phone]** The page says "This phone already syncs this ring. Take over only to repair it: after a
@@ -881,7 +881,7 @@ Nothing to do. If a page shows **two fingerprints** and asks you to type the key
 **D5 [phone] RA3.** The page starts with "Your server's last upload from this ring: …" (compare it with
 B5's `last upload` line), then "If another phone of yours still syncs this ring, tap Not done and stop
 here.", then "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura
-app, then close the Oura app in the app switcher. If a second Ring Sync icon is on this phone …", and
+app, then close the Oura app in the app switcher. If a second Cracked Oura icon is on this phone …", and
 asks **Done?** No other phone syncs the ring and you did the rest in D1: tap **Done**.
 
 **D6 [phone] RA4.** "Connecting to the ring. If iOS asks to pair, tap Pair. …" No pairing request is
@@ -898,7 +898,7 @@ It reads the ring's whole memory again, so it can take several minutes. Keep the
 **D9 [phone] RA9.** "This phone now syncs the ring. …", then the never-list. **Write down the time.** Tap
 **Done**.
 
-**D10 [phone]** **Status** tab, pull down to refresh. **Must see:** `Last sync:` at about the D9 time; no
+**D10 [phone]** **Ring** tab, pull down to refresh. **Must see:** `Last sync:` at about the D9 time; no
 `Take over is open`, no `Ring sync is stopped`; `Batches waiting:` going to `0` within minutes.
 `Registration pending` may show for a while if the server could not be reached at RA7: it retries by
 itself; send it if it is still there an hour later. Screenshot the tab, and cover each line with the serial.
@@ -908,7 +908,7 @@ itself; send it if it is still there an hour later. Screenshot the tab, and cove
 ```sh
 cd ~/Oura
 backend/venv/bin/python -m backend.src.cli ring status
-journalctl --user -u cracked-oura --since "-3 hours" | grep -c "was checked by device"
+journalctl -u cracked-oura --since "-3 hours" | grep -c "was checked by device"   # the user unit: --user
 deploy/backup-data.sh; echo "exit $?"
 ```
 
@@ -919,8 +919,8 @@ re-read adds no duplicate); the count `1` or more (the server logged RA2's key c
 
 ### Part E. The first background sync
 
-**E1 [phone]** Leave the phone next to the ring, locked, and do not open Ring Sync for at least 3 hours
-(overnight is best). Then open it, **Status** tab, pull down to refresh. **Must see:** `Last sync:` later
+**E1 [phone]** Leave the phone next to the ring, locked, and do not open Cracked Oura for at least 3 hours
+(overnight is best). Then open it, **Ring** tab, pull down to refresh. **Must see:** `Last sync:` later
 than the D9 time: the background connected by the identifier RA5 recorded and synced on its own;
 `Batches waiting: 0`; the line `Background since launch: … sessions N ok …` with N at least 1 (if the
 app was not restarted); no warning line. Screenshot it, and cover each line with the serial.
@@ -1018,15 +1018,15 @@ case-(d) take-over that the never-list's lift waits for; it lifts nothing by its
 ### If it stops
 
 The page says what happened. While the take-over is open (from D4 until RA6 has passed) **the ring does
-not sync**, and the **Status** tab says `Take over is open: …`. So never leave a stopped take-over open
+not sync**, and the **Ring** tab says `Take over is open: …`. So never leave a stopped take-over open
 while you wait for an answer: tap **Abandon this pairing** when the page offers it, and the phone syncs as
-before (until RA6 the take-over changed nothing on the phone or the ring). If Ring Sync was closed
-meanwhile, the **Ring** tab shows **Continue**: it goes on with the same take-over.
+before (until RA6 the take-over changed nothing on the phone or the ring). If the Cracked Oura app was closed
+meanwhile, **Ring setup**'s start page shows **Continue**: it goes on with the same take-over.
 
 | The page says (start of the text) | Do |
 |---|---|
 | "Your server does not know this serial. …" | Tap **Change the serial**, type it again from A1, **Take over**. The same again: stop and ask |
-| "Ring sync is paused (see the Status tab). …" (RA1 or RA8) | Stop and ask (D1 found no pause) |
+| "Ring sync is paused (go back to the Ring page to see why). …" (RA1 or RA8) | Stop and ask (D1 found no pause) |
 | "Your server could not be reached…", "Your server refused the pairing (…)…", "Reconnect this phone to your server…", "The app and the server disagree (bad_body)…" (RA1 or RA2) | Nothing was sent to the ring. B5's doctor; when the server is fine, **Retry** |
 | "Your server is older than this app. …" (RA2) | The take-over is closed and the ring syncs as before. Stop and ask (B5 said the server runs the take-over) |
 | "Ownership of this ring was ended…", "Your server lists this ring as …", "Your server records that this ring was reset…" | Nothing was changed. Stop and ask |
@@ -1035,11 +1035,11 @@ meanwhile, the **Ring** tab shows **Continue**: it goes on with the same take-ov
 | "Nothing was sent to the ring. If another phone of yours still syncs this ring, …" or "Nothing more was sent to the ring. If another phone …" (you tapped Not done) | Do D1 again, **Retry** |
 | "The ring did not answer at the address this phone knows…" | Ring on its charger next to the phone, **Retry** (the phone then searches for it) |
 | "The phone could not connect to the ring…" | Close the Oura app in the app switcher, **Retry**. Twice without luck: **Abandon this pairing**, stop and ask |
-| "Bluetooth is off, or this app is not allowed to use it…" | Turn it on or allow it for Ring Sync in Settings, **Retry** |
+| "Bluetooth is off, or this app is not allowed to use it…" | Turn it on or allow it for Cracked Oura in Settings, **Retry** |
 | "This is not your ring (its serial differs)…" | Check that no other Oura ring is in the house, **Retry** once; again: **Abandon this pairing**, stop and ask |
 | "A device answered as a reset ring…" or "…with something this app does not know…" (RA5) | Do **not** reset anything and do not retry. **Abandon this pairing**, stop and ask |
 | "The link was lost while the key was checked…" (first time) | Ring on its charger, phone right next to it, **Retry** once. If it happens again the page latches (next row) |
 | "The ring refused this phone…", "The ring refused this key…", "The ring answered (…) as a reset ring…", or any page with **Clear the stop** | Stop and ask. Do not tap **Clear the stop**, do not follow the page's list beyond "keep it", never reset the ring |
 | "The first reading of the ring did not finish…" (RA8) | Ring on its charger, **Retry**. The ring also syncs by itself from here on |
 | "You left while a sync was finishing…" or "The pairing was interrupted…" | **Retry** |
-| Anything else | **Abandon this pairing** if the page offers it; stop and ask, and send a screenshot of the page and of the **Status** tab, with the serial covered |
+| Anything else | **Abandon this pairing** if the page offers it; stop and ask, and send a screenshot of the page and of the **Ring** tab, with the serial covered |

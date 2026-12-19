@@ -18,8 +18,6 @@ from sqlalchemy import text
 from conftest import _empty_data_tables
 
 from backend.src import app_view, cli, data_api, insights, own_scores
-from backend.src.advisor import tools
-from backend.src.advisor.tools import ToolArgError, execute, resolve_metric
 from backend.src.config import config_manager
 from backend.src.insights import InsightsError, constants, stats
 from backend.src.insights.baseline import status_of
@@ -271,8 +269,8 @@ def test_shared_is_the_catalogue_without_the_own_ids():
         SHARED["x"] = CATALOG["sleep.score"]
 
 
-def test_api_metrics_lists_no_own_id(ring_days, client):
-    ids = {m["id"] for m in client.get("/api/metrics").json()["metrics"]}
+def test_metrics_overview_lists_no_own_id(ring_days):
+    ids = {m["id"] for m in data_api.metrics_overview()["metrics"]}
     assert ids and not ids & set(OWN_IDS)
 
 
@@ -282,70 +280,8 @@ def test_get_day_metrics_hold_no_own_id(ring_days, switch):
     assert not set(day["metrics"]) & set(OWN_IDS) and day["own_scores"]["sleep"] is not None
 
 
-def test_t_get_day_carries_own_scores_with_their_note(ring_days, switch):
-    switch(["sleep", "readiness"])
-    out = tools.t_get_day(LAST)
-    assert not any("(own)" in label for label in out.payload["metrics"])
-    own = out.payload["own_scores"]
-    assert own["note"] == "computed by this app from ring data; not Oura's score and not on Oura's scale"
-    assert own["sleep"]["score"] == 89 and own["sleep"]["contributors"]["total_sleep"] == 67
-    assert own["readiness"]["score"] == 79
-    assert "own sleep 89" in out.summary and "own readiness 79" in out.summary
-    assert out.data["own_scores"] == {"sleep": 89, "readiness": 79}
-
-
-def test_t_get_day_without_shown_components_has_no_own_scores(ring_days, switch):
-    out = tools.t_get_day(LAST)
-    assert "own_scores" not in out.payload and "own" not in out.summary and "own_scores" not in out.data
-
-
-def test_list_metrics_names_no_own_id(ring_days):
-    assert "own." not in execute("list_metrics", {}).model_text
-
-
-def test_correlations_never_pair_an_own_id(ring_days):
-    found = insights.correlations("night.lowest_heart_rate", "2026-12-02", "2026-12-22")
-    assert not {r["id"] for r in found["results"]} & set(OWN_IDS)
-    for mid in OWN_IDS:
-        with pytest.raises(InsightsError):
-            insights.correlations(mid)
-
-
-def test_series_and_the_app_metric_screen_refuse_an_own_id(ring_days, client):
-    with pytest.raises(data_api.InvalidInput, match="Unknown metric"):
-        data_api.series(["own.sleep_score"])
-    assert client.get("/api/metrics/series?ids=own.readiness_score").status_code == 400
+def test_the_app_metric_screen_refuses_an_own_id(ring_days, client):
     assert client.get("/api/app/v1/metric/own.sleep_score").status_code == 404
-
-
-SPELLINGS = ("own.sleep_score", "own.readiness_score", "Own.Sleep Score", "own.sleep", "own_scores.sleep",
-             "own_scores.readiness", "own_scores.sleep_score", "own .sleep_score")
-
-
-@pytest.mark.parametrize("spelling", SPELLINGS)
-def test_resolve_metric_refuses_every_own_spelling(spelling):
-    with pytest.raises(ToolArgError, match="Own scores are not metric ids"):
-        resolve_metric(spelling)
-
-
-@pytest.mark.parametrize("spelling", SPELLINGS)
-@pytest.mark.parametrize("name, args", [
-    ("get_metric_series", lambda m: {"metric_ids": [m]}),
-    ("get_baselines", lambda m: {"day": "2026-12-22", "metric_ids": [m]}),
-    ("find_correlations", lambda m: {"target": m}),
-    ("compare_periods", lambda m: {"a_start": "2026-12-01", "a_end": "2026-12-07", "b_start": "2026-12-08",
-                                   "b_end": "2026-12-14", "metric_ids": [m]}),
-])
-def test_every_advisor_metric_argument_refuses_own_ids(name, args, spelling):
-    result = execute(name, args(spelling))
-    assert result.ok is False and result.invalid is True and "Own scores are not metric ids" in result.summary
-
-
-@pytest.mark.parametrize("near", ["own.sleep_scor", "sleep_scor", "readines_score", "own_sleep_score"])
-def test_no_suggestion_names_an_own_id(near):
-    with pytest.raises(ToolArgError) as e:
-        resolve_metric(near)
-    assert "own." not in str(e.value)
 
 
 def test_metric_ids_take_own_ids_only_with_allow_own(ring_days):
@@ -362,41 +298,13 @@ def test_metric_ids_take_own_ids_only_with_allow_own(ring_days):
         insights.baseline_series("own.sleep_score")
 
 
-def test_the_two_web_routes_take_own_ids_and_the_advisor_does_not(ring_days, client):
-    found = client.get("/api/insights/baselines?day=2026-12-22&ids=own.sleep_score,own.readiness_score").json()
+def test_baselines_take_own_ids_with_allow_own(ring_days):
+    found = insights.baselines("2026-12-22", "own.sleep_score,own.readiness_score", allow_own=True)
     assert [(m["id"], m["value"]) for m in found["metrics"]] == [("own.sleep_score", 89), ("own.readiness_score", 79)]
     # 28 days before 12-22 hold 20 ring days, all 100 for sleep: the usual is 100.
     assert found["metrics"][0]["baseline"] == 100 and found["metrics"][0]["n"] == 20
-    series = client.get("/api/insights/baseline-series?id=own.sleep_score&start=2026-12-20&end=2026-12-23").json()
+    series = insights.baseline_series("own.sleep_score", "2026-12-20", "2026-12-23", allow_own=True)
     assert [p["v"] for p in series["points"]] == [100, 100, 89, None]
-    assert execute("get_baselines", {"day": "2026-12-22", "metric_ids": ["own.sleep_score"]}).invalid is True
-
-
-def test_no_advisor_tool_passes_allow_own(ring_days, monkeypatch):
-    calls = []
-
-    def recording(name, fn):
-        def wrapper(*args, **kwargs):
-            calls.append((name, kwargs))
-            return fn(*args, **kwargs)
-        return wrapper
-
-    for name in ("baselines", "correlations", "tag_impact", "compare", "anomalies", "weekly_summary"):
-        monkeypatch.setattr(insights, name, recording(name, getattr(insights, name)))
-    for name, args in [
-        ("get_baselines", {"day": "2026-12-22", "metric_ids": ["night.lowest_heart_rate"]}),
-        ("get_baselines", {"day": "2026-12-22"}),
-        ("find_correlations", {"target": "night.lowest_heart_rate"}),
-        ("tag_impact", {}),
-        ("compare_periods", {"a_start": "2026-12-01", "a_end": "2026-12-07", "b_start": "2026-12-08",
-                             "b_end": "2026-12-14"}),
-        ("find_anomalies", {}),
-        ("weekly_summary", {}),
-    ]:
-        assert execute(name, args).ok, name
-    assert {name for name, _ in calls} == {"baselines", "correlations", "tag_impact", "compare", "anomalies",
-                                           "weekly_summary"}
-    assert [name for name, kwargs in calls if "allow_own" in kwargs] == []
 
 
 def test_the_app_metric_list_names_no_own_id(ring_days, switch, client):

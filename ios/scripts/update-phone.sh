@@ -124,7 +124,7 @@ if [ -e "$stamp" ]; then
 else
     echo "There is no ios/Local.phone-stamp yet: this script has not installed on the phone from this clone."
     echo "After this install it records the team and the bundle id, and from then on refuses any other."
-    echo "Only type yes if this is the same Mac and the same ios/Local.xcconfig you used to install Ring Sync,"
+    echo "Only type yes if this is the same Mac and the same ios/Local.xcconfig you used to install Cracked Oura,"
     echo "and you have not changed the team or bundle id since. If unsure, type no and use Xcode Run once."
     printf 'Type yes to go on: '
     read -r answer || answer=

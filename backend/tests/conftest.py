@@ -166,6 +166,54 @@ def anon_client(app):
     return TestClient(app)
 
 
+class _Answer:
+    """A status code and a body, as the removed web data routes answered."""
+
+    def __init__(self, status_code: int, body: dict):
+        self.status_code, self.body = status_code, body
+
+    def json(self) -> dict:
+        return self.body
+
+
+class _Reads:
+    """
+    data_api's day and night reads and the metric overview, called directly (the phone's /api/app/v1 screens build
+    on them). Each answers as the removed web routes did: 200 with the dict, 400 for a bad argument, 404 for no data.
+    """
+
+    @staticmethod
+    def _call(fn, *args) -> _Answer:
+        from backend.src import data_api
+
+        try:
+            return _Answer(200, fn(*args))
+        except data_api.InvalidInput as e:
+            return _Answer(400, {"detail": str(e)})
+        except data_api.NotFound as e:
+            return _Answer(404, {"detail": str(e)})
+
+    def day(self, day: str) -> _Answer:
+        from backend.src import data_api
+
+        return self._call(data_api.get_day, day)
+
+    def night(self, day: str) -> _Answer:
+        from backend.src import data_api
+
+        return self._call(data_api.get_night, day)
+
+    def overview(self) -> _Answer:
+        from backend.src import data_api
+
+        return self._call(data_api.metrics_overview)
+
+
+@pytest.fixture
+def reads(app):
+    return _Reads()
+
+
 # Synthetic data: 240 days ending on this fixed date, generated with seed 7.
 SYNTHETIC_END = "2026-11-30"
 SYNTHETIC_DAYS = 240

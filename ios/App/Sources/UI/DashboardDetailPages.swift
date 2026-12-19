@@ -140,6 +140,8 @@ public struct MetricPage: Decodable, Equatable, Sendable {
 
     public struct Contributor: Decodable, Equatable, Sendable {
         public let label: String
+        /// 0–100; drawn clamped (`ThemeValues.fraction`).
+        public let value: Double?
         public let display: String
     }
 

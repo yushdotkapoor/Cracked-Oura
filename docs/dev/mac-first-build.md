@@ -73,7 +73,7 @@ directory.
 | xcode-sim-jtest | Builds the `OuraRing (J test)` scheme in Debug for the iOS Simulator: the probe-only J test build of docs/dev/ring-device-tests.md |
 | xcode-device (`--device`) | A signed Debug build for a real iPhone (`generic/platform=iOS`), with the team and bundle id of `ios/Local.xcconfig`. Without both it does not run. |
 | xcode-device-jtest (`--device`) | The same for the `OuraRing (J test)` scheme: the J build as it goes on the phone, with the bundle id plus `.jtest`, which it registers with your team. Installs nothing. |
-| sim-run (`--sim-run`) | Boots an iPhone simulator, installs the fakes build, launches it with `-scriptedFakes` once for each of 17 screens and saves a screenshot of each (below). About 4 minutes. |
+| sim-run (`--sim-run`) | Boots an iPhone simulator, installs the fakes build, launches it with `-scriptedFakes` once for each of 22 screens and saves a screenshot of each (below). About 5 minutes. |
 | xcode-sim-test (`--sim-test`) | `xcodebuild test` on an iPhone simulator: the app's whole test bundle inside the app, including `SimulatorSecurityTests` (the real Keychain, PKCS#12 import and pinned server trust). A few minutes. |
 
 **What the run never touches.** The SwiftPM tests run as you, on your real home folder, so the
@@ -113,25 +113,34 @@ They hold made-up values only. To look at them:
 
     open "ios/mac-results/$(git rev-parse --short=12 HEAD)"
 
-Each has the tabs **Today**, **Status** and **Ring** at the bottom. Say which picture differs from its row, and how.
+Each has the tabs **Today**, **Sleep**, **Trends** and **Ring** at the bottom. Say which picture differs from its row, and how.
 
 | picture | must show |
 |---|---|
-| `sim-launch.png` | Today, without a tap. "Pair your ring"; "Thu, Dec 10, 2026" with the left arrow active and the right one grey; "Sleep is above your usual; …"; Sleep 88, Readiness 83, Activity 80; "Last night" with one bar in four colours, its legend (Deep 1h 30m, REM 1h 35m, Light 4h 5m, Awake 40m) and the figures |
-| `sim-tiles.png` | "Ring synced …" (two hours before the run) "· battery 64%" with **Sync now**; four tiles (HRV, Resting HR, Efficiency, Breathing rate), each with its value, a line such as "Well above usual", its usual range and a blue line over a grey band, with one gap in the line and a dot at its right end; "Great recovery"; "Stood out" |
-| `sim-rest.png` | "This week", "Tags", "Workouts", "A section this app does not know yet." and "Data up to Thu, Dec 10, 07:05" |
-| `sim-locked.png` | a lock and **Unlock with Face ID**; no day and no value |
+| `sim-launch.png` | Today, without a tap, on a dark page. A large "Today" title with a pill "Pair ring" (grey dot) at the top right; under the title "Thu, Dec 10, 2026" with a compact left arrow active and the right one grey, and no "Latest" pill; one card with three rings of equal size side by side, Sleep 88, Readiness 83 and Activity 80, each with its name and a chip under it, then "Sleep is above your usual; …" under a thin line. The "Great recovery" banner and the sections below it may need scrolling |
+| `sim-tiles.png` | a pill with a green dot and the sync time (two hours before the run) and **Sync now** at the top right; under the title the day with its arrows; a green-tinted "Great recovery" banner; "STOOD OUT" with its first rows, each with an "Above usual" or "Below usual" chip. The rest of the stood-out rows and "KEY METRICS" with its tiles may need scrolling |
+| `sim-rest.png` | "THIS WEEK" with its card and "See trends ›"; "TAGS · WORKOUTS" with one card holding both; "A section this app does not know yet." in a plain card; "Data up to Thu, Dec 10, 07:05" |
+| `sim-locked.png` | a lock in a round accent-tinted circle, "Your health data is locked." and a wide filled **Unlock with Face ID**, down the middle; no day and no value |
 | `sim-no-server.png` | "Connect this phone to your server first (Server screen)." and **Connect this phone** |
 | `sim-no-access.png` | "Dashboard access is not set up. …" with the command, and **Get access** |
 | `sim-code.png` | "Type the code your server printed.", an empty field with a grey "ABCD-EFGH", **Continue** and **Cancel** |
-| `sim-stale.png` | an orange sign with "Ring needs attention"; "Can't reach your server. This was loaded at …." and **Retry**; the page below |
-| `sim-status.png` | the Status tab: "Ring RING0001", its lines, **Sync now**, "Server: reachable."; **Send sync log** at the top left and **Server** at the top right |
-| `sim-server.png` | Server, with a way back to Status: "Open a pairing bundle (.ouraring) with this app: …" |
+| `sim-stale.png` | a pill "Attention" with an orange dot at the top right; an orange-tinted banner "Not updated — loaded at …" with **Retry**; the page below it, dimmed |
+| `sim-status.png` | the Ring tab on a dark page, "Ring" at the top and a ⋯ menu at the top right: a card headed "Ring" with "Ring RING0001", "Last sync: …", "Ring battery: 64% (…)", its other lines and **Sync now**; a card headed "Server" with "Server: reachable." |
+| `sim-server.png` | Server on a dark page, with a way back to Ring: "Open a pairing bundle (.ouraring) with this app: …" |
 | `sim-host-again.png` | Server, left and opened again while it asked: still "Connect to your server at scripted.example:27443?" with **Connect** and **Cancel** |
-| `sim-wizard-waiting.png` | the Ring tab: "Finishing a sync with your ring…" and a spinner, no button |
-| `sim-wizard-left.png` | the Ring tab, after a visit to Status during that page: "You left while a sync was finishing. Nothing more was sent to the ring." and **Retry** |
-| `sim-dark.png`, `sim-dark-tiles.png` | as `sim-launch.png` and `sim-tiles.png`, dark; every text and line is easy to see |
-| `sim-large.png`, `sim-large-tiles.png` | the same at the largest text size: no text is cut off or runs over another, and the tiles are in one column |
+| `sim-wizard-waiting.png` | "Ring setup" pushed on the Ring tab, with a way back to Ring: a centred spinner over "Finishing a sync with your ring…", no button |
+| `sim-wizard-left.png` | "Ring setup" still pushed on the Ring tab, after a visit to Trends during that page: "You left while a sync was finishing. Nothing more was sent to the ring." and a filled **Retry** |
+| `sim-sleep.png` | the Sleep tab on a dark page: "Sun, Aug 9, 2026" (the captured night, not Today's Dec 10) between two active arrows; a card with a purple ring around 74 and "74 is a little below your usual range (77–87)." under it, and no "Estimated by the ring" (an export night); a card headed "00:16 → 07:01 · 6h 35m asleep" with the stage lane (rounded bars in four colours on the rows Awake, REM, Light and Deep) and "Heart rate" with a red line. The HRV line (blue) and the times under it, the stages, the numbers and the schedule may need scrolling |
+| `sim-trends.png` | the Trends tab on a dark page: "Mon, Aug 3, 2026 – Sun, Aug 9, 2026" between two active arrows; one card with "A tough week for recovery." in large type over its first sentences, from "You slept 7 h 08 min a night on average, …" to at least "You averaged 10,697 steps a day, …", with a › after "Your sleep score averaged 78, …" and "Your readiness averaged 73, …" and after none of the other four; the later sentences may need scrolling |
+| `sim-metric.png` | the metric screen over Today on a dark page, with a way back and "Sleep score" at the top: a card with a purple ring around 91, a chip "A little above usual", "91 is a little above your usual range (79–88)." and "Usual 79–88"; under it **30 days** chosen of 30 days, 90 days and 1 year; a card headed "30 days" with a purple line over a faint purple band. No "Touch the chart to read a day." line. The dates under the chart, the contributors (Restfulness 66 first) and the Best, Average and Worst cards may need scrolling |
+| `sim-dark.png`, `sim-dark-tiles.png`, `sim-dark-sleep.png` | as `sim-launch.png`, `sim-tiles.png` and `sim-sleep.png`, dark; every text and line is easy to see. Since the app is dark only, each now looks like its default shot |
+| `sim-large.png`, `sim-large-tiles.png`, `sim-large-metric.png` | `sim-launch.png`, `sim-tiles.png` and `sim-metric.png` at the largest text size, so less of each fits: no text is cut off or runs over another. On Today the rings stand one above the other (the first one or two on the first screen); on the tiles picture the banner comes first, and the stood-out rows and the tiles may need scrolling. On the metric screen the ring stops growing at about two thirds of the screen's width, with the chip and the start of the sentence under it; the rest of the sentence, the picker and the chart may need scrolling |
+
+Sleep, Trends and the metric screen are longer than one screen, and `--sim-run` never scrolls: their rows name only
+what the first screen shows. The rest of each (on Sleep the HRV line, the stages, the numbers and the schedule; on
+Trends the week's later sentences, the "Events" banner, the "Unusual days" rows with their chips and the metric list,
+a card per category; on the metric screen the contributors and the Best, Average and Worst cards) is below the fold
+and not photographed.
 
 ## 3. Walkthrough with the scripted fakes
 
@@ -152,14 +161,16 @@ Do not start it by tapping its icon. The icon launches the app without `-scripte
 that is the live app.
 
 This build asks for no permission: no notification or Bluetooth prompt appears, not even on
-page 9 (the live app asks for both there, on the wizard's page P5). The app has three tabs:
-**Today** (it opens there, unlocked, as `sim-launch.png` above), **Status** and **Ring**.
+page 9 (the live app asks for both there, on the wizard's page P5). The app has four tabs:
+**Today** (it opens there, unlocked, as `sim-launch.png` above), **Sleep**, **Trends** and **Ring**.
 
-1. **Status:** shows "Server: reachable." and "Your server's last backup is under 48 hours
-   old.". Pull down to refresh. **Send sync log** (top left) says "There is no sync log yet.": this build keeps none.
-2. **Server** (at the top right of Status): shows "Open a pairing bundle (.ouraring) with this app: …". There is nothing
-   to do here.
-3. **Ring:** shows a "Ring serial" field and **Start**. Type `RING0001` and tap **Start**.
+1. **Ring:** the Server card shows "Server: reachable." and "Your server's last backup is under 48 hours
+   old.". Pull down to refresh. **Send sync log** (in the ⋯ menu at the top right) says "There is no sync log yet.":
+   this build keeps none.
+2. **Server** (in the ⋯ menu): shows "Open a pairing bundle (.ouraring) with this app: …". There is nothing
+   to do here; go back to Ring.
+3. **Ring setup** (**Set up ring** on the Ring card, or the ⋯ menu): shows a "Ring serial" field and **Start**. Type
+   `RING0001` and tap **Start**.
 
 Pages 4 to 24 follow, one by one. A page without buttons shows a spinner and moves on by
 itself.
@@ -189,11 +200,11 @@ itself.
 | 24 | R17 | "The ring is set up. Its key is saved on this phone, on your server and in your written copy. …" | **Done** |
 
 You may also see "Finishing a sync with your ring…" with only a spinner. That page waits for a
-background sync to end; leave it be. Switching tabs while it is up cancels the run, by design.
+background sync to end; leave it be. Switching tabs or going back while it is up cancels the run, by design.
 
-25. **Ring:** back on the start page.
-26. **Status** (pull down to refresh): "Ring RING0001", "Last sync: …", "Batches waiting: …"
-    and "Ring RING0001: fewer than two copies of its key are confirmed …". The scripted
+25. **Ring setup:** back on the start page. Go back to Ring.
+26. **Ring** (pull down to refresh): "Ring RING0001" and "Last sync: …" on the Ring card, "Batches waiting: …"
+    under **Details**, and under NEEDS ATTENTION "Ring RING0001: fewer than two copies of its key are confirmed …". The scripted
     server never confirms copies, so that warning is expected. More warnings about uploads
     can appear, because the fakes have no server to upload to.
 
@@ -215,7 +226,7 @@ buttons, or a crash.
 
 ## 4. The scripted fakes on the iPhone
 
-> **Do not pair the real ring from here.** In the live build, do not tap **Start** on the Ring tab
+> **Do not pair the real ring from here.** In the live build, do not tap **Start** in Ring setup
 > and do not import a pairing bundle as part of these checks. The device tests have their own plan,
 > [ring-device-tests.md](ring-device-tests.md); they never pair. The real pairing is step 6 of
 > [setup.md](../setup.md).
@@ -241,7 +252,7 @@ bundle id" in [setup.md](../setup.md#keep-the-app-its-team-and-its-bundle-id) fi
      so no Bluetooth prompt should appear earlier. If one appears anyway, report it and tap
      **Allow**. At P5, tap **Allow** for both ([setup.md](../setup.md) step 6.3). If you ever tap
      **Don't Allow**, turn it on before reset day in Settings > Privacy & Security > Bluetooth >
-     **Ring Sync**: the wizard finds a refusal only at R5, after the ring has been reset.
+     **Cracked Oura**: the wizard finds a refusal only at R5, after the ring has been reset.
    - The text of that prompt is "Reads your ring's recorded data.". The J test build asks
      with its own text, and the device tests answer **Allow** there too.
 

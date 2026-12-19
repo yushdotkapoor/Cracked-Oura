@@ -1,0 +1,13 @@
+// Installed by deploy/systemd/system-unit.sh: lets the owner, and nobody else, start, stop and restart the
+// cracked-oura system unit without a password, so deploy/update.sh keeps running without sudo. Nothing else:
+// not enable, disable, edit or any other unit.
+polkit.addRule(function (action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        action.lookup("unit") == "cracked-oura.service" &&
+        subject.user == "@USER@") {
+        var verb = action.lookup("verb");
+        if (verb == "start" || verb == "stop" || verb == "restart") {
+            return polkit.Result.YES;
+        }
+    }
+});

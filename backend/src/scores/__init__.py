@@ -1,7 +1,7 @@
 """
-The own scores (design own-1): pure functions on plain-dict nights. This module is the interface the agreement
-script loads (devtools/score_agreement.py, class Scores): version, features, score, candidate, activity_days and
-activity_version.
+The own scores (current SCORE_VERSION; activity: ACTIVITY_VERSION): pure functions on plain-dict nights. This module
+is the interface the agreement script loads (devtools/score_agreement.py, class Scores): version, features, score,
+candidate, activity_days and activity_version.
 """
 
 from datetime import date

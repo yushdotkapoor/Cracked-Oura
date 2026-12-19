@@ -21,7 +21,7 @@ RING_UNSAFE = [("POST", f"{BASE}/status"), ("DELETE", f"{BASE}/status"), ("PATCH
 RING_OTHER_UNSAFE = [("POST", "/api/ring/v2/status"), ("POST", "/api/ring/v1"), ("POST", "/api/ring"),
                      ("DELETE", "/api/ring/"), ("PUT", "/api/ring/x/y")]
 OTHER_UNSAFE = [("POST", "/api/auth/logout"), ("POST", "/api/ringv1/status"), ("POST", "/api/ring-x"),
-                ("POST", "/api/rings"), ("DELETE", "/api/schema"), ("POST", "/api/automation/sync")]
+                ("POST", "/api/rings"), ("DELETE", "/api/ingest/retry"), ("POST", "/api/ingest/zip")]
 
 
 @pytest.mark.parametrize("method, path", RING_UNSAFE)

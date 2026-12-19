@@ -1,9 +1,8 @@
 """
-The data API: plain functions returning the JSON-able dicts that the /api data endpoints return
-(see api/data_routes.py). The AI advisor calls them directly.
+The data API: plain functions returning JSON-able dicts. app_view and app_detail (the phone's
+/api/app/v1 screens) build on them.
 
     from backend.src import data_api
-    data_api.series(["sleep.score", "night.average_hrv"], "2026-09-01", "2026-11-30", "week")
     data_api.get_day("latest")
 
 Conventions:
@@ -22,7 +21,7 @@ import json
 import math
 import re
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, List, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 from sqlalchemy import text
@@ -34,10 +33,6 @@ from .ring.db import sql_datetime
 from .ring.intervals import first_cutover_local
 
 CATEGORIES = ["sleep", "readiness", "activity", "night", "body", "stress"]
-AGGREGATIONS = ("day", "week", "month")
-MAX_SERIES_IDS = 20
-MAX_SERIES_DAYS = 3700
-DEFAULT_SERIES_DAYS = 90
 MIN_DAY = date(1970, 1, 1)
 MAX_DAY = date(2100, 12, 31)
 
@@ -97,12 +92,6 @@ def parse_day(value: DateLike, name: str = "day") -> date:
     return day
 
 
-def _optional_day(value: DateLike, name: str) -> Optional[date]:
-    if value is None or (isinstance(value, str) and not value.strip()):
-        return None
-    return parse_day(value, name)
-
-
 def _iso_day(value: Any) -> Optional[str]:
     if value is None:
         return None
@@ -159,26 +148,6 @@ def _json(value: Any) -> Any:
         except ValueError:
             return None
     return value
-
-
-def _parse_ids(ids: Union[str, Iterable[str], None]) -> List[str]:
-    if ids is None:
-        parts: List[str] = []
-    elif isinstance(ids, str):
-        parts = ids.split(",")
-    else:
-        parts = [str(i) for i in ids]
-    parts = list(dict.fromkeys(p.strip() for p in parts if p and p.strip()))
-    if not parts:
-        raise InvalidInput("ids is required: comma-separated metric ids, e.g. ids=sleep.score,night.average_hrv "
-                           "(see /api/metrics).")
-    if len(parts) > MAX_SERIES_IDS:
-        raise InvalidInput(f"Too many metric ids ({len(parts)}): at most {MAX_SERIES_IDS} per request.")
-    unknown = [p for p in parts if p not in SHARED]
-    if unknown:
-        listed = ", ".join(_clip(u) for u in unknown[:5]) + (" ..." if len(unknown) > 5 else "")
-        raise InvalidInput(f"Unknown metric id(s): {listed} (see /api/metrics).")
-    return parts
 
 
 # --- Queries -----------------------------------------------------------------------------------
@@ -290,7 +259,7 @@ def _main_session(sessions: List[dict]) -> Optional[int]:
 
 
 def metrics_overview() -> dict:
-    """GET /api/metrics: the metric catalogue, the categories and the range of days with data."""
+    """The metric catalogue, the categories and the range of days with data."""
     metrics = [
         {
             "id": m.id, "label": m.label, "unit": m.unit, "category": m.category,
@@ -305,46 +274,6 @@ def metrics_overview() -> dict:
         "categories": list(CATEGORIES),
         "data_range": {"first": rng[0].isoformat(), "last": rng[1].isoformat()} if rng else None,
     }
-
-
-def series(ids: Union[str, Iterable[str], None], start: DateLike = None, end: DateLike = None,
-           agg: Optional[str] = "day") -> dict:
-    """
-    GET /api/metrics/series: one point per day (or week/month) for each metric.
-    Defaults: end = last day with data (today on an empty database), start = end - 89 days.
-    week/month points are the mean of the days with data; `t` is the first day of the period
-    (Monday for weeks), which can be before `start`.
-    """
-    metric_ids = _parse_ids(ids)
-    agg = (agg or "day").strip().lower()
-    if agg not in AGGREGATIONS:
-        raise InvalidInput(f"Invalid agg '{_clip(agg)}': use day, week or month.")
-    start_d = _optional_day(start, "start")
-    end_d = _optional_day(end, "end")
-    engine = _engine()
-    if end_d is None:
-        rng = data_range(engine)
-        end_d = rng[1] if rng else date.today()
-    if start_d is None:
-        start_d = end_d - timedelta(days=DEFAULT_SERIES_DAYS - 1)
-    if start_d > end_d:
-        raise InvalidInput(f"start ({start_d}) must be on or before end ({end_d}).")
-    if (end_d - start_d).days + 1 > MAX_SERIES_DAYS:
-        raise InvalidInput(f"The range is too long: at most {MAX_SERIES_DAYS} days.")
-
-    df = load_daily(metric_ids, start_d, end_d, engine=engine)
-    if agg != "day":
-        if agg == "week":
-            keys = [d - timedelta(days=d.weekday()) for d in df.index]
-        else:
-            keys = [d.replace(day=1) for d in df.index]
-        df = df.astype(float).groupby(pd.Index(keys, name="day"), sort=True).mean().round(4)
-
-    out: Dict[str, List[dict]] = {}
-    for metric_id in metric_ids:
-        column = df[metric_id]
-        out[metric_id] = [{"t": d.isoformat(), "v": _float(v)} for d, v in zip(column.index, column.to_numpy())]
-    return {"start": start_d.isoformat(), "end": end_d.isoformat(), "agg": agg, "series": out}
 
 
 def _contributors(category: str, raw: Any) -> List[dict]:
@@ -364,19 +293,15 @@ def _contributors(category: str, raw: Any) -> List[dict]:
     return out
 
 
-def _tag_dict(row: Any, with_days: bool = False) -> dict:
-    out = {
+def _tag_dict(row: Any) -> dict:
+    return {
         "id": row.id, "code": row.code, "label": row.label,
         "start_time": local_time(row.start_time), "end_time": local_time(row.end_time),
     }
-    if with_days:
-        out["day"] = _iso_day(row.day)
-        out["night_day"] = _iso_day(row.night_day)
-    return out
 
 
 def get_day(day: DateLike) -> dict:
-    """GET /api/day/{day}: everything about one day (`day` = YYYY-MM-DD or 'latest')."""
+    """Everything about one day (`day` = YYYY-MM-DD or 'latest')."""
     engine = _engine()
     with engine.connect() as conn:
         d = _resolve_day(conn, day, DAY_TABLES, "data")
@@ -492,7 +417,7 @@ def _values(raw: Any) -> List[dict]:
 
 
 def get_night(day: DateLike) -> dict:
-    """GET /api/nights/{day}: every sleep session that ends on `day`, with 5-minute detail."""
+    """Every sleep session that ends on `day`, with 5-minute detail."""
     engine = _engine()
     with engine.connect() as conn:
         d = _resolve_day(conn, day, NIGHT_TABLES, "sleep data")
@@ -536,47 +461,3 @@ def get_night(day: DateLike) -> dict:
             "movement": _values(s["movement_30_sec"]),
         })
     return {"day": d.isoformat(), "prev_day": prev_day, "next_day": next_day, "sessions": sessions}
-
-
-def list_tags(start: DateLike = None, end: DateLike = None) -> dict:
-    """
-    GET /api/tags: tags logged between start and end (inclusive; all tags by default), plus a
-    per-code summary sorted by count.
-    """
-    start_d = _optional_day(start, "start")
-    end_d = _optional_day(end, "end")
-    if start_d and end_d and start_d > end_d:
-        raise InvalidInput(f"start ({start_d}) must be on or before end ({end_d}).")
-    events = load_tag_events(start_d or MIN_DAY, end_d or MAX_DAY, engine=_engine())
-    tags = [_tag_dict(t, with_days=True) for t in events.itertuples()]
-
-    summary: Dict[Any, dict] = {}
-    for t in tags:
-        entry = summary.setdefault(t["code"], {"code": t["code"], "label": t["label"], "count": 0,
-                                               "first": t["day"], "last": t["day"]})
-        entry["count"] += 1
-        if t["day"]:
-            entry["first"] = min(filter(None, (entry["first"], t["day"])))
-            entry["last"] = max(filter(None, (entry["last"], t["day"])))
-    ordered = sorted(summary.values(), key=lambda e: (-e["count"], str(e["label"]).lower()))
-    return {"tags": tags, "summary": ordered}
-
-
-def import_report() -> dict:
-    """GET /api/import/report: the report the importer wrote after the last import."""
-    from .ingestion import manager
-
-    path = manager.import_report_path()
-    try:
-        content = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        raise NotFound("No import report yet: import an Oura export first.") from None
-    except OSError:
-        raise NotFound("The last import report can't be read.") from None
-    try:
-        report = json.loads(content)
-    except ValueError:
-        raise NotFound("The last import report is damaged: import again to replace it.") from None
-    if not isinstance(report, dict) or not isinstance(report.get("files"), list):
-        raise NotFound("The last import report is damaged: import again to replace it.")
-    return report

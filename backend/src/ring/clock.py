@@ -30,6 +30,9 @@ Readings of the text where it leaves room, and the choice made here:
   result has lo > hi.
 - `Change.inserts` is sorted and holds each range once; `Change.appends` is in segment order.
 - `bind_batch` refuses rows that are not in strictly rising `seq` order or that repeat a record id.
+- A phone anchor that no R segment absorbs and that implies the counter ran faster than wall time against its
+  neighbours is left out of the table and placed ("dropped", -1) (PKG-8, ruling Q1 on audit finding drain-7; the
+  rule is `_inconsistent`'s).
 - A date outside [DATE_MIN_MS, DATE_MAX_MS] is left undated (final audit server-decode-2): an absurd anchor
   `ring_ms` (or phone anchor) can convert a record to before year 1, which no date type holds. Such a date
   cannot be a real reading, and E1 has nothing to say about it.
@@ -47,6 +50,7 @@ design amendment.
 from __future__ import annotations
 
 from bisect import bisect_left
+from heapq import heapify, heappop, heappush
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Iterable, Mapping, Optional, Sequence
@@ -56,6 +60,7 @@ __all__ = [
     "build_segments", "convert", "bind_batch", "date_record", "ring_ms_range", "diff",
     "MIN_ANCHOR_UNIX_MS", "TOLERANCE_MS", "TOLERANCE_DIVISOR", "ABSORB_EARLY_MS", "ABSORB_LATE_MS",
     "SEEN_SLACK_MS", "RUN_MAX_STEP_MS", "RUN_SLACK_MS", "DATE_MIN_MS", "DATE_MAX_MS", "in_date_range",
+    "CHECK_NEIGHBOURS",
 ]
 
 MIN_ANCHOR_UNIX_MS = 1_735_689_600_000   # 2025-01-01T00:00:00Z: an earlier anchor means the clock was never set
@@ -68,6 +73,7 @@ RUN_MAX_STEP_MS = 3_600_000              # continuity: at most one hour of count
 RUN_SLACK_MS = 60_000                    # continuity: rows in between stay within this of the two ends
 DATE_MIN_MS = 0                          # 1970-01-01: a date or 0x76 bound outside these two is undated ...
 DATE_MAX_MS = 32_503_680_000_000         # ... 3000-01-01; both far from the ends of Python's datetime
+CHECK_NEIGHBOURS = 8                     # PKG-8: a phone anchor is checked against this many anchors each side
 
 
 @dataclass(frozen=True)
@@ -94,7 +100,8 @@ class Segment:
 class Table:
     """
     The segments in order, and for every anchor given (and not before 2025) where it went:
-    placed[(kind, id)] = ("kept", i) | ("skipped", i) | ("absorbed", -1), i the segment index.
+    placed[(kind, id)] = ("kept", i) | ("skipped", i) | ("absorbed", -1) | ("dropped", -1), i the segment index.
+    "dropped": a phone anchor the consistency check (`_inconsistent`) left out.
     """
     segments: tuple[Segment, ...]
     placed: Mapping[tuple[str, int], tuple[str, int]]
@@ -165,6 +172,72 @@ def _group(anchors: list[Anchor], kind: str) -> tuple[list[Segment], list[tuple[
     return [_segment(kind, g) for g in groups], where
 
 
+def _inconsistent(anchors: list[Anchor]) -> set[tuple[str, int]]:
+    """
+    The phone anchors to leave out (audit finding drain-7, ruling Q1 of PKG-8): those implying that the ring's
+    counter ran faster than wall time. A counter can fall behind wall time (a stall, a reboot) but never run ahead
+    of it, and the ring's own anchors are its clock, so R anchors are never left out. `build_segments` passes the
+    R anchors and only the phone anchors no R segment absorbed: an absorbed one dates nothing.
+
+    Taken in wall-time order (unix_ms, then ring_ms, kind, id), an anchor `second` after `first` conflicts with it
+    when the counter gained more than wall time between them: origin(first) - origin(second) > the segment
+    split's tolerance, max(30 min, wall distance / 50), plus ABSORB_EARLY_MS, the most a correct phone anchor may
+    be early against the ring's clock (a phone anchor is otherwise an upper bound, late, never early). Within that
+    limit either way the two agree. Each phone anchor is compared with the CHECK_NEIGHBOURS anchors on each side
+    in that order.
+
+    One conflict does not say which of the two is wrong, so the phone anchor with the most conflicts is left out
+    first; on a tie the one that agrees with fewer neighbours, then the newer (the higher id: drain-3's stale
+    anchors are the newer ones). Its conflicts and agreements stop counting, and so on until no conflict is left.
+    A single wrong anchor among right ones conflicts with each of its right neighbours, and each of them only with
+    it, so only it goes. Every step depends on the set of anchors only, never on the order they are given in.
+
+    shortcut: the vote is local, so a run of more than CHECK_NEIGHBOURS phone anchors wrong by the same shift
+    outvotes the right ones next to it. On a phone-only ring a run of 9 stale anchors keeps all 9 and drops the 8
+    right anchors after it; a run of 9 counter-ahead anchors keeps 1 of them (test_a_run_of_nine_...). Runs of 1 or
+    2 never drop a right anchor, and in runs of 1 to 8 with R anchors every 10 minutes no record was misdated
+    except before a stale newest anchor (the end-of-history limit) (review b88bb150). A bad anchor with no right
+    one among its neighbours is kept. Upgrade (a wider or global vote, needing a design ruling: the literal "any
+    earlier anchor" rule is worse for stale anchors) if `dropped anchors` is ever seen with runs of wrong phone
+    anchors in the sync log.
+    """
+    order = sorted(anchors, key=lambda a: (a.unix_ms, a.ring_ms, a.kind, a.id))
+    conflicts: dict[tuple[str, int], list[tuple[str, int]]] = {}
+    agrees: dict[tuple[str, int], list[tuple[str, int]]] = {}
+    for i, a in enumerate(order):
+        if a.kind != "P":
+            continue
+        fast = conflicts[_key(a)] = []
+        same = agrees[_key(a)] = []
+        for j in range(max(0, i - CHECK_NEIGHBOURS), min(len(order), i + CHECK_NEIGHBOURS + 1)):
+            if j == i:
+                continue
+            first, second = (order[j], a) if j < i else (a, order[j])
+            ahead = (first.unix_ms - first.ring_ms) - (second.unix_ms - second.ring_ms)
+            limit = _tolerance(second.unix_ms - first.unix_ms) + ABSORB_EARLY_MS
+            if ahead > limit:
+                fast.append(_key(order[j]))
+            elif ahead >= -limit:
+                same.append(_key(order[j]))
+    n_fast = {k: len(v) for k, v in conflicts.items()}
+    n_same = {k: len(v) for k, v in agrees.items()}
+    heap = [(-n_fast[k], n_same[k], -k[1], k) for k in n_fast if n_fast[k]]
+    heapify(heap)
+    dropped: set[tuple[str, int]] = set()
+    while heap:
+        f, s, _, k = heappop(heap)
+        if k in dropped or (-f, s) != (n_fast[k], n_same[k]):
+            continue                                    # left out already, or an outdated entry
+        dropped.add(k)
+        for counts, neighbours in ((n_fast, conflicts[k]), (n_same, agrees[k])):
+            for other in neighbours:
+                if other in counts and other not in dropped:
+                    counts[other] -= 1
+                    if n_fast[other]:
+                        heappush(heap, (-n_fast[other], n_same[other], -other[1], other))
+    return dropped
+
+
 def build_segments(anchors: Iterable[Anchor]) -> Table:
     """The segment table of a ring's anchors. The result does not depend on the order they are given in."""
     ring: list[Anchor] = []
@@ -188,6 +261,10 @@ def build_segments(anchors: Iterable[Anchor]) -> Table:
             placed[_key(p)] = ("absorbed", -1)
         else:
             free.append(p)
+    # After absorption: an absorbed anchor dates nothing, so the check never turns one into a dropped one.
+    dropped = _inconsistent(ring + free)
+    placed.update(dict.fromkeys(dropped, ("dropped", -1)))
+    free = [p for p in free if _key(p) not in dropped]
     p_segments, p_where = _group(free, "P")
 
     tagged = [("R", n, s) for n, s in enumerate(r_segments)] + [("P", n, s) for n, s in enumerate(p_segments)]

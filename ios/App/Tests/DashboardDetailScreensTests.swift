@@ -63,7 +63,8 @@ final class DashboardDetailScreensTests: XCTestCase {
         XCTAssertEqual(line.points.map(\.run), [0, 0, 1, 2, 2])
         XCTAssertEqual(line.points.map(\.isAlone), [false, false, true, false, false])
         XCTAssertTrue(line.range.contains(50) && line.range.contains(54))
-        XCTAssertEqual(line.text(at: 770, origin: face.origin), "22:36 · 52 bpm", "the nearest point")
+        XCTAssertEqual(line.value(at: 770), "52 bpm", "the nearest point")
+        XCTAssertTrue(face.reading(at: 770)?.hasPrefix("22:36 · 52 bpm") == true, "the finger's time, then each line")
         XCTAssertEqual(line.summary, "Heart rate from 50 bpm to 54 bpm")
         XCTAssertEqual(face.clock(600), "22:34")
         XCTAssertNil(NightLine(NightSeries(start: "2026-12-09T22:34:00", t: [0, 60], v: [nil, nil]), origin: 0, label: "", unit: ""))
@@ -103,6 +104,8 @@ final class DashboardDetailScreensTests: XCTestCase {
         XCTAssertEqual(chart.text(at: 3), "Sat, Nov 14, 2026 · bedtime 00:34 · wake 08:34")
         XCTAssertNil(chart.text(at: 30))
         XCTAssertEqual(chart.rows.map(\.label), ["Bedtime", "Wake time"])
+        XCTAssertEqual(chart.axisDay(3), "Nov 14")
+        XCTAssertEqual(chart.rows.first?.range, "22:24–23:30")
         XCTAssertEqual(chart.rows.first?.usual, "Usual 22:24–23:30")
         // A nap: no schedule, and its totals are not compared.
         let nap = SleepFace(try Self.night { json in
@@ -149,10 +152,9 @@ final class DashboardDetailScreensTests: XCTestCase {
         XCTAssertEqual(face.sentence, "91 is a little above your usual range (79–88).")
         XCTAssertEqual(face.stats, [
             MetricFace.StatRow(title: "Best", display: "97", detail: "Fri, Nov 6, 2026"),
-            MetricFace.StatRow(title: "Worst", display: "63", detail: "Sun, Nov 15, 2026"),
             MetricFace.StatRow(title: "Average", display: "83", detail: "30 days with a value"),
-        ])
-        XCTAssertEqual(face.contributors.first?.label, "Deep sleep")
+            MetricFace.StatRow(title: "Worst", display: "63", detail: "Sun, Nov 15, 2026"),
+        ], "the three cards, left to right")
         let neither = MetricFace(try Self.metric { json in
             var stats = json["stats"] as? [String: Any] ?? [:]
             (stats["best"], stats["worst"], stats["count"]) = (NSNull(), NSNull(), 1)
@@ -191,6 +193,116 @@ final class DashboardDetailScreensTests: XCTestCase {
         // A clock metric is written as a time.
         let bedtime = MetricFace(try Self.metric("metric_ring_only"))
         if bedtime.title == "Bedtime" { XCTAssertEqual(bedtime.label(25.5), "01:30") }
+    }
+
+    func testTheHeroIsARingForAScoreOnly() throws {
+        let score = MetricFace(try Self.metric())
+        XCTAssertEqual(score.score, .sleep)
+        XCTAssertEqual(score.signal, .family(.sleep))
+        XCTAssertEqual(score.value, 91)
+        XCTAssertEqual(score.phrase, "A little above usual")
+        XCTAssertEqual(score.vs, .above)
+        // Weakest first; equal values keep the server's order.
+        XCTAssertEqual(score.contributors.map(\.label), ["Restfulness", "Efficiency", "REM sleep", "Timing", "Deep sleep", "Latency", "Total sleep"])
+        let hrv = MetricFace(try Self.metric("metric_mixed"))
+        XCTAssertNil(hrv.score, "a number, not a ring")
+        XCTAssertEqual(hrv.signal, .hrv)
+        XCTAssertEqual(hrv.contributors, [])
+        XCTAssertEqual(MetricFace.score("readiness.score"), .readiness)
+        XCTAssertEqual(MetricFace.score("activity.score"), .activity)
+        XCTAssertNil(MetricFace.score("sleep.deep_sleep"))
+        XCTAssertNil(MetricFace.score("body.score"))
+        XCTAssertEqual(MetricFace.score("own.sleep_score"), .sleep)
+        XCTAssertEqual(MetricFace.score("own.readiness_score"), .readiness)
+        XCTAssertNil(MetricFace.score("own.sleep"))
+        XCTAssertFalse(score.own)
+        XCTAssertNil(score.about, "Oura's page says nothing of ours")
+        // Our own score: its family's ring marked as ours, the catalogue's "not Oura's" line, its contributors weakest first.
+        let own = MetricFace(try Self.metric("metric_own_ring_only"))
+        XCTAssertEqual(own.score, .readiness)
+        XCTAssertTrue(own.own)
+        XCTAssertEqual(own.about, "Computed by Cracked Oura from the ring's own data; not Oura's score and not on its scale")
+        XCTAssertEqual(own.contributors.map(\.label), ["Resting heart rate", "Body temperature", "HRV balance", "Sleep balance", "Previous night", "Early-night HRV (not counted)"])
+        XCTAssertEqual(own.stats.map(\.display), ["100", "92", "83"])
+        XCTAssertEqual(MetricFace.signal("night.lowest_heart_rate"), .heartRate)
+        XCTAssertEqual(MetricFace.signal("night.average_breath"), .breath)
+        XCTAssertEqual(MetricFace.signal("body.skin_temp"), .temperature)
+        XCTAssertEqual(MetricFace.signal("activity.steps"), .steps)
+        XCTAssertEqual(MetricFace.signal("readiness.recovery_index"), .family(.readiness))
+        XCTAssertEqual(MetricFace.signal("night.efficiency"), .family(.sleep))
+        // Without a value or a usual range the chip is not drawn; a missing contributor value sorts last.
+        let unknown = MetricFace(try Self.metric { json in
+            var current = json["current"] as? [String: Any] ?? [:]
+            current["vs_usual"] = "unknown"
+            json["current"] = current
+            var rows = json["contributors"] as? [[String: Any]] ?? []
+            rows[0]["value"] = NSNull()
+            json["contributors"] = rows
+        })
+        XCTAssertNil(unknown.phrase)
+        XCTAssertEqual(unknown.contributors.last?.label, "Deep sleep")
+        XCTAssertEqual(score.axisDay(0), "Nov 1")
+        XCTAssertEqual(score.axisDay(29), "Nov 30")
+    }
+
+    func testTheNightsHeroStagesAndNumbers() throws {
+        let export = SleepFace(try Self.night("night_export_only"))
+        XCTAssertEqual(export.hero?.display, "74", "the score")
+        XCTAssertEqual(export.hero?.value, 74)
+        XCTAssertEqual(export.hero?.sentence, "74 is a little below your usual range (77–87).")
+        XCTAssertEqual(export.stageRows.map(\.stage), [.awake, .rem, .light, .deep], "the lane's order")
+        XCTAssertEqual(export.stageRows.map(\.percent), ["2%", "16%", "59%", "22%"], "10 min, 1h 5m, 4h, 1h 30m")
+        XCTAssertEqual(export.stageRows.reduce(0) { $0 + $1.share }, 1, accuracy: 1e-9)
+        XCTAssertEqual(export.numbers.map(\.id), ["night.total_sleep", "night.efficiency", "night.latency", "night.lowest_heart_rate",
+                                                  "night.average_hrv", "night.average_breath"], "no stage twice")
+        XCTAssertEqual(export.span, "00:16 → 07:01 · 6h 35m asleep")
+        XCTAssertFalse(export.isRingNight)
+        let lane = try XCTUnwrap(export.stages)
+        XCTAssertEqual(lane.stage(at: lane.spans[0].start), lane.spans[0].stage)
+        XCTAssertNil(lane.stage(at: -1))
+        XCTAssertTrue(lane.summary.contains("Deep "), lane.summary)
+        // A ring night: no score, so the total sleep leads, and no stage rows (no deep, light or REM).
+        let ring = SleepFace(try Self.night())
+        XCTAssertNil(ring.score)
+        XCTAssertEqual(ring.hero?.id, "night.total_sleep")
+        XCTAssertEqual(ring.stageRows, [])
+        XCTAssertEqual(ring.numbers.map(\.id), ["night.awake_time", "night.efficiency", "night.latency", "night.lowest_heart_rate", "night.average_hrv"])
+        XCTAssertTrue(ring.numbers.first?.spoken.hasPrefix("Awake time, 39 min, est., Well below usual, Usual ") == true, "est. for VoiceOver only")
+        XCTAssertEqual(ring.numbers.first?.vs, .wellBelow)
+        XCTAssertEqual(ring.span, "22:24 → 07:16 · 8h 13m asleep")
+        let reading = try XCTUnwrap(ring.reading(at: 600))
+        XCTAssertTrue(reading.hasPrefix("22:34 · ") && reading.contains(" bpm") && reading.contains(" ms"), reading)
+        XCTAssertEqual(try XCTUnwrap(SleepFace.minutes(try XCTUnwrap(try Self.night("night_export_only").session.totals.first))), 395, accuracy: 1e-9, "6h 35m")
+    }
+
+    private static func totals(_ change: @escaping (inout [[String: Any]]) -> Void) -> (inout [String: Any]) -> Void {
+        editSession { s in
+            var rows = s["totals"] as? [[String: Any]] ?? []
+            change(&rows)
+            s["totals"] = rows
+        }
+    }
+
+    func testAStageShareIsRoundedNotCut() throws {
+        // 10.6 of 405.6 minutes is 2.61%.
+        let face = SleepFace(try Self.night("night_export_only", Self.totals { rows in
+            if let awake = rows.firstIndex(where: { $0["id"] as? String == "night.awake_time" }) { rows[awake]["value"] = 10.6 }
+        }))
+        XCTAssertEqual(face.stageRows.first?.stage, .awake)
+        XCTAssertEqual(face.stageRows.first?.percent, "3%")
+    }
+
+    func testNoStageRowsWithoutDeepSleep() throws {
+        let face = SleepFace(try Self.night("night_export_only", Self.totals { rows in rows.removeAll { $0["id"] as? String == "night.deep_sleep" } }))
+        XCTAssertEqual(face.stageRows, [], "light and REM alone are not the night's stages")
+        XCTAssertTrue(face.numbers.contains { $0.id == "night.light_sleep" }, "their times stay as numbers")
+    }
+
+    /// Deep and light without REM are not the night's stages either (M6): no rows, no shares.
+    func testNoStageRowsWithoutREM() throws {
+        let face = SleepFace(try Self.night("night_export_only", Self.totals { rows in rows.removeAll { $0["id"] as? String == "night.rem_sleep" } }))
+        XCTAssertEqual(face.stageRows, [], "no stage row and no share")
+        XCTAssertTrue(face.numbers.contains { $0.id == "night.deep_sleep" }, "their times stay as numbers")
     }
 
     // MARK: Trends
@@ -259,9 +371,10 @@ final class DashboardDetailScreensTests: XCTestCase {
         at.go(.metric(route))
         at.go(.metric(route))
         XCTAssertEqual(at.trendsPath, [route, route])
-        at.pane = .status
+        at.pane = .ring
         at.go(.metric(route))
-        XCTAssertEqual([at.todayPath.count, at.sleepPath.count, at.trendsPath.count], [1, 1, 2], "never over Status or Ring")
+        XCTAssertEqual([at.todayPath.count, at.sleepPath.count, at.trendsPath.count], [1, 1, 2], "never over Ring")
+        XCTAssertEqual(at.ringPath, [])
         at.go(.night(Self.day))
         XCTAssertEqual(at.pane, .sleep)
         XCTAssertEqual(at.night, NightChoice(day: Self.day))

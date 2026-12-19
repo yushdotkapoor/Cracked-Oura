@@ -47,6 +47,17 @@ final class DashboardDetailPagesTests: XCTestCase {
         XCTAssertEqual(count, 16)
     }
 
+    /// Our own score's page (N9): the shared shape, decoded whole.
+    func testTheOwnMetricFixtureDecodes() throws {
+        let name = "metric_own_ring_only"
+        let body = try Self.fixture(name)
+        let parsed = try XCTUnwrap(DetailBody.parse(body, for: try Self.path("metric", body)), name)
+        try Self.compare(parsed, with: try Self.raw(body), name)
+        guard case .metric(let page) = parsed else { return XCTFail(name) }
+        XCTAssertEqual(page.id.text, "own.readiness_score")
+        XCTAssertEqual(page.contributors.map(\.label).last, "Previous night")
+    }
+
     /// What was decoded is all there was: counts and values against the raw JSON.
     static func compare(_ parsed: DetailBody, with json: [String: Any], _ name: String) throws {
         func list(_ value: Any?) -> [Any] { value as? [Any] ?? [] }
@@ -74,6 +85,7 @@ final class DashboardDetailPagesTests: XCTestCase {
             XCTAssertEqual(page.stats.worst?.display, (stats["worst"] as? [String: Any])?["display"] as? String, name)
             XCTAssertEqual(page.stats.average?.display, (stats["average"] as? [String: Any])?["display"] as? String, name)
             XCTAssertEqual(page.contributors.map(\.label), list(json["contributors"]).map { object($0)["label"] as? String ?? "" }, name)
+            XCTAssertEqual(page.contributors.map(\.value), list(json["contributors"]).map { (object($0)["value"] as? NSNumber)?.doubleValue }, name)
         case .week(let page):
             XCTAssertEqual(page.headline, json["headline"] as? String, name)
             XCTAssertEqual(page.sentences.count, list(json["sentences"]).count, name)
@@ -85,6 +97,20 @@ final class DashboardDetailPagesTests: XCTestCase {
             XCTAssertEqual(page.groups.map(\.label), list(json["groups"]).map { object($0)["label"] as? String ?? "" }, name)
             XCTAssertEqual(page.groups.map(\.metrics.count), list(json["groups"]).map { list(object($0)["metrics"]).count }, name)
         }
+    }
+
+    /// The 0–100 value of each contributor, which the bars draw.
+    func testTheContributorValuesDecode() throws {
+        let body = try Self.fixture("metric_export_only")
+        guard case .metric(let page)? = DetailBody.parse(body, for: try Self.path("metric", body)) else { return XCTFail("the metric") }
+        XCTAssertEqual(page.contributors.map(\.label), ["Deep sleep", "Efficiency", "Latency", "REM sleep", "Restfulness", "Timing", "Total sleep"])
+        XCTAssertEqual(page.contributors.map(\.value), [100, 85, 100, 87, 66, 97, 100])
+        XCTAssertEqual(page.contributors.map(\.display), ["100", "85", "100", "87", "66", "97", "100"])
+        var json = try Self.raw(body)
+        json["contributors"] = [["label": "Timing", "value": NSNull(), "display": "–"], ["label": "Latency", "display": "–"]]
+        let missing = Array(try JSONSerialization.data(withJSONObject: json))
+        guard case .metric(let without)? = DetailBody.parse(missing, for: try Self.path("metric", body)) else { return XCTFail("null and absent") }
+        XCTAssertEqual(without.contributors.map(\.value), [nil, nil])
     }
 
     func testTheFixturesCoverWhatTheScreensBranchOn() throws {

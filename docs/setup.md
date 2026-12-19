@@ -1,7 +1,7 @@
 # Setup: the one guide
 
-This is the only page you follow to set up and run Cracked Oura with the **Ring Sync** iPhone app
-and an Oura Ring 5 read over Bluetooth with your own key. Do the steps in order. Each step starts
+This is the only page you follow to set up and run Cracked Oura (your server and its iPhone app,
+**Cracked Oura** on the home screen) with an Oura Ring 5 read over Bluetooth with your own key. Do the steps in order. Each step starts
 with where it runs:
 
 - **Server:** the always-on Linux machine, in a terminal, as the user the `cracked-oura` service runs
@@ -64,22 +64,15 @@ new terminal without that variable.
 Every Server command below runs from `~/Oura`. In a new terminal, run `cd ~/Oura` and
 `echo "${CRACKED_OURA_DATA_DIR-unset}"` first; the second must print `unset`.
 
-### 1.2 Server: install the backend and the web UI
+### 1.2 Server: install the backend
 
 ```sh
 python3 --version
 python3 -m venv backend/venv
 backend/venv/bin/python -m pip install -r backend/requirements.txt
-backend/venv/bin/python -m playwright install chromium
-cd frontend
-npm ci --legacy-peer-deps
-npm run build:web
-cd ..
-ls frontend/dist/index.html
 ```
 
-**Success:** the first line prints 3.11 or later, and the last line lists the file. Chromium is the
-hidden browser for the Oura sign-in.
+**Success:** the first line prints 3.11 or later, and pip ends without an error.
 
 **If it fails:**
 
@@ -93,20 +86,60 @@ hidden browser for the Oura sign-in.
   uv pip install --python backend/venv/bin/python -r backend/requirements.txt
   ```
 
-- Use `npm run build:web`, never `npm run build`. That one is the desktop app's build: it deletes
-  `frontend/dist` and then fails on PyInstaller.
-
-### 1.3 Server: set the dashboard password
+### 1.3 Server: set the owner password
 
 ```sh
 backend/venv/bin/python -m backend.src.cli set-password
 ```
 
-Pick a strong password and keep it in your password manager.
+Pick a strong password and keep it in your password manager. The CLI signs in with it, for example
+to import an Oura export (6.10).
 
 **Success:** `Password set. All existing browser/phone sessions have been signed out.`
 
 ### 1.4 Server: run it as a service
+
+The recommended way is a **sandboxed system unit** that runs as you (not as root): it sees this checkout
+and its Python read-only, its data directory read-write, and nothing else of your home (not your shell
+files, `~/.ssh`, `~/.config/systemd`, or the certificate directory `pki/`). Run from `~/Oura`, as yourself:
+
+```sh
+cd ~/Oura
+sudo deploy/systemd/system-unit.sh install
+sudo loginctl enable-linger "$USER"
+```
+
+`install` writes `/etc/systemd/system/cracked-oura.service` with this checkout, your user and your data
+directory (with `CRACKED_OURA_DATA_DIR` set, pass it: `sudo CRACKED_OURA_DATA_DIR=... deploy/...`), and a
+polkit rule that lets only you start, stop and restart it without a password (so `deploy/update.sh`
+runs without sudo). It starts the service and waits for `/api/health`. Lingering keeps the backup timer
+(a user unit, step 3) running after you log out. Then check:
+
+```sh
+sudo deploy/systemd/system-unit.sh check
+systemctl is-active cracked-oura
+loginctl show-user "$USER" -p Linger
+```
+
+**Success:** `check` prints `ok:` four times (the checkout read-only, the data directory read-write,
+`pki` and `/run/user` inaccessible) and an exposure line with a score around 1.0 (anything up to 2 is
+fine; the word after it, such as `OK` or `SAFE`, depends on the systemd version); then `active`, then
+`Linger=yes`.
+
+**If it fails:** send what it printed and the last lines of the log:
+
+```sh
+journalctl -u cracked-oura --since "-5 min" --no-pager
+```
+
+Reading the system unit's log without sudo needs your user in the group `adm` or `systemd-journal`
+(`id -nG` lists them); `deploy/update.sh` reads it too.
+
+To go back to the user unit below: `sudo deploy/systemd/system-unit.sh remove`, then
+`systemctl --user enable --now cracked-oura`.
+
+**The older way, a user unit** (on hosts that restrict unprivileged user namespaces, as Ubuntu 24.04 does,
+its sandbox lines are silently skipped):
 
 ```sh
 mkdir -p ~/.config/systemd/user
@@ -116,21 +149,22 @@ systemctl --user enable --now cracked-oura
 sudo loginctl enable-linger "$USER"
 ```
 
-Lingering keeps your user's services and timers running after you log out. Then check:
+Check it with `systemctl --user is-active cracked-oura`; its log is `journalctl --user -u cracked-oura`.
+
+**From the user unit to the system unit**, from `~/Oura`, one line at a time:
 
 ```sh
-for _ in $(seq 60); do curl -fs http://127.0.0.1:27419/api/health && break; sleep 0.5; done; echo
-systemctl --user is-active cracked-oura
-loginctl show-user "$USER" -p Linger
+systemctl --user disable --now cracked-oura
+sudo deploy/systemd/system-unit.sh install
+sudo deploy/systemd/system-unit.sh check
 ```
 
-**Success:** `{"ok":true}`, then `active`, then `Linger=yes`. The first line waits up to 30 seconds.
+`install` refuses while the user unit is enabled or anything but the system unit listens on port 27419.
+Run again, it re-renders the system unit and restarts it. The user unit's file stays in
+`~/.config/systemd/user`, disabled, for the way back.
 
-**If it fails:** send the last lines of the log:
-
-```sh
-journalctl --user -u cracked-oura --since "-5 min" --no-pager
-```
+Every other command in these docs for the service (`systemctl stop`, `start`, `journalctl -u`) is for the
+system unit; with the user unit, add `--user` (`deploy/doctor.sh` says which one runs).
 
 The service listens on `127.0.0.1:27419` only. Never open port 27419 to the internet or forward it on
 your router. Step 2 is the only way in from outside.
@@ -138,8 +172,7 @@ your router. Step 2 is the only way in from outside.
 ## 2. Remote access
 
 nginx answers only devices that hold a key you issued. Everyone else gets a closed connection, with
-no login page. The iPhone app needs this setup: Tailscale or an SSH tunnel (README) are not enough
-for it.
+no login page. The iPhone app needs this setup: Tailscale or an SSH tunnel are not enough for it.
 
 ### 2.1 Server: make the private CA for your DNS name
 
@@ -148,7 +181,7 @@ deploy/remote-access/oura-access.sh list
 ```
 
 - It prints `Address: https://<host>:<port> …`: remote access is set up already. Don't run `init`
-  again. Go to 2.2.
+  again. Go to 2.3.
 - It prints `error: run 'oura-access.sh init <hostname>' first`: run the two lines below. Type your DNS
   name at the prompt.
 
@@ -172,16 +205,10 @@ deploy/remote-access/oura-access.sh list
 
 **Success:** `deploy/remote-access/oura-access.sh list` prints `Address: https://…:27443 …`.
 
-### 2.2 Server: a key for each browser device
+### 2.2 Server: a key for each browser device (no longer used)
 
-Not with `sudo`:
-
-```sh
-deploy/remote-access/oura-access.sh add-device mac
-deploy/remote-access/oura-access.sh add-device iphone
-```
-
-**Success:** each prints the files it made, under `~/.local/share/CrackedOura/pki/devices/`.
+No longer used: it made keys for the web dashboard in a browser, which is gone. The app gets its own key
+in 5.2.
 
 ### 2.3 Server: install the nginx site, then forward the port
 
@@ -208,55 +235,14 @@ Know its limit: this step runs the checkout's own `oura-access.sh` and template 
 service runs as your user from that same checkout. So whoever takes over the service can change what
 this step runs; its checks on `pki/` do not prevent that.
 
-### 2.4 Mac: install the device keys on the Mac and the iPhone
+### 2.4 Mac: install the device keys on the Mac and the iPhone (no longer used)
 
-Type the name you use to reach the server with ssh (as in `ssh <name>`) when `read` waits, then
-Return. The folder is not in Desktop or Documents, which may sync to iCloud.
+No longer used: it installed the browser keys of 2.2. The app installs its own in 5.6.
 
-```sh
-read -r SERVER
-mkdir -m 700 ~/oura-bundle
-scp "$SERVER:.local/share/CrackedOura/pki/devices/mac.mobileconfig" ~/oura-bundle/
-scp "$SERVER:.local/share/CrackedOura/pki/devices/iphone.mobileconfig" ~/oura-bundle/
-open ~/oura-bundle
-```
+### 2.5 Mac: sign in to Oura (the export automation) (no longer used)
 
-- **Mac:** double-click `mac.mobileconfig`, then install it in System Settings (search for
-  "Profiles").
-- **iPhone:** in the Finder window, Control-click `iphone.mobileconfig`, choose **Share** >
-  **AirDrop** and pick the iPhone. On the iPhone, install it in Settings (**Profile Downloaded**).
-  Then turn on the CA: Settings > General > About > Certificate Trust Settings.
-
-Each asks for its password. Read it on the server and type it; never copy a password file to the Mac:
-
-```sh
-cat ~/.local/share/CrackedOura/pki/devices/mac.password
-cat ~/.local/share/CrackedOura/pki/devices/iphone.password
-```
-
-Then delete the copies on the Mac:
-
-```sh
-rm -r ~/oura-bundle
-```
-
-**Success:** on each device, Safari opens the address `list` printed and shows the login page. Log in
-with the password of 1.3. On the iPhone, **Add to Home Screen** shows a letter as the icon; for the
-real icon, run `deploy/remote-access/oura-access.sh icon-profile` on the server and install the
-profile it names the same way.
-
-**If it fails:** a closed connection means the device has no key, or the port is not forwarded. If it
-works over mobile data but not on your home Wi-Fi, the router has no NAT loopback: add the local DNS
-record of 2.3.
-
-### 2.5 Mac: sign in to Oura (the export automation)
-
-In the dashboard, open **Settings > Sync**, enter your Oura email and choose **Sign in to Oura**. Oura
-emails you a code; enter it in the same screen. The daily export then runs on its own until Oura asks
-for a new code.
-
-Keep the Oura membership and this export automation on until the final export after reset day
-(6.10).
+No longer used: the export automation is gone. You request Oura exports yourself and import them with
+the CLI (6.10).
 
 ## 3. Backups
 
@@ -550,9 +536,9 @@ Capabilities shows your team and bundle id; do not change them there.
 If iOS says "Untrusted Developer", go to Settings > General > VPN & Device Management on the iPhone,
 open your developer app entry and tap **Trust**. Then press Run again.
 
-**Success:** **Ring Sync** opens on **Today**, which says "Connect this phone to your server first (Server
-screen)." Its Status tab says "No server is set up on this phone. Import a pairing bundle on the Server
-screen." That comes in step 5; **Server** is at the top right of Status.
+**Success:** **Cracked Oura** opens on **Today**, which says "Connect this phone to your server first (Server
+screen)." Its Ring tab says "No server is set up on this phone. Import a pairing bundle on the Server
+screen." That comes in step 5; **Server** is in the Ring tab's ⋯ menu at the top right.
 
 - This is the app's first install: from here on its team and bundle id stay as they are, and every
   build goes over this app. If Xcode ever offers to delete the app to install, refuse.
@@ -560,7 +546,7 @@ screen." That comes in step 5; **Server** is at the top right of Status.
   tap **Allow** and say so.
 - Note today's date. The development profile runs out after a year (7.4): set a reminder for 11 months
   from now.
-- Do not tap **Start** on the Ring tab yet. That is step 6.
+- Do not tap **Start** in Ring setup (the Ring tab's menu) yet. That is step 6.
 
 ## 5. Connect the phone
 
@@ -668,8 +654,8 @@ AirDrop needs Wi-Fi and Bluetooth on, on both devices. In the Finder window, Con
 
 ### 5.6 iPhone: import the bundle, over mobile data
 
-1. On the iPhone, open the file with **Ring Sync** (from the AirDrop prompt or the Share sheet). Files'
-   preview has no import. The app opens on its **Server** screen (Status > Server), where the passphrase
+1. On the iPhone, open the file with **Cracked Oura** (from the AirDrop prompt or the Share sheet). Files'
+   preview has no import. The app opens on its **Server** screen (Ring > ⋯ > Server), where the passphrase
    field and the **Import** button are.
 2. Turn **Wi-Fi off** (Settings > Wi-Fi), so that the import goes over mobile data. That proves the
    phone reaches your server from outside your home, as it must every day.
@@ -763,11 +749,10 @@ successful backup less than 48 hours old; the daily timer keeps it fresh.
 > 5. A restore test has really succeeded: PASS in 3.5. A run that printed only `ok` does not count.
 >    Its key lines come in 6.5, and again in 6.10 once the ring holds the key.
 > 6. Part 1 of the wizard is finished: it has reached its page P5, "Ready for reset day. …" (6.3).
-> 7. The Oura membership and the dashboard's Oura export automation (2.5) are still on, and you know
->    when to take the final Oura export: on reset day, after R2's "Sync the ring one last time in the
->    Oura app". The readings that sync uploads reach Cracked Oura only through an export requested
->    after it. Keep the membership and the automation until that export has arrived and been imported
->    (6.10).
+> 7. The Oura membership is still on, and you know when to take the final Oura export: on reset day,
+>    after R2's "Sync the ring one last time in the Oura app". The readings that sync uploads reach
+>    Cracked Oura only through an export requested after it. Keep the membership until that export has
+>    arrived and been imported (6.10).
 > 8. On reset day, before P5's **Continue**: the Oura app (battery icon > **My Devices**) shows Ring 5
 >    and firmware 2.2.12. The firmware can change between part 1 and reset day.
 
@@ -784,12 +769,12 @@ show them.
 | P3 | "Saving the key on your server." | nothing |
 | P4 | "Write the key down, or keep it in your password manager. …", "This is the ring's key." and eight groups of four characters | Write them down, or keep them in your password manager, then tap **I wrote it down** |
 | P4 | "Type the key you wrote down." | Type the 32 characters from your copy (spaces are fine), then tap **Check** |
-| P5 | "Ready for reset day. …" | iOS asks whether "Ring Sync" may use Bluetooth ("Reads your ring's recorded data."): tap **Allow**. iOS then asks about notifications: tap **Allow** (the app warns with them when syncs stop). Do not tap **Continue** yet |
+| P5 | "Ready for reset day. …" | iOS asks whether "Cracked Oura" may use Bluetooth ("Reads your ring's recorded data."): tap **Allow**. iOS then asks about notifications: tap **Allow** (the app warns with them when syncs stop). Do not tap **Continue** yet |
 
 If you tapped **Don't Allow** for Bluetooth, turn it on before going on: Settings > Privacy & Security >
-Bluetooth > **Ring Sync**. Otherwise the wizard finds out only at R5, after the ring has been reset.
+Bluetooth > **Cracked Oura**. Otherwise the wizard finds out only at R5, after the ring has been reset.
 
-You can leave the app on P5's page, or close it: **Continue** on the Ring tab's start page brings P5
+You can leave the app on P5's page, or close it: **Continue** on Ring setup's start page brings P5
 back. Tap P5's **Continue** only on reset day, once every item of the STOP box holds.
 
 ### 6.4 Server: confirm your written copy of the key
@@ -844,7 +829,7 @@ means the archives do not hold the ring's key. Stop and ask.
 
 ### 6.6 iPhone: reset day, R1 to R17
 
-This is the switch-over itself: the ring is reset in the Oura app, and Ring Sync installs your key on
+This is the switch-over itself: the ring is reset in the Oura app, and the Cracked Oura app installs your key on
 it. Read the STOP box again first: every item must hold.
 
 **Before you start.**
@@ -940,11 +925,11 @@ This checks the first reading of the ring (R16): that the factory reset kept no 
 old memory. Run it after R16 and before the app's next background sync, about three hours after R16.
 You need the time you reset the ring at R2.
 
-1. On the iPhone, the Status tab must show `Batches waiting: 0.` and no `Rejected batches:` line.
+1. On the iPhone, the Ring tab must show `Batches waiting: 0.` (under Details) and no `Rejected batches:` line.
    Until then some of R16's records have not reached the server. A `Rejected batches:` line means some
    never will: stop and ask. If `Batches waiting` does not reach 0 and the phone is on your home
    Wi-Fi, the router may lack NAT loopback (2.3): try over mobile data. If it still does not reach 0,
-   stop and ask. Do not tap **Sync now**, or anything else on the Status tab, until this check has
+   stop and ask. Do not tap **Sync now**, or anything else on the Ring tab, until this check has
    passed.
 2. On the server, run the read-only queries of
    [dev/ring-m-rows.sql](dev/ring-m-rows.sql) into a file, then show the part this check reads, Q8f:
@@ -981,10 +966,10 @@ The full rule behind this check is in
 The first ring set up this way also finishes the research that needs a ring with our key. Each item
 links to its section, which says what to run and what to send back.
 
-- **The first night (J5).** Leave the iPhone next to the ring, locked. Do not open Ring Sync until
+- **The first night (J5).** Leave the iPhone next to the ring, locked. Do not open Cracked Oura until
   the morning, and do not force-quit it. In the morning, collect the night's log on the Mac:
   [J5](dev/ring-device-tests.md#j5-background-connections-overnight-after-the-switch-over-with-the-normal-app).
-- **The sync log, within a day of R16.** Send it with the phone's own button (7.7): Ring Sync keeps its
+- **The sync log, within a day of R16.** Send it with the phone's own button (7.7): the Cracked Oura app keeps its
   latest lines, 1 MiB at most. The copy in the iPhone's log, which you collect with the Mac, lasts only
   about a day: [Collect the sync log within a day](dev/ring-device-tests.md#collect-the-sync-log-within-a-day).
   If you use the Mac, keep the `.logarchive` on the Mac and never paste or upload it: it holds the whole phone's log.
@@ -1028,7 +1013,7 @@ Start 6.10 once that pull has finished (6.10's `tail` line shows it).
 
 From here on the archives hold the ring's key and its registration.
 
-### 6.10 Mac, then the dashboard: the restore test with the key, and the final Oura export
+### 6.10 Mac, then Server: the restore test with the key, and the final Oura export
 
 1. On the Mac, check that 6.9's pull has finished: run this until its last line is
    `<date> <time> ok`, with a time after 6.9's `kickstart`.
@@ -1050,11 +1035,28 @@ From here on the archives hold the ring's key and its registration.
    `none: the archive has no ring_keys.json`, the serial is not listed, or the fingerprint differs,
    the archives do not hold the ring's key: stop and ask. Send only the lines of the restore
    block, never `show-key`'s output: it is the key in clear.
-2. Request the final Oura export now: let the dashboard's Oura export automation request it, or request
-   it yourself at https://membership.ouraring.com/data-export. Any export requested from now on was
-   requested after R2's last Oura sync, so it holds that sync's readings. When it has arrived, import
-   it (the automation does, or import the zip on the dashboard). Only then cancel the membership or
-   turn the automation off.
+2. Request the final Oura export now, at https://membership.ouraring.com/data-export. Any export
+   requested from now on was requested after R2's last Oura sync, so it holds that sync's readings.
+   When it has arrived, download the zip into Downloads on the Mac. Then, on the Mac, type the
+   server's ssh name when `read` waits:
+
+   ```sh
+   read -r SERVER
+   ZIP=$(ls -t ~/Downloads/*.zip | head -1)
+   echo "$ZIP"
+   scp "$ZIP" "$SERVER:oura-export.zip"
+   ```
+
+   The `echo` line must name the export you just downloaded; if it names another file, stop and ask.
+   Then, on the server:
+
+   ```sh
+   cd ~/Oura
+   backend/venv/bin/python -m backend.src.cli import ~/oura-export.zip
+   ```
+
+   It asks for the owner password (1.3). Only after the import has succeeded cancel the membership,
+   then delete the copies: `rm ~/oura-export.zip` on the server, and the zip in Downloads on the Mac.
 
 ### 6.11 From now on, never
 
@@ -1095,7 +1097,7 @@ service last started on, when git still knows it. In this order, it:
 1. refuses if, for example, another run holds its lock, a stop marker is there (below), the service
    runs from another checkout, the checkout has changes, or `deploy/backup-data.sh --check` fails;
 2. pulls (`git pull --ff-only`). After a rollback, it first returns the checkout to `main` by itself;
-3. updates the Python packages (with uv or pip, whichever made the venv) and the web UI;
+3. updates the Python packages (with uv or pip, whichever made the venv);
 4. takes a backup;
 5. restarts the service and checks it: the health answer, the unit, the journal (no `ERROR`,
    `Traceback`, `Could not` or `Cannot add`) and the `ring_decode_state` schema;
@@ -1103,6 +1105,10 @@ service last started on, when git still knows it. In this order, it:
    deployed commit, rebuilds it, restarts it and checks it again. It **never** goes back after a
    migration (the deployed commit may not read what the new code wrote), nor when no way back is
    known: then it stops with exit 3.
+
+It works on the system unit when one is installed (1.4), else on the user unit, and every
+`systemctl` or `journalctl` line it prints names that one (`--system` or `--user`). Run it without
+sudo either way: the polkit rule from 1.4 lets you restart the system unit.
 
 Its exit code says what happened (`echo $?` prints it):
 
@@ -1122,6 +1128,17 @@ Its exit code says what happened (`echo $?` prints it):
 After exit 3, and after any run cut off from the restart on (a closed terminal, Ctrl-C), the stop
 marker `.git/cracked-oura-update.stopped` stays, and every run refuses (exit 2) until it is removed.
 Remove it only when asked: `rm .git/cracked-oura-update.stopped`.
+
+**When an update changes the nginx site:** `deploy/update.sh` never touches nginx. After an update that
+changes `deploy/remote-access/nginx-site.conf.template` (or how `oura-access.sh` renders it), `deploy/doctor.sh`
+shows `[not done] nginx site: … differs from what oura-access.sh render makes now` until you install it, as
+in 2.3:
+
+```sh
+cd ~/Oura
+sudo deploy/remote-access/oura-access.sh install
+deploy/doctor.sh
+```
 
 **Once, after the update that brings `ring set-clean-before`:** for a ring you paired before that update,
 store the time before its last reset. Both commands below need the updated server: run them only after
@@ -1162,6 +1179,25 @@ backend/venv/bin/python -m backend.src.cli ring set-clean-before <SERIAL> --rese
 
 The command cannot change a stored time. Do not add `--at-ms` unless asked.
 
+**Once, after the update that brings the anchor check:** from that update on, the server stops using phone
+clock readings that disagree with the ring's counter. Readings decoded before it keep any wrong times they
+got from such a reading. After `deploy/update.sh` has ended with exit 0, let the phone finish one sync, then
+look at the decode lines of the ring status:
+
+```sh
+cd ~/Oura
+backend/venv/bin/python -m backend.src.cli ring status
+```
+
+Only if they show `dropped anchors` above 0, decode the ring's readings again, once, in the same terminal:
+
+```sh
+backend/venv/bin/python -m backend.src.cli ring redecode
+```
+
+With `dropped anchors 0`, do nothing. Readings that arrive later are checked as they arrive, so it is never
+needed again.
+
 **Going back by hand:** only when asked, after exit 3. Keep this order, as the exit-3 message gives
 it: stop the service, check out the deployed commit and rebuild it, restore a backup if asked, and only
 then start the service. Never start it before the restore: that would run the deployed commit on the
@@ -1184,26 +1220,22 @@ Then stop the service, record the way back, check it out and rebuild it:
 
 ```sh
 cd ~/Oura
-systemctl --user stop cracked-oura
+systemctl stop cracked-oura
 git update-ref refs/cracked-oura/deployed "$OLD"
 git symbolic-ref refs/cracked-oura/branch refs/heads/main
 git checkout --detach "$OLD"
 backend/venv/bin/python -m pip install -r backend/requirements.txt
-cd frontend
-npm ci --legacy-peer-deps
-npm run build:web
-cd ..
 test "$(git rev-parse HEAD)" = "$OLD" && test "$(git rev-parse refs/cracked-oura/deployed)" = "$OLD" && echo "on the deployed commit"
 ```
 
 - The last line must print exactly `on the deployed commit`. If it prints nothing, or a line before it
-  printed an error (`fatal:`, `error:`, `ERROR`, `npm ERR!`), stop and ask, and restore nothing: the
+  printed an error (`fatal:`, `error:`, `ERROR`), stop and ask, and restore nothing: the
   checkout may still hold the new code.
 - The `update-ref` and `symbolic-ref` lines let the next `deploy/update.sh` return to `main` by itself,
   as after a rollback. With no schema version recorded for that commit, a later failed update stops
   instead of rolling back.
 - With a venv that has no pip, use `uv pip install --python backend/venv/bin/python -r
-  backend/requirements.txt` (1.2). Never `npm run build` (1.2).
+  backend/requirements.txt` (1.2).
 - If you are asked to restore a backup: restore the one you are asked to, now, with the service still
   stopped. An archive `deploy/update.sh` just took is on the server only, until the Mac's next pull.
   So first, on the Mac, pull at once as in 3.4:
@@ -1217,7 +1249,7 @@ test "$(git rev-parse HEAD)" = "$OLD" && test "$(git rev-parse refs/cracked-oura
   `kickstart`. Then `ls ~/CrackedOuraBackups` must list the archive you are to restore. Then restore
   it as [disaster-restore.md](disaster-restore.md) shows, from its first block on. That page starts
   the service at its end; don't start it earlier.
-- Otherwise, start it: `systemctl --user start cracked-oura`.
+- Otherwise, start it: `systemctl start cracked-oura`.
 
 Then run `cd ~/Oura && deploy/doctor.sh` and send what you saw. Leave the stop marker alone until you are
 asked.
@@ -1248,7 +1280,7 @@ steps are not checked.
 - The server backs up once a day (04:30 plus up to 10 minutes) and keeps the newest 30 archives. The
   Mac pulls them once a day at 09:00, or when it wakes (3.4). A pull that fails three times shows a
   macOS notification; its log is `~/Library/Logs/cracked-oura-pull-backups.log`.
-- The app's Status tab and `cli ring status` warn when the last backup is more than 48 hours old.
+- The app's Ring tab and `cli ring status` warn when the last backup is more than 48 hours old.
 - Test a restore on the Mac once a month, and after any change to the ring setup:
   `deploy/mac/restore-test.sh newest` (3.5). PASS only.
 - Take a backup right after any change to the ring setup, on the Server: `cd ~/Oura &&
@@ -1284,7 +1316,7 @@ At `Type yes to go on:`, type `yes` only if both values matched; otherwise type 
 **Success:** exit code 0, the app is installed.
 
 **Before any reset of the ring,** let the iPhone finish two complete syncs. The first measures the ring's
-clock and the second checks it; a reset's own sync counts as the second. (Ring Sync has no reset of its own
+clock and the second checks it; a reset's own sync counts as the second. (The Cracked Oura app has no reset of its own
 yet, and no other reset is safe: 8.5.)
 
 **If it fails** (`echo $?` prints the code):
@@ -1312,12 +1344,12 @@ fix a profile.
 - **Keep the ring charged.** Do not let its battery run flat until the app update that handles a ring
   reboot has landed: a ring that runs flat restarts, and until that update the app can miss or re-read
   data after a restart that keeps the ring's memory.
-- Don't force-quit Ring Sync. The Oura app's Bluetooth access stays off.
+- Don't force-quit Cracked Oura. The Oura app's Bluetooth access stays off.
 - Every rule of 6.11 holds.
 
 ### 7.6 Server, then iPhone: your dashboard on the phone (available with Release 1)
 
-**Not yet:** skip this until your Ring Sync app has a **Today** tab. It comes with Release 1 of the app.
+**Not yet:** skip this until your Cracked Oura app has a **Today** tab. It comes with Release 1 of the app.
 
 The phone gets read-only access to the dashboard with a one-time code. First update the server (7.1). Then
 see the phone's name (the one you gave `add-app` in 5.2) and print a code for it:
@@ -1337,8 +1369,8 @@ is the dashboard access.
 **If it fails:** the code is wrong, used or older than 10 minutes. Check it, or run the command again: a new
 code replaces the earlier one. Access that exists already keeps working until the new code is used.
 
-No dashboard page can give this access, and no browser session can. It comes only from the one request that
-your command on the server has allowed.
+Nothing but this command gives this access: it comes only from the one request that your command on the
+server has allowed.
 
 To end the dashboard access alone (also a code you printed and did not use):
 
@@ -1355,10 +1387,9 @@ read the dashboard pages until the device is revoked.
 **After a restore from a backup:** dashboard access that you revoked after the archive's date is active again
 and must be revoked again ([disaster-restore.md](disaster-restore.md)).
 
-**The phone's Safari profile is optional from here on.** Ring Sync does not use the profile you installed in 2.4:
-it has its own certificate. Keep the profile if you still open the dashboard in Safari or from the home-screen
-icon on this phone: of the dashboard, Ring Sync shows only **Today**. If you don't need that, retire the
-phone's browser device as in 8.2, by its **browser** name (`iphone` in 2.2), never by the app name you gave
+**An old Safari profile is no longer used.** If you installed browser keys before the web dashboard was
+removed (the old 2.2 and 2.4), the Cracked Oura app does not use them: it has its own certificate. Retire the phone's
+browser device as in 8.2, by its **browser** name (`iphone` in the old 2.2), never by the app name you gave
 `add-app` in 5.2, which would stop the uploads. Check the name first:
 
 ```sh
@@ -1371,18 +1402,19 @@ The browser name is in the first list and **not** in the second. A name that is 
 `revoke-device` does not ask, and ends its uploads at once. If the second list does not show the app's name,
 or prints an error, stop: the check proves nothing then.
 
-Then, on the iPhone, go to Settings > General > VPN & Device Management and remove only your dashboard's
+Then, on the iPhone, go to Settings > General > VPN & Device Management and remove only the old browser
 entries under **Configuration Profile**: "Cracked Oura access (…)" with the browser name and, if it is there,
-"Cracked Oura home screen icon". Never open or delete the entry under **Developer App**: that is Ring Sync, and
-deleting it loses the ring's key. Remove the home-screen icon only if iOS says **Delete Bookmark**; if it says
-**Remove App** or **Delete App**, cancel. To have it back, do 8.1 for this phone.
+"Cracked Oura home screen icon". Never open or delete the entry under **Developer App**: that is the Cracked Oura iPhone app, and
+deleting it loses the ring's key. Remove a home-screen icon of the old dashboard only if iOS says **Delete
+Bookmark**; if it says **Remove App** or **Delete App**, cancel. A Mac with an old browser key: retire it the
+same way, by its name in the first list (`mac` in the old 2.2).
 
 ### 7.7 iPhone, then Server: send and read the sync log
 
-Ring Sync can send its sync log to your server, for when a sync or an upload goes wrong. The server keeps the
+The Cracked Oura app can send its sync log to your server, for when a sync or an upload goes wrong. The server keeps the
 last log of each phone, at most 1 MiB.
 
-On the iPhone, in Ring Sync: **Status**, then **Send sync log** (top left). When the log has arrived, the phone says
+On the iPhone, in Cracked Oura: **Ring**, then **Send sync log** (⋯ menu, top right). When the log has arrived, the phone says
 "Sent." and names the command below. Then, on the server:
 
 ```sh
@@ -1435,17 +1467,9 @@ The phone keeps its own copy, and its next send brings these lines back. Backups
 
 ## 8. Recurring chores
 
-### 8.1 Server: add a browser device (a new Mac, an iPad, another phone's browser)
+### 8.1 Server: add a browser device (no longer used)
 
-Pick a new name (lowercase letters, digits and `-`), then:
-
-```sh
-read -r -p 'Device name: ' DEVICE
-deploy/remote-access/oura-access.sh add-device "$DEVICE"
-sudo deploy/remote-access/oura-access.sh install
-```
-
-Install its `.mobileconfig` on the device as in 2.4, with its password from `$DEVICE.password`.
+No longer used: there is no web dashboard to open in a browser. A new phone gets the app as in 4 and 5.
 
 The ring itself stays with the one iPhone that holds its key. Never take it over (8.4) on a second
 phone while this one still syncs it.
@@ -1495,7 +1519,7 @@ a stop because ring sync was already stopped when you tapped Take over; the quot
 |---|---|---|
 | RA1 | "Checking your server.", then the server's last upload from this ring | nothing: RA3's page repeats it |
 | RA2 | "Checking the ring's key." | If this phone has no key for the ring, type the key from your written copy. If the page shows two fingerprints, stop and compare them with `cli ring status` |
-| RA3 | "Your server's last upload from this ring: …" (or "Your server holds no upload from this ring."), "If another phone of yours still syncs this ring, tap Not done and stop here.", then "Put the ring on its charger next to this phone. …", and a question whether the Oura app is cut off | If another phone of yours still syncs the ring, tap **Not done**, then **Abandon this pairing** (if the page does not offer it, stop and ask). Otherwise do what the page says (if a second Ring Sync icon is on this phone, delete that one, never the app you are using), then tap **Done** |
+| RA3 | "Your server's last upload from this ring: …" (or "Your server holds no upload from this ring."), "If another phone of yours still syncs this ring, tap Not done and stop here.", then "Put the ring on its charger next to this phone. …", and a question whether the Oura app is cut off | If another phone of yours still syncs the ring, tap **Not done**, then **Abandon this pairing** (if the page does not offer it, stop and ask). Otherwise do what the page says (if a second Cracked Oura icon is on this phone, delete that one, never the app you are using), then tap **Done** |
 | RA4 | "Connecting to the ring. …" | If iOS asks to pair, tap **Pair** |
 | RA5 to RA7 | "Checking that the ring holds this app's key.", "Checking the key.", "Registering the ring with your server." | nothing |
 | RA8 | "Reading the ring. …" | Keep the app open |
@@ -1504,26 +1528,26 @@ a stop because ring sync was already stopped when you tapped Take over; the quot
 If it stops, read the page: it says what happened and what to do, and **Retry** goes on from there.
 Never use **Forget This Device** and never reset the ring to get past a stop. A stop that says the ring
 refused this phone lists the steps to take; follow them in order and stop and ask before anything they
-do not name. A stop at RA1 or RA8 that says ring sync is paused: clear the pause on the **Status** tab
+do not name. A stop at RA1 or RA8 that says ring sync is paused: clear the pause on the **Ring** tab
 first, then tap **Retry**. A stop at RA1 that says your server does not know the serial: check it for
 typos and tap **Change the serial**; if it is right, stop and ask. A stop at RA2 that says your server
 is older than this app has closed the take-over (the ring syncs as before): update the server (7.1),
 then tap **Change the serial** and **Take over** again.
 
-While a take-over is open, until RA6 has passed, the ring does not sync: the **Status** tab says "Take
+While a take-over is open, until RA6 has passed, the ring does not sync: the **Ring** tab says "Take
 over is open". To leave it, tap **Abandon this pairing** on a stop page that offers it: the take-over
 closes, and a ring this phone synced before syncs again. Do that before you stop to ask. Once an
 authentication had no result, Abandon is no longer offered: the take-over ends when it finishes, or when
-a second authentication has no result, which stops ring sync (then stop and ask). If Ring Sync was
+a second authentication has no result, which stops ring sync (then stop and ask). If the Cracked Oura app was
 closed in between, the **Ring** tab shows **Continue** in place of **Take over**: it goes on with the
 same take-over (from RA1, or from RA7 once RA6 has passed).
 
 After a take-over, a reset of the ring needs the second complete sync on this phone: let it finish one
-sync first. (Ring Sync has no reset of its own yet, and no other reset is safe: 8.5.)
+sync first. (The Cracked Oura app has no reset of its own yet, and no other reset is safe: 8.5.)
 
-The **Status** tab may say "This phone has no reset time for the ring; …". That line goes once the phone
+The **Ring** tab may say "This phone has no reset time for the ring; …". That line goes once the phone
 has the time from your server, and it can return for a sync or two after that: the time is dropped when it
-arrives while a sync runs. Nothing is lost: pull down on the **Status** tab when no sync runs, and the next
+arrives while a sync runs. Nothing is lost: pull down on the **Ring** tab when no sync runs, and the next
 sync uses it.
 
 ### 8.5 A lost phone: take the ring over, then change its key
@@ -1536,11 +1560,11 @@ pairing, so close to the ring it could still read it, until the ring gets a new 
 > app included: this version cannot set a reset ring up again. Do step 1 at once, then stop and ask.
 
 1. **Server:** retire the lost phone, first of all. Run 8.2 once for each name it has: its app name (5.2) and,
-   unless you retired it already, its browser name (`iphone` in 2.2). It can then no longer reach your server.
+   if it still has one, its old browser name (`iphone` in the old 2.2). It can then no longer reach your server.
 2. **New phone:** install the app (step 4), give it its own name and bundle (5.2 to 5.7), and take the ring
    over (8.4).
 3. Let it finish one sync: that one measures the ring's clock. The reset needs a second complete sync, and
-   its own sync is that one. If the **Status** tab has no line saying that the ring restarted, allow the
+   its own sync is that one. If the **Ring** tab has no line saying that the ring restarted, allow the
    reset on the **Server**, then use **Reset the ring** on the new phone within 30 minutes:
 
    ```sh
@@ -1555,6 +1579,6 @@ pairing, so close to the ring it could still read it, until the ring gets a new 
    a real restart the app goes on refusing.
 5. If it still refuses, and always when the phone has no reset time from your server, the key can only be
    changed with a reset in the Oura app. First sync as much as the new phone can. Then reset the ring in the
-   Oura app and pair it again with Ring Sync. The records the ring still held unread are lost.
+   Oura app and pair it again with Cracked Oura. The records the ring still held unread are lost.
 
 Either reset ends the lost phone's access: its key and its pairing go with it.

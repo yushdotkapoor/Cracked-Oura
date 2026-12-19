@@ -1,6 +1,6 @@
 """
-The catalogue of daily metrics and one loader for them. Shared by the metrics API, the
-insights engine and the AI advisor, so every part of the app names and scales metrics the same way.
+The catalogue of daily metrics and one loader for them. Shared by the data API, the insights
+engine and the phone's screens, so every part of the app names and scales metrics the same way.
 
 Metric ids are stable strings like "sleep.score", "readiness.hrv_balance", "night.average_hrv".
 Values come back in display units (hours, minutes, ms, bpm, °C, ...), already scaled.
@@ -168,7 +168,7 @@ _METRICS: List[Metric] = [
 
 CATALOG: Dict[str, Metric] = {m.id: m for m in _METRICS}
 # Every metric but the own scores, in catalogue order: what every catalogue-wide loop iterates (pickers,
-# correlations, get_day's metrics, the advisor's list). tests/test_catalog_loops.py refuses any other.
+# get_day's metrics, the insights engine). tests/test_catalog_loops.py refuses any other.
 SHARED: Mapping[str, Metric] = MappingProxyType({mid: m for mid, m in CATALOG.items() if not m.own})
 
 RESILIENCE_LEVELS = {"limited": 1, "adequate": 2, "solid": 3, "strong": 4, "exceptional": 5}
@@ -336,7 +336,7 @@ def data_range(engine: Optional[Engine] = None) -> Optional[tuple]:
     """
     (first_day, last_day) with any daily data, or None for an empty database.
     Once a ring is registered, days with a sleep session and the last day with ring heart rate count
-    too, so the last day is always one /api/day can show. With no ring the answer is unchanged.
+    too, so the last day always has something to show. With no ring the answer is unchanged.
     """
     from .ring.db import sql_datetime
     from .ring.intervals import first_cutover_local

@@ -388,6 +388,8 @@ class RingDecodeState(Base):
     redecode_requests: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     ambiguous_records: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     lock_stops: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    # PKG-8: phone anchors the last run's clock table left out as inconsistent (clock._inconsistent)
+    dropped_anchors: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
 
 
 class RingDecodeError(Base):

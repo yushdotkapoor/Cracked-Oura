@@ -1,4 +1,4 @@
-"""Sleep own-1 (3.5): total sleep, efficiency, latency, restfulness and timing on one main night. No stages."""
+"""Sleep (3.5): total sleep, efficiency, latency, restfulness and timing on one main night. No stages."""
 
 from __future__ import annotations
 

@@ -193,16 +193,6 @@ def test_the_interval_end_check_sees_an_activity_row(env):
         assert not store._has_decoded_rows_from(c, ring.id, ring.serial, datetime.fromisoformat(newest))
 
 
-def test_the_advisor_reads_the_activity_table_but_not_ring_record(env):
-    from backend.src.advisor import sql
-    from backend.src.database import DB_PATH
-
-    assert sql.run_select("SELECT COUNT(*) FROM ring_activity_5min", DB_PATH)["row_count"] == 1
-    with pytest.raises(sql.SqlError):
-        sql.run_select("SELECT COUNT(*) FROM ring_record", DB_PATH)
-    assert "ring_activity_5min" not in sql.HINT_TABLES
-
-
 @pytest.mark.parametrize("table", ["ring_activity_5min"])
 def test_the_table_is_in_the_rehearsal_and_test_lists(table):
     from conftest import _DATA_TABLES

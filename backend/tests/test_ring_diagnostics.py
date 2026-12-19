@@ -1,7 +1,7 @@
 """
 The sync log a phone sends (amendment 31): POST /api/ring/v1/diagnostics, its storage (ring/synclog.py), the
 `sync_log` of the status and `cli ring diag`. The numbers in the test names are those of the design's list
-"Server tests" (section 10); 15 is in frontend/src/components/settings/RingCard.test.ts.
+"Server tests" (section 10); 15 was a test of the removed web app (its RingCard.test.ts).
 
 Every line here is invented. Test 13 runs deploy/backup-data.sh on the scratch directories and the throwaway
 keyring of test_backup_data.py only.

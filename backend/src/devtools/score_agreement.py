@@ -278,7 +278,7 @@ class Scores(Protocol):
     """
 
     def version(self) -> str:
-        """SCORE_VERSION, e.g. "own-1" (design 3.1)."""
+        """SCORE_VERSION (design 3.1)."""
 
     def features(self, conn: sqlite3.Connection, session: dict, era: str) -> dict:
         """

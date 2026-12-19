@@ -56,7 +56,7 @@ def _by_name(report):
     return {f["name"]: f for f in report["files"]}
 
 
-def test_report_lists_every_file(tmp_path, report_path, db_session, client):
+def test_report_lists_every_file(tmp_path, report_path, db_session):
     export = {f"oura_export/{name}": csv for name, csv in generate(days=30, end=date(2026, 11, 30), seed=3).items()}
     export.update({
         # New data we don't import yet.
@@ -118,11 +118,6 @@ def test_report_lists_every_file(tmp_path, report_path, db_session, client):
         assert conn.execute(text("SELECT COUNT(*) FROM tag")).scalar() > 0
         hr_rows = files["heartrate_0.csv"]["rows"] + files["heartrate_1.csv"]["rows"]
         assert conn.execute(text("SELECT COUNT(*) FROM heart_rate")).scalar() == hr_rows
-
-    # ... and the API serves the report.
-    res = client.get("/api/import/report")
-    assert res.status_code == 200
-    assert res.json() == report
 
 
 def test_report_is_written_when_no_oura_files_are_found(tmp_path, report_path, db_session):
@@ -210,14 +205,6 @@ def test_synthetic_export_uses_almost_every_column(tmp_path):
     report.scan(str(folder), str(folder))
     unused = {f["name"]: f["unused_columns"] for f in report.to_dict()["files"] if f["unused_columns"]}
     assert unused == {"enhancedtag.csv": ["custom_name"], "ringconfiguration.csv": ["design", "set_up_at"]}
-
-
-def test_report_endpoint_404s(report_path, client):
-    res = client.get("/api/import/report")
-    assert res.status_code == 404
-    assert "import" in res.json()["detail"].lower()
-    report_path.write_text("{not json")
-    assert client.get("/api/import/report").status_code == 404
 
 
 def test_a_report_that_cannot_be_written_does_not_fail_the_import(tmp_path):

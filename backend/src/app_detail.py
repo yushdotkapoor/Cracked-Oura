@@ -3,7 +3,7 @@ Release 2 of the phone app, built on the server (api/app_routes.py): the Sleep t
 metric-detail screen. The wording, formats and value kinds are app_view's (Today), so every screen reads alike.
 
     night(day, session)   GET /night/{day|latest}?session=N
-    metric(id, end, days) GET /metric/{id}?end=YYYY-MM-DD&days=30|90|365
+    metric(id, end, days) GET /metric/{id}?end=YYYY-MM-DD&days=30|90|365 (an own score's id too, while shown)
     week(week_end)        GET /week?week_end=YYYY-MM-DD
     metrics()             GET /metrics
 
@@ -25,8 +25,8 @@ backend/tests/fixtures/app_v1/release2/<endpoint>_<database>.captured.json are r
 - Every answer is at most app_view.MAX_ANSWER_BYTES. Imported text (tag names inside week sentences and
   reasons, contributor names) is cut as Today cuts it; every list has a fixed cap.
 
-The Sleep tab's ids (SLEEP_TOTALS, SLEEP_BASELINE_IDS) are ported from frontend/src/components/sleep/ids.ts,
-which the web app still uses; a test compares the two lists.
+The Sleep tab's ids (SLEEP_TOTALS, SLEEP_BASELINE_IDS) were ported from the removed web app's sleep/ids.ts;
+a test keeps them equal to a copy of its lists.
 """
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ WEEK_REASONS = 3
 METRICS_WINDOW_DAYS = 365  # /metrics lists a metric with a value in the year up to the last data day
 GAP_S = 600  # a step longer than this in a night series is a gap (export detail is every 5 minutes)
 
-# frontend sleep/ids.ts SLEEP_TILES: (id, summary key, divisor to the catalogue's unit)
+# (id, summary key, divisor to the catalogue's unit), as the removed web app's sleep/ids.ts SLEEP_TILES had them
 SLEEP_TOTALS = (
     ("night.total_sleep", "total_sleep_s", 3600),
     ("night.deep_sleep", "deep_s", 3600),
@@ -261,8 +261,22 @@ def _mean(mid: str, values: List[float]) -> float:
     return sum(values) / len(values)
 
 
+def _row(cid: str, label: str, value: Any) -> dict:
+    return {"id": cid, "label": _clip(label, MAX_LABEL), "value": value,
+            "display": app_view.format_number(value, 0) if value is not None else app_view.DASH}
+
+
 def _contributors(mid: str, day: str) -> List[dict]:
-    """A score's contributors on `day` (Oura export days only), as {id, label, value, display}."""
+    """
+    A score's contributors on `day` as {id, label, value, display}: Oura's (export days only), or an own score's
+    (own_scores.component: its label says "(not counted)" where its weight is 0; none while it is hidden).
+    """
+    if CATALOG[mid].own:
+        try:
+            entry = (data_api.get_day(day)["own_scores"] or {}).get(mid[len("own."):-len("_score")])
+        except data_api.NotFound:
+            return []
+        return [_row(c["key"], c["label"], c["score"]) for c in (entry or {}).get("contributors", [])[:MAX_ITEMS]]
     kind = mid.split(".")[0]
     if mid != f"{kind}.score" or kind not in ("sleep", "readiness", "activity"):
         return []
@@ -270,23 +284,22 @@ def _contributors(mid: str, day: str) -> List[dict]:
         found = data_api.get_day(day)["scores"][kind]["contributors"]
     except data_api.NotFound:
         return []
-    return [{"id": c["id"], "label": _clip(c["label"], MAX_LABEL), "value": c["value"],
-             "display": app_view.format_number(c["value"], 0) if c["value"] is not None else app_view.DASH}
-            for c in found[:MAX_ITEMS]]
+    return [_row(c["id"], c["label"], c["value"]) for c in found[:MAX_ITEMS]]
 
 
 def metric(mid: str, end: str, days: int) -> dict:
     """
     One metric over `days` days to `end` ('latest' or YYYY-MM-DD, checked) for a catalogue id (checked).
-    Raises data_api.NotFound on an empty database.
+    Raises data_api.NotFound on an empty database. An own score's usual range and history are its own (allow_own).
     """
-    found = insights.baselines(None if end == "latest" else end, [mid])
+    own = CATALOG[mid].own
+    found = insights.baselines(None if end == "latest" else end, [mid], allow_own=own)
     if found["day"] is None:
         raise data_api.NotFound("No data yet.")
     end_d, b = date.fromisoformat(found["day"]), found["metrics"][0]
     start = end_d - timedelta(days=days - 1)
     m = CATALOG[mid]
-    points = insights.baseline_series(mid, start.isoformat(), end_d.isoformat())["points"]
+    points = insights.baseline_series(mid, start.isoformat(), end_d.isoformat(), allow_own=own)["points"]
     return {
         "contract": CONTRACT,
         "id": mid, "label": m.label, "category": m.category, "description": m.description,

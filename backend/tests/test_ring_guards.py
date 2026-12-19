@@ -762,16 +762,6 @@ def test_c_lock_is_released_after_a_failed_import(guard_env, tmp_path):
     assert not data_write_lock.locked()
 
 
-# --- (k): the schema endpoint ---
-
-def test_k_schema_does_not_list_ring_id(client):
-    schema = client.get("/api/schema").json()
-    for table, columns in (("heart_rate", {"timestamp", "bpm", "source"}), ("temperature", {"timestamp", "skin_temp"}),
-                           ("ring_battery", {"timestamp", "level", "charging", "in_charger"})):
-        assert {field["name"] for field in schema[table]} == columns
-    assert all(field["name"] != "ring_id" for fields in schema.values() for field in fields)
-
-
 # --- (l): the engine waits ---
 
 def test_l_engine_waits_30_seconds_for_a_writer(guard_env):
@@ -1208,11 +1198,7 @@ def test_service_start_removes_parts_and_expired_copies(retry):
     assert retry.names() == sorted([f"{SHA_B}.zip", f"{SHA_C}.zip", f"{SHA_C}.zip.part"])  # A went at B's import
     retry.clock.advance(days=30, milliseconds=1)
 
-    class Config:
-        def get_config(self):
-            return {"state": "idle"}
-
-    SyncService(automator=object(), config=Config()).recover_after_restart()
+    SyncService().recover_after_restart()
     assert retry.names() == []
 
 

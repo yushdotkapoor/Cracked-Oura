@@ -1,5 +1,5 @@
-// The Today tab as data: when it asks the server and when it asks for Face ID, the sync strip over the Status
-// screen's model, and what each state of the dashboard shows (`TodayFace`). Platform independent and tested on
+// The Today tab as data: when it asks the server and when it asks for Face ID, the sync strip over the Ring tab's
+// status model, and what each state of the dashboard shows (`TodayFace`). Platform independent and tested on
 // Linux; TodayView draws it.
 //
 // Today asks for Face ID by itself once each time it comes up: the tab was selected, or the app came back from the
@@ -79,15 +79,15 @@ public final class TodayScreen: @unchecked Sendable {
 
     // MARK: The ring's sync
 
-    /// Reads the state file, as the Status screen's lines do.
+    /// Reads the state file, as the Ring tab's status lines do.
     public var strip: SyncStrip {
         SyncStrip.make(state: try? state.read(), lines: status.lines, time: SyncStrip.phoneTime(nowMs: clock.nowMs()))
     }
 
     public func syncNow() { status.perform(.syncNow) }
 
-    /// Asks the server for its status, as the Status screen does when it appears: Today is the tab the app starts on,
-    /// and the answer also gives each ring its cutover. Not a child of the caller's task: a call that SwiftUI cancels
+    /// Asks the server for its status, as the Ring tab's status page does when it appears: Today is the tab the app
+    /// starts on, and the answer also gives each ring its cutover. Not a child of the caller's task: a call that SwiftUI cancels
     /// would read as a server that cannot be reached.
     public func refreshStatus() async { await Task { await status.refresh() }.value }
 
@@ -141,6 +141,8 @@ public struct TodayFace: Equatable, Sendable {
     public private(set) var takesCode = false
     /// The previous and next day can be asked for: the dashboard is open.
     public private(set) var showsDays = false
+    /// When an old page shown under a failed load was loaded ("06:12").
+    public private(set) var loadedAt: String?
 
     /// `time` writes a phone time for the owner.
     init(_ state: DashboardState, time: (UInt64) -> String) {
@@ -159,7 +161,10 @@ public struct TodayFace: Equatable, Sendable {
         case .loaded(let page): (self.page, showsDays) = (page, true)
         case .stale(let since, _):
             page = since?.page
-            if let since { text = (text ?? "") + " This was loaded at \(time(since.atMs))." }
+            if let since {
+                loadedAt = time(since.atMs)
+                text = (text ?? "") + " This was loaded at \(time(since.atMs))."
+            }
             (button, showsDays) = (Button(tap: .reload, title: "Retry"), true)
         case .needsUpdate, .noData: (button, showsDays) = (Button(tap: .reload, title: "Retry"), true)
         }

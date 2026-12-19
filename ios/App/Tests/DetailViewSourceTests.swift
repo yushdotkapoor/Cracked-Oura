@@ -6,7 +6,7 @@ import Foundation
 import XCTest
 
 final class DetailViewSourceTests: XCTestCase {
-    private static let views = ["SleepView.swift", "TrendsView.swift", "MetricView.swift", "DetailViewParts.swift"]
+    private static let views = ["SleepView.swift", "TrendsView.swift", "MetricView.swift", "DetailViewParts.swift", "Theme.swift", "Components.swift"]
 
     private func source(_ name: String) throws -> String {
         let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/UI/" + name)
@@ -52,11 +52,56 @@ final class DetailViewSourceTests: XCTestCase {
 
     func testTheChartsUseIOS17APIsOnly() throws {
         let all = try Self.views.map(source).joined(separator: " ")
-        XCTAssertEqual(all.components(separatedBy: ".chartXSelection(value: $selected)").count - 1, 3, "the night lines, the schedule, the metric")
+        XCTAssertEqual(all.components(separatedBy: ".chartXSelection(value: $selected)").count - 1, 4, "the night's lane, its lines, the schedule, the metric")
         for newer in ["chartScrollableAxes", "chartGesture", "LinePlot", "AreaPlot", "SectorMark", "chartXSelection(range:", "onScrollGeometryChange",
-                      "containerRelativeFrame", "@Observable", "@Entry"] {
+                      "containerRelativeFrame", "@Observable", "@Entry", "MeshGradient", ".mix(with", "Tab(", ".wiggle", ".breathe",
+                      "symbolEffect(.rotate"] {
             XCTAssertFalse(all.contains(newer), newer)
         }
+    }
+
+    /// One stage palette, Theme's, for Today's bar and Sleep's lane; colours from hexes only in Theme.swift; no UIColor
+    /// in the tokens (not Sendable in the iOS 17 SDK).
+    func testTheThemeIsTheOnlyPalette() throws {
+        XCTAssertTrue(try source("TodayView.swift").contains("Rectangle().fill(part.stage.color)"))
+        XCTAssertTrue(try source("SleepView.swift").contains(".foregroundStyle(span.stage.color)"))
+        let folder = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/UI")
+        let names = try FileManager.default.contentsOfDirectory(atPath: folder.path).filter { $0.hasSuffix(".swift") }
+        XCTAssertTrue(names.contains("Theme.swift"))
+        for name in names where name != "Theme.swift" {
+            let text = try source(name)
+            XCTAssertFalse(text.contains("Color(hex:"), name)
+            XCTAssertFalse(text.contains("func color(_ stage"), name)
+        }
+        for name in ["Theme.swift", "Components.swift"] { XCTAssertFalse(try source(name).contains("UIColor"), name) }
+        // v1 is dark only: the whole window, once.
+        let app = try source("OuraRingApp.swift")
+        XCTAssertEqual(app.components(separatedBy: ".preferredColorScheme(").count - 1, 1)
+        XCTAssertTrue(app.contains("WindowGroup { Group { if let screens {"), "the window's content is one group")
+        // On that group, after its closing braces, with any other modifiers (no nested parentheses) before it; never
+        // past the App's struct.
+        XCTAssertNotNil(app.firstMatch(of: try Regex(#"WindowGroup \{ Group \{ if let screens \{(?:(?!struct ).)*\} \}(?: \.\w+\([^()]*\))* \.preferredColorScheme\(\.dark\)"#)),
+                     "set on that group")
+    }
+
+    /// Four tabs, the tab bar in the theme's colours, and the Ring tab's one menu.
+    func testTheTabBarAndTheRingTab() throws {
+        let app = try source("OuraRingApp.swift")
+        for expected in [
+            ".tabItem { Label(\"Sleep\", systemImage: \"moon\") }", ".tabItem { Label(\"Ring\", systemImage: \"circle.circle\") }",
+            "} .tint(Theme.Palette.accent) .onOpenURL",
+            "toolbarBackground(Theme.Palette.bg0, for: .tabBar).toolbarBackground(.visible, for: .tabBar)",
+            "Menu { Button(\"Server\") { open(.server) } Button(\"Ring setup\") { open(.setup) } Button(\"Send sync log\")",
+            ".navigationTitle(\"Ring\")", "case .server: ServerView(model: screens.server)",
+            "if action == .openServer { return open(.server) }",
+            // P4's key hidden unless the app is in front (ios-app-security-5); leaving the wizard cancels a waiting run.
+            "Text(scenePhase == .active ? groups.joined(separator: \" \") : \"Hidden while the app is not in front.\") "
+                + ".font(.title3.monospaced()) .textSelection(.disabled) .privacySensitive()",
+            ".detailPage() .onDisappear { model.leave() }",
+        ] { XCTAssertTrue(app.contains(expected), expected) }
+        XCTAssertEqual(app.components(separatedBy: ".tabItem {").count - 1, 4)
+        XCTAssertEqual(app.components(separatedBy: ".tabBarTheme() .tabItem {").count - 1, 4, "each tab sets the bar")
+        XCTAssertFalse(app.contains("Pane.status"))
     }
 
     func testTheTabsAreWired() throws {

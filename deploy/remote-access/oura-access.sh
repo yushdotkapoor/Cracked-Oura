@@ -12,7 +12,6 @@
 #   oura-access.sh add-app <name>           issue a key and a pairing bundle for the ring app (new name each time)
 #   oura-access.sh revoke-device <name>     remove a device (then run install again)
 #   oura-access.sh list                     show devices and expiry dates
-#   oura-access.sh icon-profile             profile that puts the app (with its icon) on an iPhone home screen
 #   sudo oura-access.sh install             copy certificates + site config into nginx, open the port, reload
 #
 # add-app: the name also becomes the name of the app's ring token, and a token name can be used
@@ -833,74 +832,6 @@ cmd_list() {
     [ "$found" = 1 ] || echo "  (none)"
 }
 
-# iOS fetches home-screen icons from a system process that doesn't present the device key, so
-# nginx refuses it and iOS falls back to a letter. A Web Clip profile carries the icon itself,
-# which keeps "no response without a key" intact.
-cmd_icon_profile() {
-    refuse_root icon-profile
-    load_settings
-    # Held to the end, so that a backup never copies the profile half written.
-    state_lock || die "nothing was changed"
-    local icon="$SCRIPT_DIR/../../frontend/public/apple-touch-icon.png"
-    local out="$PKI_DIR/home-screen-icon.mobileconfig"
-    [ -f "$icon" ] || die "icon not found: $icon"
-    local icon_b64
-    icon_b64=$(base64 -w 64 < "$icon")
-    cat > "$out" <<PROFILE
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>PayloadContent</key>
-    <array>
-        <dict>
-            <key>PayloadType</key>
-            <string>com.apple.webClip.managed</string>
-            <key>PayloadVersion</key>
-            <integer>1</integer>
-            <key>PayloadIdentifier</key>
-            <string>local.crackedoura.webclip.app</string>
-            <key>PayloadUUID</key>
-            <string>$(new_uuid)</string>
-            <key>PayloadDisplayName</key>
-            <string>Cracked Oura</string>
-            <key>Label</key>
-            <string>Cracked Oura</string>
-            <key>URL</key>
-            <string>https://$HOST:$PORT/</string>
-            <key>Icon</key>
-            <data>
-$icon_b64
-            </data>
-            <key>FullScreen</key>
-            <true/>
-            <key>Precomposed</key>
-            <true/>
-            <key>IsRemovable</key>
-            <true/>
-        </dict>
-    </array>
-    <key>PayloadDisplayName</key>
-    <string>Cracked Oura home screen icon</string>
-    <key>PayloadDescription</key>
-    <string>Adds Cracked Oura to the home screen. Opening it still needs the device key profile.</string>
-    <key>PayloadIdentifier</key>
-    <string>local.crackedoura.webclip</string>
-    <key>PayloadType</key>
-    <string>Configuration</string>
-    <key>PayloadUUID</key>
-    <string>$(new_uuid)</string>
-    <key>PayloadVersion</key>
-    <integer>1</integer>
-    <key>PayloadRemovalDisallowed</key>
-    <false/>
-</dict>
-</plist>
-PROFILE
-    echo "Wrote $out"
-    echo "Install it on the iPhone (AirDrop works; no password), then delete the old home-screen icon."
-}
-
 # A value as the replacement text of a sed `s|...|...|` command, taken literally. Unescaped, a
 # "|", "&" or "\" would change the command, and a line break would end it and let the rest of the
 # value run as further sed commands (GNU sed has one that runs a shell command).
@@ -1042,7 +973,6 @@ case "${1:-}" in
     add-app) shift; cmd_add_app "$@" ;;
     revoke-device) shift; cmd_revoke_device "$@" ;;
     list) cmd_list ;;
-    icon-profile) cmd_icon_profile ;;
     install) cmd_install ;;
     render) shift; cmd_render "$@" ;;
     *) sed -n '2,/^[^#]/s/^# \{0,1\}//p' "$0"; exit 1 ;;   # the opening comment, without the code after it

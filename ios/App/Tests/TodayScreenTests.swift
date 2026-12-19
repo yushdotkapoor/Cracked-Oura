@@ -310,6 +310,9 @@ final class TodayScreenTests: XCTestCase {
         let old = face(.stale(since: .init(page: page, atMs: 7), reached: false))
         XCTAssertEqual(old.page, page)
         XCTAssertEqual(old.text, "Can't reach your server. This was loaded at at 7.")
+        XCTAssertEqual(old.loadedAt, "at 7", "the stale banner's time")
+        XCTAssertNil(face(.stale(since: nil, reached: false)).loadedAt)
+        XCTAssertNil(face(.loaded(page)).loadedAt)
         // Every state says or offers something, but the page itself.
         for state in [DashboardState.noServer, .noPasscode, .noAccess(device: "x"), .enteringCode(malformed: false), .asking, .locked, .loading,
                       .refused(device: "x"), .needsUpdate, .noData] + DashboardAccessFailure.allCases.map(DashboardState.accessFailed) {
@@ -462,20 +465,27 @@ final class TodayScreenTests: XCTestCase {
     func testWhereTheTapsLead() {
         var at = AppNavigation()
         XCTAssertEqual(at.pane, .today, "the app opens on Today")
-        XCTAssertEqual(at.statusPath, [])
+        XCTAssertEqual(at.ringPath, [])
         at.showServer()
-        XCTAssertEqual(at.pane, .status)
-        XCTAssertEqual(at.statusPath, [.server])
+        XCTAssertEqual(at.pane, .ring)
+        XCTAssertEqual(at.ringPath, [.server])
         at.showServer()
-        XCTAssertEqual(at.statusPath, [.server], "a second bundle pushes no second screen")
+        XCTAssertEqual(at.ringPath, [.server], "a second bundle pushes no second screen")
         at.pane = .today
         at.follow(.attention)
-        XCTAssertEqual(at.pane, .status)
-        XCTAssertEqual(at.statusPath, [], "the reason is on Status itself")
+        XCTAssertEqual(at.pane, .ring)
+        XCTAssertEqual(at.ringPath, [], "the reason is on the Ring tab's status page itself")
         at.follow(.pair)
         XCTAssertEqual(at.pane, .ring)
+        XCTAssertEqual(at.ringPath, [.setup], "no ring: the wizard")
+        at.pane = .sleep
         at.follow(.ok)
-        XCTAssertEqual(at.pane, .status)
+        XCTAssertEqual(at.pane, .ring)
+        XCTAssertEqual(at.ringPath, [], "the wizard popped")
+        // A metric opens over a dashboard tab only.
+        at.go(.metric(MetricRoute("sleep.score", end: .latest)!))
+        XCTAssertEqual(at.ringPath, [])
+        XCTAssertEqual(at.todayPath + at.sleepPath + at.trendsPath, [])
     }
 }
 
@@ -504,7 +514,23 @@ final class TodayViewSourceTests: XCTestCase {
     func testAScoreTileDrawsItsLabelAndNote() throws {
         let view = try source("TodayView.swift")
         XCTAssertTrue(view.contains("label: score.label"))
-        XCTAssertTrue(view.contains("note: score.caption"))
+        XCTAssertTrue(view.contains("if let note = score.note { Text(verbatim: note)"))
+    }
+
+    /// Three rings side by side, each column a third of the card; a ring shrinks to its column (ScoreRing's frame is a
+    /// maximum, square), so a larger text size or a narrow screen does not push them off the card. Stacked only at the
+    /// accessibility sizes. An own score's ring has its dashed mark.
+    func testTheRingsSitSideBySide() throws {
+        let view = try source("TodayView.swift")
+        XCTAssertTrue(view.contains("if typeSize.isAccessibilitySize { VStack(spacing: Theme.Space.m) { rings }.frame(maxWidth: .infinity) } "
+            + "else { HStack(alignment: .top, spacing: 0) { rings } }"))
+        XCTAssertFalse(view.contains("ViewThatFits"))
+        let ring = try source("Components.swift")
+        XCTAssertTrue(ring.contains(".aspectRatio(1, contentMode: .fit) .frame(idealWidth: side, maxWidth: side, idealHeight: side, maxHeight: side)"))
+        XCTAssertFalse(ring.contains(".frame(width: side, height: side)"), "a fixed ring overflows its column")
+        XCTAssertTrue(ring.contains(".minimumScaleFactor("), "the number fits a smaller ring")
+        XCTAssertTrue(view.contains("size: .small, own: score.source == \"own\")"))
+        XCTAssertTrue(view.contains(".multilineTextAlignment(.center) .frame(maxWidth: .infinity)"), "each column a third")
     }
 
     func testThePageIsHiddenUnlessTheAppIsInFront() throws {
@@ -522,8 +548,10 @@ final class TodayViewSourceTests: XCTestCase {
             "DashboardModel(services: services, tokens: KeychainDashboardTokens())",
             "@State private var navigation = AppNavigation()",
             "TabView(selection: $navigation.pane)",
-            "NavigationStack(path: $navigation.statusPath) { StatusView(model: screens.status)",
-            "WizardView(model: screens.wizard) .tabItem",
+            "NavigationStack(path: $navigation.ringPath) { StatusView(model: screens.status, open: { navigation.ringPath = [$0] })",
+            ".navigationDestination(for: AppNavigation.RingPage.self) { page in switch page {",
+            "case .setup: WizardView(model: screens.wizard).navigationTitle(\"Ring setup\")",
+            ".tag(AppNavigation.Pane.ring)",
             ".onOpenURL { url in navigation.showServer() screens.server.receive(url) }",
             ".onChange(of: scenePhase, initial: true)",
             "case .active: screens.today.phaseChanged(to: .active) case .background: screens.today.phaseChanged(to: .background) "
@@ -534,6 +562,6 @@ final class TodayViewSourceTests: XCTestCase {
                          ".accessibilityChartDescriptor("] {
             XCTAssertTrue(view.contains(expected), expected)
         }
-        XCTAssertEqual(view.components(separatedBy: "@ScaledMetric private var height").count, 3, "the stage bar and the chart")
+        XCTAssertEqual(view.components(separatedBy: "@ScaledMetric private var height").count, 2, "the stage bar; the spark is SignalSpark's")
     }
 }

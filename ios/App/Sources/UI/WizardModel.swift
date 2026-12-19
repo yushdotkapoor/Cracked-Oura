@@ -91,6 +91,9 @@ public struct WizardPage: Equatable, Sendable {
             self.action = action
             self.title = title
         }
+
+        /// Drawn with the destructive role: it gives up a pairing's progress, or takes a ring from the app syncing it.
+        public var isDestructive: Bool { [.abandon, .startOver, .confirmTakeOver].contains(action) }
     }
 
     public var kind: Kind
@@ -118,6 +121,13 @@ public struct WizardPage: Equatable, Sendable {
     /// RingCore's text, the question.
     public var lines: [(text: String, strong: Bool)] {
         [(latchLine ?? "", true), (text, false), (prompt, true)].filter { !$0.text.isEmpty }
+    }
+    /// The page's large title: its first strong line; nil when it has none.
+    public var title: String? { lines.first { $0.strong }?.text }
+    /// The lines under the title, in order, in body text.
+    public var bodyLines: [String] {
+        let skip = lines.firstIndex { $0.strong }
+        return lines.indices.filter { $0 != skip }.map { lines[$0].text }
     }
     public var showsProgress: Bool { kind == .working || kind == .waiting }
     public var actions: [Action] { buttons.map(\.action) }

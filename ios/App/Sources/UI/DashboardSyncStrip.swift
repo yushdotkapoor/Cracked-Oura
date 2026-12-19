@@ -1,5 +1,5 @@
-// The ring-sync strip on top of Today (native-app plan, "Today"): a pure function over state.json and the Status
-// screen's lines. Of a line it uses the kind and the action only, never the text. It shows no health value, so
+// The ring-sync strip on top of Today (native-app plan, "Today"): a pure function over state.json and the Ring
+// tab's status lines. Of a line it uses the kind and the action only, never the text. It shows no health value, so
 // it stays up while the dashboard is locked.
 
 import Foundation
@@ -8,9 +8,9 @@ import RingCore
 public struct SyncStrip: Equatable, Sendable {
     public enum Kind: Equatable, Sendable {
         case ok
-        /// Drawn in orange; the Status screen has the reason.
+        /// Drawn in orange; the Ring tab's status page has the reason.
         case attention
-        /// No ring on this phone: the strip leads to the Ring screen.
+        /// No ring on this phone: the strip leads to Ring setup.
         case pair
     }
 
@@ -19,8 +19,8 @@ public struct SyncStrip: Equatable, Sendable {
     /// The button performs `.syncNow` on the StatusModel, which offers it on one of its lines now.
     public let showsSyncNow: Bool
 
-    /// `state` is `services.state.read()`, nil when it cannot be read (its line on the Status screen is a warning);
-    /// `lines` is `StatusModel.lines`; `time` writes a phone time for the owner. With no ring the strip says so
+    /// `state` is `services.state.read()`, nil when it cannot be read (its line on the Ring tab's status page is a
+    /// warning); `lines` is `StatusModel.lines`; `time` writes a phone time for the owner. With no ring the strip says so
     /// whatever the lines warn of: a phone that is not set up yet has warnings too.
     public static func make(state: AppState?, lines: [StatusLine], time: (UInt64) -> String) -> SyncStrip {
         let syncNow = lines.contains { $0.action == .syncNow }

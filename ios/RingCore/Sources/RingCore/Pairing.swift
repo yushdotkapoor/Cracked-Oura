@@ -191,7 +191,7 @@ public final class PairingFlow: @unchecked Sendable {
     /// Every stop once an install was sent ends so too (`warnedAgainstForget`).
     static let bluetoothOffAtR12Text = bluetoothOffText + " " + noForgetText
     /// P1 for a ring this phone already holds an entry of (ios-core-state-2).
-    static let alreadyPairedText = "This phone already holds this ring's pairing, so there is nothing to set up again. It syncs by itself; the Status tab shows how."
+    static let alreadyPairedText = "This phone already holds this ring's pairing, so there is nothing to set up again. It syncs by itself; go back to the Ring page to see how."
     static let alreadyPairedPendingText = "This phone already holds this ring's pairing, so there is nothing to set up again. Its registration with your server is still pending: the app tried it again just now, and retries it at every launch and after every sync. Check that your server can be reached, then tap Retry."
     /// The reset part refused while `KEYED_PROBE_REPLY` is not `.refused` (WP-O review; K5 for `.battery`).
     static let keyedProbeNotRefusedText = "This build does not pair: KEYED_PROBE_REPLY must be .refused (test J3, docs/dev/ring-device-tests.md) for the app to tell a reset ring from one that still holds a key. Nothing was sent to the ring; the key and its copies are kept."
@@ -199,7 +199,7 @@ public final class PairingFlow: @unchecked Sendable {
     /// key the ring holds, and with the key gone `retryPending` cannot confirm it.
     public static let restoreUnverifiedText = "This ring's key is not put back: your server's copy was never confirmed as the key the ring holds (the phone's report of it did not get through), and with the key gone from this phone that cannot be finished here. Retry and Clear the stop will not bring the key back. Nothing was changed. Keep this ring's entry and your written copy of the key for the recovery planned after the switch-over."
     /// P1 for a ring this phone holds an entry of but not its key (the absent-key latch): the restore's ends.
-    public static let keyRestoredText = "This ring's key is back on this phone. Nothing was sent to the ring. On the Status tab, clear the stop: the ring syncs again at its next connect."
+    public static let keyRestoredText = "This ring's key is back on this phone. Nothing was sent to the ring. Go back to the Ring page and clear the stop there: the ring syncs again at its next connect."
     static let noEscrowToRestoreText = "This phone holds this ring's pairing but not its key, and your server holds no copy of it, so the app cannot put it back. Nothing was changed. No new key can be used: the ring holds the old one."
     /// R16's session ended with the extended fetch refused (`2f 02 00 41`, v3:1142, design-app-2).
     static let fetchRefusedText = "The ring refused to send its history (2f 02 00 41); it may need bundling turned on. The key is installed. Tap Retry: the app connects again and asks before it turns bundling on. " + noForgetText
@@ -222,7 +222,7 @@ public final class PairingFlow: @unchecked Sendable {
     static let takeOverAuthorisedText = "Your server lists this ring as not registered. If this phone synced this ring before, wait for its next sync, which registers it again, and try again; otherwise see docs/disaster-restore.md."
     static let takeOverNoEscrowText = "Your server holds no copy of this ring's key (docs/disaster-restore.md). Nothing was sent to the ring."
     /// RA1 under a drain pause other than `reset_sent` (audit 1 B-F2).
-    static let takeOverPausedText = "Ring sync is paused (see the Status tab). Clear the pause there first: tap Resume, or, if the line has no button, wait until the uploads have caught up. Then tap Retry. Nothing was sent to the ring."
+    static let takeOverPausedText = "Ring sync is paused (go back to the Ring page to see why). Clear the pause there first: tap Resume, or, if the line has no button, wait until the uploads have caught up. Then tap Retry. Nothing was sent to the ring."
     static let takeOverKeyMismatchText = "Your server holds another key than this one. Nothing was sent to the ring."
     static let takeOverPrepareText = "Put the ring on its charger next to this phone. In Settings, turn off Bluetooth for the Oura app, then close the Oura app in the app switcher. " + secondIconText + " Keep any other Oura ring out of range. Do not use Forget This Device."
     /// RA3's Not done: a stop before the ring is touched.
@@ -230,15 +230,15 @@ public final class PairingFlow: @unchecked Sendable {
     /// Not done once Abandon is refused (an RA6 with no result, `abandonAllowed`): the page offers no Abandon (review 7a11f2d5 finding 2).
     static let takeOverCutOffNoAbandonText = "Nothing more was sent to the ring. If another phone of yours still syncs this ring, stop here and ask: this take-over can no longer be abandoned. Otherwise turn off the Oura app's Bluetooth in Settings and close it in the app switcher, then tap Retry. Do not use Forget This Device."
     static let takeOverIdentifierText = "The ring did not answer at the address this phone knows. Put it on its charger next to this phone and tap Retry: the phone then searches for it."
-    /// The only Ring Sync to delete is a second icon, never the app in use (audit 1 C-7, item 13).
-    static let secondIconText = "If a second Ring Sync icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."
-    static let takeOverScanText = "The phone could not connect to the ring. Put it on its charger next to the phone. Close the Oura app in the app switcher: its link can hide the ring, and so can a second copy of Ring Sync. " + secondIconText + " Then tap Retry."
+    /// The only Cracked Oura to delete is a second icon, never the app in use (audit 1 C-7, item 13).
+    static let secondIconText = "If a second Cracked Oura icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."
+    static let takeOverScanText = "The phone could not connect to the ring. Put it on its charger next to the phone. Close the Oura app in the app switcher: its link can hide the ring, and so can a second copy of Cracked Oura. " + secondIconText + " Then tap Retry."
     static let takeOverNotYourRingText = "This is not your ring (its serial differs). Nothing more was sent to it. Move any other Oura ring to another room, then tap Retry."
     static let takeOverResetAnswerText = "A device answered as a reset ring. Unless you reset the ring yourself, another device near you may be posing as your ring. Nothing was sent to it. Put the ring on its charger next to this phone, away from other devices, and tap Retry."
     static let takeOverLostText = "The link was lost while the key was checked. Put the ring next to the phone and tap Retry."
     static let takeOverDrainText = "The first reading of the ring did not finish. Put the ring on its charger next to this phone and tap Retry."
     /// RA8's session skipped on a drain pause (its START sets `outbox_full`, review 7a11f2d5 finding 3): the charger does not help.
-    static let takeOverDrainPausedText = "Ring sync is paused (see the Status tab). Clear the pause there: tap Resume, or, if the line has no button, wait until the uploads have caught up. Then tap Retry. Nothing is lost."
+    static let takeOverDrainPausedText = "Ring sync is paused (go back to the Ring page to see why). Clear the pause there: tap Resume, or, if the line has no button, wait until the uploads have caught up. Then tap Retry. Nothing is lost."
     static let takeOverDoneText = "This phone now syncs the ring. If another phone synced it, keep that phone, untouched, until this one has synced overnight in the background and shows Batches waiting: 0."
     /// P1 for a ring the server lists as registered (§7.2's interim text).
     static let registeredAtP1Text = "This ring is already set up and registered on your server. If this phone synced it before and lost its data, use Take over."
@@ -675,7 +675,7 @@ public final class PairingFlow: @unchecked Sendable {
     /// from a backup): P2's escrowed-key rule alone. Only the key the server holds is taken (the owner's copy,
     /// checked against its fingerprint; the ring's entry records no key hash); none is made, nothing is sent to
     /// the ring, and no wizard is opened, so the entry, the latch, the pending retries and the escrow stay as
-    /// they are. The owner then clears the stop on the Status tab.
+    /// they are. The owner then clears the stop on the Ring page.
     private func restoreKey(_ serial: String) async throws -> Halt {
         try await show(.p2, "Putting the ring's key back on this phone.")
         // R11's report failed (any failure): the key was never confirmed for this ring, and retryPending would

@@ -187,3 +187,93 @@ struct SparkLine: Equatable {
 
     func day(_ index: Double) -> String { TodayText.day(start, plus: Int(index.clamped.rounded())) }
 }
+
+extension SyncStrip {
+    /// The toolbar pill's words: the sync time alone ("06:12"), else the state in two words. `text` says it all to
+    /// VoiceOver.
+    var pill: String {
+        switch kind {
+        case .ok:
+            let first = text.components(separatedBy: " · ")[0], prefix = "Ring synced "
+            return first.hasPrefix(prefix) ? String(first.dropFirst(prefix.count)) : "Not synced"
+        case .attention: return "Attention"
+        case .pair: return "Pair ring"
+        }
+    }
+
+    var tone: ThemeValues.Tone {
+        switch kind {
+        case .ok: return .good
+        case .attention: return .warn
+        case .pair: return .neutral
+        }
+    }
+}
+
+extension VsUsual {
+    /// A score's chip under its ring, short: three rings share a row. VoiceOver reads `phrase`.
+    var short: String {
+        switch self {
+        case .wellAbove: return "Well above"
+        case .above: return "Above"
+        case .within: return "Usual"
+        case .below: return "Below"
+        case .wellBelow: return "Well below"
+        case .unknown: return "No usual yet"
+        }
+    }
+}
+
+extension Verdict.Score {
+    /// The ring's colours; a kind from a newer server is drawn in readiness's.
+    var family: ThemeValues.Score { ThemeValues.Score(rawValue: kind) ?? .readiness }
+}
+
+extension Night {
+    /// "22:50 – 06:40 · 7h 10m asleep", of the server's own items; nil without them.
+    var span: String? {
+        let shown = Dictionary(items.map { ($0.id, $0.display) }, uniquingKeysWith: { first, _ in first })
+        var parts: [String] = []
+        if let start = shown["night.bedtime"], let end = shown["night.wake_time"] { parts.append(start + " – " + end) }
+        if let asleep = shown["night.total_sleep"] { parts.append(asleep + " asleep") }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// The items the span does not say.
+    var figures: [DashboardItem] {
+        let ids = Set(items.map(\.id))
+        var inSpan: Set = ["night.total_sleep"]
+        if ids.isSuperset(of: ["night.bedtime", "night.wake_time"]) { inSpan.formUnion(["night.bedtime", "night.wake_time"]) }
+        return items.filter { !inSpan.contains($0.id) }
+    }
+}
+
+extension Alerts.Event {
+    var isGood: Bool { kind == "great_recovery" }
+}
+
+extension TodayPage {
+    private static let order = ["verdict", "alerts", "night", "tiles", "week", "tags", "workouts"]
+
+    /// The sections in Today's order: the verdict, the alerts (an event, what stood out), the night, the tiles, the
+    /// week, the tags and workouts. A section of a newer kind comes last; each keeps the server's order within its rank.
+    var ordered: [TodaySection] {
+        func rank(_ kind: String) -> Int { Self.order.firstIndex(of: kind) ?? Self.order.count }
+        return sections.enumerated().sorted { (rank($0.element.kind), $0.offset) < (rank($1.element.kind), $1.offset) }.map(\.element)
+    }
+
+    /// The workouts, drawn in the tags' card when there are tags too.
+    var workouts: Workouts? {
+        sections.lazy.compactMap { section -> Workouts? in
+            if case .workouts(let workouts)? = section.drawn { return workouts }
+            return nil
+        }.first
+    }
+
+    var hasTags: Bool {
+        sections.contains { section in
+            if case .tags? = section.drawn { return true }
+            return false
+        }
+    }
+}

@@ -28,7 +28,7 @@ public final class AppScreens: @unchecked Sendable {
     public let wizard: WizardModel
     public let status: StatusModel
     public let server: ServerModel
-    /// The Status screen's "Send sync log".
+    /// The Ring tab's "Send sync log" (its ⋯ menu).
     public let syncLog: SyncLogSender
     /// The Today tab, over the process's one dashboard.
     public let today: TodayScreen

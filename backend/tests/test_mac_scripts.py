@@ -223,6 +223,28 @@ def test_backup_setup_imports_one_public_key_writes_the_conf_backs_up_and_enable
     assert "sudo loginctl enable-linger" in result.stdout  # the loginctl stub says no
 
 
+def test_backup_setup_warns_and_goes_on_when_only_the_s3_copy_fails(server, keys):
+    _write(server.data / "backup.conf", "S3=s3://scratch-bucket/\n", 0o600)
+    _write(server.bins / "aws", "#!/bin/sh\nexit 1\n")
+    result = server.setup(_armor(keys, "--export", keys.fpr))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "backup-setup: warning: the S3 copy of the backup failed" in result.stderr
+    assert "the first backup failed" not in result.stderr
+    assert len(list((server.home / "backups" / "cracked-oura").iterdir())) == 1
+    assert "--user enable --now cracked-oura-backup.timer" in server.calls()
+
+
+def test_backup_setup_dies_when_the_first_backup_fails_otherwise(server, keys):
+    # A checkout copy whose backup-data.sh passes --check and then exits 1.
+    repo = server.root / "repo"
+    setup = _write(repo / "deploy" / "backup-setup.sh", SETUP.read_text())
+    _write(repo / "deploy" / "backup-data.sh", '#!/bin/sh\n[ "$1" = --check ] || exit 1\n')
+    result = _run([setup], server.env, stdin=_armor(keys, "--export", keys.fpr))
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "the first backup failed" in result.stderr
+    assert server.calls() == ""
+
+
 def _relabelled(secret: str) -> str:
     return secret.replace("PRIVATE KEY BLOCK", "PUBLIC KEY BLOCK")
 
@@ -931,7 +953,7 @@ def test_update_phone_first_install_asks_then_records_the_stamp(phone):
     _no_ids(no)
     yes = phone.run(stdin="yes\n")
     assert yes.returncode == 0, yes.stdout + yes.stderr
-    assert ("Only type yes if this is the same Mac and the same ios/Local.xcconfig you used to install Ring Sync,\n"
+    assert ("Only type yes if this is the same Mac and the same ios/Local.xcconfig you used to install Cracked Oura,\n"
             "and you have not changed the team or bundle id since. If unsure, type no and use Xcode Run once.\n"
             ) in yes.stdout
     _no_ids(yes)

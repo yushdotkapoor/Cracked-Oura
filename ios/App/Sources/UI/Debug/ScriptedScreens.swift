@@ -19,8 +19,13 @@ enum ScriptedScreen: String, CaseIterable, Sendable {
     case status, server
     /// The host question is open; Server is popped and pushed again.
     case hostAgain = "host-again"
-    /// The wizard waits for a sync to end; and the same after a visit to another tab.
+    /// The wizard, pushed on the Ring tab, waits for a sync to end; and the same after a visit to Trends and back.
     case waiting = "wizard-waiting", left = "wizard-left"
+    /// The Sleep and Trends tabs, and the sleep score's metric screen over Today: ScriptedDetailBodies' pages.
+    case sleep, trends, metric
+
+    /// The metric screen's route: the captured metric page's id and last day, at the screen's default 30 days.
+    static let metricRoute = MetricRoute("sleep.score", end: DashboardDay("2026-11-30")!)!
 
     static func from(_ arguments: [String]) -> ScriptedScreen? {
         guard let at = arguments.firstIndex(of: argument), at + 1 < arguments.count else { return nil }
@@ -66,7 +71,7 @@ extension ScriptedFakes {
             await screens.today.reload()
         case .status:
             addRing(to: screens, copies: 2)
-            at.pane = .status
+            at.pane = .ring
             await show(at)
         case .server:
             at.showServer()
@@ -77,21 +82,29 @@ extension ScriptedFakes {
             let hosts = screens.server.hosts
             Task { _ = await hosts.confirm(host: Self.host) }
             await pause()
-            at.statusPath = []
+            at.ringPath = []
             await show(at)
             await pause()
             at.showServer()
             await show(at)
+        case .sleep, .trends, .metric:
+            await until(isLoaded)
+            switch screen {
+            case .sleep: at.pane = .sleep
+            case .trends: at.pane = .trends
+            default: at.todayPath = [ScriptedScreen.metricRoute]
+            }
+            await show(at)
         case .waiting, .left:
             await screens.services.gate.enterPairing()   // never left: the wizard waits for it as for a running sync
-            at.pane = .ring
+            at.follow(.pair)   // the Ring tab with its wizard pushed
             await show(at)
             let wizard = screens.wizard
             if let start = wizard.page.button(.start) { Task { await wizard.perform(start, text: Self.serial) } }
             guard screen == .left else { return }
             await until { wizard.page.kind == .waiting }
             await pause()
-            at.pane = .status
+            at.pane = .trends
             await show(at)
             await pause()
             at.pane = .ring
@@ -99,7 +112,7 @@ extension ScriptedFakes {
         }
     }
 
-    /// A ring that synced two hours ago; under two confirmed copies of its key is a warning on Status.
+    /// A ring that synced two hours ago; under two confirmed copies of its key is a warning on the Ring tab.
     private func addRing(to screens: AppScreens, copies: Int) {
         let now = parts.clock.nowMs(), synced = now - min(now, 2 * 3_600_000)
         server.rings[Self.serial]?.confirmedCopies = copies

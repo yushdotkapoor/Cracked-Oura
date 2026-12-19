@@ -37,6 +37,8 @@ at commit e57c43c, crates/oura-link/src/client.rs:943, used under its licence:
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE.
 """
+import builtins
+import errno
 import hashlib
 import http.server
 import io
@@ -822,11 +824,13 @@ def test_status_shows_the_counters_of_a1_a4_1_only_when_non_zero(env, capsys, mo
     ring_id = registered()
     out = status_run(capsys, monkeypatch)
     for absent in ("dated outside", "more than one clock segment", "were not written", "ten times",
-                   "could not be dated", "far from the night", "lie after this ring's start", "moved later"):
+                   "could not be dated", "far from the night", "lie after this ring's start", "moved later",
+                   "disagree with the ring's counter"):
         assert absent not in out, absent
     with tx() as conn:
         conn.execute("UPDATE ring_decode_state SET outside_interval_records = 4, ambiguous_records = 5, "
-                     "collided_rows = 6, undated_windows = 7, far_windows = 8 WHERE ring_id = ?", (ring_id,))
+                     "collided_rows = 6, undated_windows = 7, far_windows = 8, dropped_anchors = 9 "
+                     "WHERE ring_id = ?", (ring_id,))
         conn.execute("UPDATE ring_device SET cutover_clamped_from_ms = ?", (CUTOVER - HOUR,))
     add_reading("heart_rate", datetime(2027, 1, 8, 1, 0))     # an Oura reading after the start (a15 A-4)
     add_reading("temperature", datetime(2027, 1, 9, 1, 0))
@@ -841,6 +845,8 @@ def test_status_shows_the_counters_of_a1_a4_1_only_when_non_zero(env, capsys, mo
     assert "If these are from after the key was installed" not in out
     assert "5 records could be dated by more than one clock segment" in out
     assert "6 decoded rows were not written" in out
+    assert "9 phone clock readings disagree with the ring's counter and are not used for dating." in out
+    assert "dropped anchors 9" in out
     assert "7 bedtime records could not be dated, so their sleep sessions are missing." in out
     assert ("8 bedtime records arrived far from the night they describe. Rest and awake labels near a week "
             "boundary may be wrong.") in out
@@ -1404,9 +1410,10 @@ def _install_unit(home: Path, port: int) -> Path:
 
 @pytest.fixture
 def no_address_settings(tmp_path, monkeypatch):
-    """A home with no unit file and no CRACKED_OURA_HOST or CRACKED_OURA_PORT in the environment."""
+    """A home with no unit file, no system unit and no CRACKED_OURA_HOST or CRACKED_OURA_PORT in the environment."""
     home = tmp_path / "home"
     home.mkdir()
+    monkeypatch.setattr(cli, "SYSTEM_UNIT_FILE", tmp_path / "etc" / "cracked-oura.service")  # never the host's
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("CRACKED_OURA_HOST", raising=False)
     monkeypatch.delenv("CRACKED_OURA_PORT", raising=False)
@@ -1433,6 +1440,17 @@ def test_import_retry_default_address_takes_the_last_port_line_as_systemd_does(n
     two = "\nEnvironment=CRACKED_OURA_PORT=27419\nEnvironment=CRACKED_OURA_PORT=27420\n"
     unit.write_text(unit.read_text().replace("\nEnvironment=CRACKED_OURA_PORT=27419\n", two))
     assert cli._default_service_url() == ("http://127.0.0.1:27420", str(unit))
+
+
+def test_the_default_address_comes_from_the_system_unit_when_it_is_installed(no_address_settings, tmp_path):
+    """Q5: once deploy/systemd/system-unit.sh installed the system unit, its Environment= lines are the ones read."""
+    _install_unit(no_address_settings, 27420)  # the user unit, left behind disabled
+    system = tmp_path / "etc" / "cracked-oura.service"
+    system.parent.mkdir()
+    template = (REPO_ROOT / "deploy" / "systemd" / "cracked-oura.system.service").read_text()
+    assert template.count("\nEnvironment=CRACKED_OURA_PORT=27419\n") == 1
+    system.write_text(template)
+    assert cli._default_service_url() == ("http://127.0.0.1:27419", str(system))
 
 
 def test_import_retry_without_url_reaches_the_service_its_unit_names(served, no_address_settings, capsys,
@@ -1554,3 +1572,213 @@ def test_import_retry_in_its_own_process_opens_no_database_and_imports_through_t
     assert done.returncode == 0, done.stderr
     assert kept.state.imported == [str(kept.dir / f"{SHA_A}.zip")] and kept.files() == {}
     assert not own.exists()
+
+
+# --- cli import <zip>, through the service -------------------------------------------------------------
+
+def import_cli(capsys, monkeypatch, *argv, stdin=""):
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+    code = cli.main(["import", *argv])
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+@pytest.fixture
+def received(served, monkeypatch):
+    """The bytes of each upload the service's importer was given (in place of the stub's path list)."""
+    from backend.src.ingestion import OuraParser
+
+    seen = []
+
+    def parse_zip(parser, zip_path, work_dir=None):
+        seen.append((Path(zip_path).read_bytes(), Path(zip_path).parent.name))
+        if served.kept.state.error is not None:
+            raise served.kept.state.error
+
+    monkeypatch.setattr(OuraParser, "parse_zip", parse_zip)
+    return seen
+
+
+class _WatchedExport:
+    """The export file cli import opens, recording each read's size; it can fail the reads after the first few."""
+
+    def __init__(self, path, mode, fail_after=None):
+        self._file, self.sizes, self._fail_after = builtins.open(path, mode), [], fail_after
+
+    def read(self, size=-1):
+        self.sizes.append(size)
+        if self._fail_after is not None and len(self.sizes) > self._fail_after:
+            raise OSError(errno.EIO, "Input/output error")
+        return self._file.read(size)
+
+    def __getattr__(self, name):
+        return getattr(self._file, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._file.close()
+
+
+def watch_export(monkeypatch, fail_after=None):
+    opened = []
+
+    def watched_open(path, mode="r", *args, **kwargs):
+        opened.append(_WatchedExport(path, mode, fail_after))
+        return opened[-1]
+
+    monkeypatch.setattr(cli, "open", watched_open, raising=False)  # shadows the builtin in cli only
+    return opened
+
+
+def test_import_uploads_the_export_and_the_service_imports_it(served, received, tmp_path, capsys, monkeypatch):
+    served.kept.keep(EXPORT_A)                                          # a kept copy, removed by a completed import
+    received.clear()
+    export = tmp_path / "my export.zip"
+    export.write_bytes(os.urandom(3 * 1024 * 1024 + 7))                # several upload chunks
+    opened = watch_export(monkeypatch)
+    code, out, err = import_cli(capsys, monkeypatch, str(export), "--url", served.url)
+    assert code == 0, err
+    sizes = opened[0].sizes                                             # streamed: read in bounded chunks
+    assert len(sizes) == 5 and all(0 < size <= cli._UPLOAD_CHUNK_BYTES for size in sizes)
+    assert f"{export} was imported." in out
+    assert received == [(export.read_bytes(), "uploads")]               # by the service, from its upload folder
+    assert served.kept.files() == {}
+    assert list((served.kept.data / "uploads").iterdir()) == []         # the upload is removed after the import
+
+
+def test_import_signs_in_with_the_password_and_signs_out(served, received, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv(auth.TOKEN_ENV)
+    auth.set_password(PASSWORD)
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_B)
+    code, out, err = import_cli(capsys, monkeypatch, str(export), "--password-stdin", "--url", served.url,
+                                stdin=PASSWORD + "\n")
+    assert code == 0, err
+    assert received == [(EXPORT_B, "uploads")]
+    assert auth.auth_summary()["active_sessions"] == 0                   # signed out again
+    assert PASSWORD not in out + err
+
+
+def test_import_with_a_wrong_password_uploads_nothing(served, received, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv(auth.TOKEN_ENV)
+    auth.set_password(PASSWORD)
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_B)
+    code, out, err = import_cli(capsys, monkeypatch, str(export), "--password-stdin", "--url", served.url,
+                                stdin="not the password\n")
+    assert code == 1 and "not accepted" in err and "Nothing was imported" in err
+    assert "not the password" not in out + err
+    assert received == []
+
+
+def test_import_reports_what_the_service_refused(served, received, tmp_path, capsys, monkeypatch):
+    from backend.src.ingestion.manager import InvalidExportError
+    from backend.src.sync import sync_service
+
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_C)
+    sync_service._acquire()
+    try:
+        code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", served.url)
+    finally:
+        sync_service._release()
+    assert code == 1 and "busy" in err and "Nothing was imported" in err and received == []
+
+    served.kept.state.error = InvalidExportError("This ZIP is not an Oura export.")
+    code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", served.url)
+    assert code == 1 and "was not imported: This ZIP is not an Oura export." in err
+
+    served.kept.state.error = RuntimeError("disk I/O error")
+    code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", served.url)
+    assert code == 1 and "disk I/O error" in err and "cli import-retry" in err
+    assert list(served.kept.files()) == [f"{SHA_C}.zip"]                # the service kept a copy for retry
+
+    served.kept.state.error = None
+    monkeypatch.setenv("CRACKED_OURA_MAX_UPLOAD_MB", "0.01")             # the service in this process reads it
+    export.write_bytes(b"0" * 5_000_000)  # refused at its Content-Length while the CLI is still sending
+    code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", served.url)
+    assert code == 1 and "upload limit" in err and "Nothing was imported" in err
+    assert "(CRACKED_OURA_MAX_UPLOAD_MB on the service sets the limit)" in err  # the 413 answer, not a lost one
+    assert len(received) == 2
+
+
+def test_import_signs_out_after_a_refused_upload(served, received, tmp_path, capsys, monkeypatch):
+    from backend.src.ingestion.manager import InvalidExportError
+    from backend.src.sync import sync_service
+
+    monkeypatch.delenv(auth.TOKEN_ENV)
+    auth.set_password(PASSWORD)
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_C)
+
+    def refused(*expected):
+        code, _, err = import_cli(capsys, monkeypatch, str(export), "--password-stdin", "--url", served.url,
+                                  stdin=PASSWORD + "\n")
+        assert code == 1 and all(text in err for text in expected), err
+        assert auth.auth_summary()["active_sessions"] == 0               # signed out again
+        assert "Warning" not in err
+
+    sync_service._acquire()
+    try:
+        refused("busy")                                                 # 409
+    finally:
+        sync_service._release()
+    served.kept.state.error = InvalidExportError("This ZIP is not an Oura export.")
+    refused("was not imported")                                         # 400
+    served.kept.state.error = None
+    monkeypatch.setenv("CRACKED_OURA_MAX_UPLOAD_MB", "0.01")
+    export.write_bytes(b"0" * 5_000_000)
+    refused("CRACKED_OURA_MAX_UPLOAD_MB on the service sets the limit")  # 413
+
+
+def test_import_stops_at_once_when_the_export_cannot_be_read(served, received, tmp_path, capsys, monkeypatch):
+    monkeypatch.delenv(auth.TOKEN_ENV)
+    auth.set_password(PASSWORD)
+    export = tmp_path / "export.zip"
+    export.write_bytes(os.urandom(3 * 1024 * 1024))
+    watch_export(monkeypatch, fail_after=1)                             # the second chunk's read fails
+    started = time.monotonic()
+    code, _, err = import_cli(capsys, monkeypatch, str(export), "--password-stdin", "--url", served.url,
+                              stdin=PASSWORD + "\n")
+    assert code == 1
+    assert "could not be read on this machine (Input/output error)" in err and "Nothing was imported" in err
+    assert time.monotonic() - started < 30                              # not left waiting for an answer
+    assert auth.auth_summary()["active_sessions"] == 0                   # signed out again
+    assert received == []
+
+
+def test_import_of_a_path_that_is_not_a_file_contacts_no_service(kept, closed_port, tmp_path, capsys, monkeypatch):
+    url = f"http://127.0.0.1:{closed_port}"                           # never reached: the file is checked first
+    for path in (tmp_path / "missing.zip", tmp_path):
+        code, _, err = import_cli(capsys, monkeypatch, str(path), "--url", url)
+        assert code == 1 and "is not a file" in err and "does not answer" not in err
+
+
+def test_import_with_the_service_stopped_imports_nothing(kept, closed_port, tmp_path, capsys, monkeypatch):
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_A)
+    code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", f"http://127.0.0.1:{closed_port}")
+    assert code == 1 and "does not answer" in err and "Nothing was imported" in err
+    assert kept.state.imported == []
+
+
+def test_import_refuses_an_address_it_would_leak_credentials_to(kept, tmp_path, capsys, monkeypatch):
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_A)
+    code, _, err = import_cli(capsys, monkeypatch, str(export), "--url", "http://192.0.2.10:27419")
+    assert code == 1 and "unencrypted" in err
+    assert kept.state.imported == []
+
+
+def test_import_in_its_own_process_opens_no_database_and_imports_through_the_service(served, received, tmp_path):
+    export = tmp_path / "export.zip"
+    export.write_bytes(EXPORT_A)
+    own = tmp_path / "cli-data"                                        # the child's data directory: never created
+    child = dict(_child_env(own), CRACKED_OURA_API_TOKEN=TEST_TOKEN)
+    done = subprocess.run([sys.executable, "-c", _NO_DATABASE, "import", str(export), "--url", served.url],
+                          cwd=REPO_ROOT, env=child, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                          timeout=120)
+    assert done.returncode == 0, done.stderr
+    assert received == [(EXPORT_A, "uploads")] and not own.exists()

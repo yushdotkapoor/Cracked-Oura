@@ -167,6 +167,7 @@ D1_COLUMNS = {
         "lock_stops": ("INTEGER", _NN, "'0'", 0), "collided_by_chunk": ("JSON", _NN, "'{}'", 0),
         "zone_data_version": ("VARCHAR", _N, None, 0), "undated_windows": ("INTEGER", _NN, "'0'", 0),
         "far_windows": ("INTEGER", _NN, "'0'", 0), "redecode_requests": ("INTEGER", _NN, "'0'", 0),
+        "dropped_anchors": ("INTEGER", _NN, "'0'", 0),
     },
     "ring_decode_error": {
         "record_id": ("INTEGER", _NN, None, 1), "decoder_version": ("INTEGER", _NN, None, 0),
@@ -379,6 +380,7 @@ LATER_COLUMNS = {
     "ring_device.reset_device_id": ("VARCHAR", 0, None),
     "ring_device.repair_device_id": ("VARCHAR", 0, None),
     "ring_device.clean_before_ms": ("BIGINT", 0, None),
+    "ring_decode_state.dropped_anchors": ("INTEGER", 1, "'0'"),
 }
 # 401bfc8 already had the two counters of amendment 1 D1-1; a build to v3 alone had none of the later columns.
 _A1_COUNTERS = {"ring_decode_state.ambiguous_records", "ring_decode_state.lock_stops"}

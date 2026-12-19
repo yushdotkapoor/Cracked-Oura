@@ -290,11 +290,7 @@ def _state(retry):
 
 
 def _service_start(retry) -> None:
-    class Config:
-        def get_config(self):
-            return {"state": "idle"}
-
-    retry.sync.SyncService(automator=object(), config=Config()).recover_after_restart()
+    retry.sync.SyncService().recover_after_restart()
 
 
 def _killed_child(retry, script: str, *args) -> None:

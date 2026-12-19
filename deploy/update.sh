@@ -25,7 +25,7 @@
 #      deployed commit, detached. Only when HEAD is the deployed commit after that is there nothing to do (and
 #      never on the first run);
 #   4. updates the Python packages with `uv pip` or `pip`, whichever made backend/venv (its pyvenv.cfg has a
-#      `uv = ...` line when uv made it), then `npm ci --legacy-peer-deps` and `npm run build:web` in frontend/;
+#      `uv = ...` line when uv made it). There is no web UI to build;
 #   5. takes a backup with deploy/backup-data.sh (its exit 3, archive kept but the S3 copy failed, is a warning);
 #   6. checks that HEAD is still the commit it rebuilt, writes the stop marker (removed only after a clean
 #      update or rollback, so a run killed from here on leaves it), restarts the service, waits for
@@ -53,11 +53,12 @@
 #      next run refuses until the marker is removed, which is done only when asked.
 #
 # Overrides. The defaults are the real server's; the tests point them at a scratch checkout:
-#   CRACKED_OURA_UNIT       the systemd user unit (default cracked-oura)
+#   CRACKED_OURA_UNIT       the systemd unit (default cracked-oura): the system unit when the system manager has it
+#                           loaded (deploy/systemd/system-unit.sh installs it), else the user unit
 #   CRACKED_OURA_PORT       the port /api/health is asked on (default 27419)
 #   CRACKED_OURA_DATA_DIR   the data directory (default ~/.local/share/CrackedOura); backup-data.sh reads it too
 #   UPDATE_HEALTH_WAIT_S    how many seconds to wait for /api/health after a restart (default 60)
-#   Every command (git, uv, npm, curl, sqlite3, systemctl, journalctl, flock, timeout) is taken from PATH.
+#   Every command (git, uv, curl, sqlite3, systemctl, journalctl, flock, timeout) is taken from PATH.
 
 # Everything runs from main, which bash reads whole before it starts: `git pull` may replace this file.
 main() {
@@ -83,11 +84,11 @@ main() {
     [ "$(id -u)" != 0 ] || refuse "run it as the user the $UNIT service runs as, without sudo."
     [[ $PORT =~ ^[1-9][0-9]{0,4}$ ]] || refuse "CRACKED_OURA_PORT is not a port number: $PORT"
     [[ $HEALTH_WAIT_S =~ ^[0-9]+$ ]] || refuse "UPDATE_HEALTH_WAIT_S is not a number of seconds."
-    [ -f "$REPO/backend/venv/pyvenv.cfg" ] && [ -x "$PY" ] || refuse "no backend/venv in $REPO (see README)."
+    [ -f "$REPO/backend/venv/pyvenv.cfg" ] && [ -x "$PY" ] || refuse "no backend/venv in $REPO (see docs/setup.md, step 1.2)."
 
     # --- 1. Preconditions: every one is checked before anything changes ---------------------------------
     local tool git_dir workdir dirty head return_to_branch="" first=""
-    for tool in git npm curl sqlite3 systemctl journalctl flock timeout; do
+    for tool in git curl sqlite3 systemctl journalctl flock timeout; do
         command -v "$tool" >/dev/null 2>&1 || refuse "$tool is not installed (or not on PATH)."
     done
     git_dir=$(git -C "$REPO" rev-parse --absolute-git-dir 2>/dev/null) || refuse "$REPO is not a git checkout."
@@ -95,7 +96,7 @@ main() {
     # (-o: else git's detached `git gc --auto` inherits the lock and holds it after the landing returned).
     exec 9>"$git_dir/cracked-oura-update.lock"
     flock -n 9 || refuse "another update.sh run or a landing holds the lock ($git_dir/cracked-oura-update.lock)."
-    # The trap's stderr: a step run as a function (in_frontend) has the log on fd 2 while the trap fires.
+    # The trap's stderr: a step run as a shell function would have the log on fd 2 while the trap fires.
     exec 8>&2
     MARKER=$git_dir/cracked-oura-update.stopped
     SCHEMA_RECORD=$git_dir/cracked-oura-deployed-schema
@@ -107,7 +108,16 @@ main() {
         } >&2
         exit 2
     fi
-    workdir=$(systemctl --user show -p WorkingDirectory --value "$UNIT" 2>/dev/null) || workdir=""
+    # The system unit (deploy/systemd/system-unit.sh) when it is installed, else the user unit: every systemctl and
+    # journalctl call below names this scope.
+    # A probe that fails decides nothing: guessing --user could restart a unit that is not the one serving.
+    local load
+    load=$(systemctl --system show -p LoadState --value "$UNIT" 2>/dev/null) && [ -n "$load" ] ||
+        refuse "systemctl --system show -p LoadState $UNIT failed, so it is not known whether $UNIT is the system" \
+            "unit or the user unit; nothing was changed or restarted. Send this output and ask."
+    SCOPE=--user
+    [ "$load" != loaded ] || SCOPE=--system
+    workdir=$(systemctl "$SCOPE" show -p WorkingDirectory --value "$UNIT" 2>/dev/null) || workdir=""
     [ -n "$workdir" ] && [ "$(realpath -m -- "$workdir")" = "$REPO" ] ||
         refuse "$UNIT does not run from this checkout ($REPO): its WorkingDirectory is '$workdir'. Run the" \
             "update.sh of the checkout the service runs from."
@@ -201,10 +211,10 @@ main() {
         fail "the checkout moved during the update; nothing was restarted; run deploy/update.sh again."
     if ! check_service; then
         # The failing service may still be migrating: stopped first, its schema version is final.
-        if run "stopping $UNIT before the schema version is read" systemctl --user stop "$UNIT"; then
-            SERVICE="is stopped (systemctl --user stop $UNIT)"
+        if run "stopping $UNIT before the schema version is read" systemctl "$SCOPE" stop "$UNIT"; then
+            SERVICE="is stopped (systemctl $SCOPE stop $UNIT)"
         else
-            SERVICE="could not be stopped (systemctl --user stop $UNIT failed)"
+            SERVICE="could not be stopped (systemctl $SCOPE stop $UNIT failed)"
         fi
         go_back "$WHY"
     fi
@@ -255,15 +265,13 @@ run() {
 # uv writes a `uv = <version>` line into the pyvenv.cfg of a venv it makes; such a venv has no pip.
 venv_by_uv() { grep -qE '^[[:space:]]*uv[[:space:]]*=' "$REPO/backend/venv/pyvenv.cfg"; }
 
-in_frontend() { (cd -- "$REPO/frontend" && "$@"); }
-
 # The commit HEAD was on when the unit last started: HEAD's reflog at its ActiveEnterTimestamp. Fails when that
 # is not known: no timestamp, or a reflog that starts later (git then warns and names its oldest entry, a commit
 # checked out after the start).
 started_on() {
     local started out
     # @<seconds since 1970>: no time zone for git to read (systemd >= 248).
-    started=$(systemctl --user show --timestamp=unix -p ActiveEnterTimestamp --value "$UNIT" 2>/dev/null) || return 1
+    started=$(systemctl "$SCOPE" show --timestamp=unix -p ActiveEnterTimestamp --value "$UNIT" 2>/dev/null) || return 1
     [[ $started =~ ^@[0-9]+$ ]] || return 1
     out=$(LC_ALL=C git -C "$REPO" rev-parse --verify "HEAD@{$started}" 2>&1) || return 1
     printf '\n=== HEAD@{%s}: %s\n' "$started" "$out" >>"$LOG"
@@ -271,7 +279,7 @@ started_on() {
     echo "$out"
 }
 
-# The Python packages and the web UI of the commit checked out now (docs/setup.md section 7.1). On a failure
+# The Python packages of the commit checked out now (docs/setup.md section 7.1). On a failure
 # STEP names the step.
 rebuild() {
     if venv_by_uv; then
@@ -283,10 +291,6 @@ rebuild() {
         run "installing the Python packages (pip)" "$PY" -m pip install -r "$REPO/backend/requirements.txt" ||
             return 1
     fi
-    STEP="npm ci"
-    run "npm ci" in_frontend npm ci --legacy-peer-deps || return 1
-    STEP="npm run build:web"
-    run "npm run build:web" in_frontend npm run build:web
 }
 
 # deploy/backup-data.sh of the new commit; BACKUP_FILE is the archive it wrote.
@@ -350,7 +354,7 @@ disarm() {
 journal_errors() {
     local lines since=$1
     shift
-    lines=$("$@" journalctl --user -u "$UNIT" --since "@$since" --no-pager -o cat 2>>"$LOG") || return 1
+    lines=$("$@" journalctl "$SCOPE" -u "$UNIT" --since "@$since" --no-pager -o cat 2>>"$LOG") || return 1
     printf '%s\n' "$lines" | grep -E 'ERROR|Traceback|Could not|Cannot add' | head -n 5 || true
 }
 
@@ -358,8 +362,8 @@ journal_errors() {
 check_service() {
     local since deadline found lines
     arm
-    run "restarting $UNIT" systemctl --user restart "$UNIT" || {
-        WHY="systemctl --user restart $UNIT failed"
+    run "restarting $UNIT" systemctl "$SCOPE" restart "$UNIT" || {
+        WHY="systemctl $SCOPE restart $UNIT failed"
         return 1
     }
     # Taken when the restart has returned, so the old process's last lines (its shutdown) are not scanned.
@@ -375,17 +379,17 @@ check_service() {
             [ -z "$found" ] || WHY+="; its journal since the restart has these lines:"$'\n'"$found"
             # Not printed itself: lines outside the filter can hold the setup code.
             WHY+=$'\n'"This shows the service's whole log since then (it can hold the setup code: do not post it):"
-            WHY+=$'\n'"    journalctl --user -u $UNIT --since \"@$since\" --no-pager"
+            WHY+=$'\n'"    journalctl $SCOPE -u $UNIT --since \"@$since\" --no-pager"
             return 1
         fi
         sleep 0.5
     done
-    systemctl --user is-active --quiet "$UNIT" || {
+    systemctl "$SCOPE" is-active --quiet "$UNIT" || {
         WHY="$UNIT is not active after the restart"
         return 1
     }
     found=$(journal_errors "$since") || {
-        WHY="its journal could not be read (journalctl --user -u $UNIT)"
+        WHY="its journal could not be read (journalctl $SCOPE -u $UNIT)"
         return 1
     }
     if [ -n "$found" ]; then
@@ -548,8 +552,8 @@ stop_after_migration() {
         "$PROG" "$(short "$OLD")" "$SERVICE" "$(short "$NEW")" >&2
     printf '%s: the backup this run took before its restart: %s\n' "$PROG" "${BACKUP_FILE:-none}" >&2
     printf '%s: Do nothing else: send this output and ask.\n' "$PROG" >&2
-    printf '%s: going back, only when asked, in this order: stop the service (systemctl --user stop %s); check out %s and rebuild it (docs/setup.md section 7.1, by hand); %s; start the service (systemctl --user start %s). Restoring first would start the NEW code on the restored database.\n' \
-        "$PROG" "$UNIT" "$(short "$OLD")" "$restore" "$UNIT" >&2
+    printf '%s: going back, only when asked, in this order: stop the service (systemctl %s stop %s); check out %s and rebuild it (docs/setup.md section 7.1, by hand); %s; start the service (systemctl %s start %s). Restoring first would start the NEW code on the restored database.\n' \
+        "$PROG" "$SCOPE" "$UNIT" "$(short "$OLD")" "$restore" "$SCOPE" "$UNIT" >&2
     write_marker "a migration may have run: schema version ${VERSION_BEFORE:-not read} before, now $now (the deployed commit ran on ${recorded:-an unrecorded version}); $why"
     printf '%s: update.sh refuses to run until %s is removed (only when asked).\n' "$PROG" "$MARKER" >&2
     printf '%s: log: %s\n' "$PROG" "$LOG" >&2

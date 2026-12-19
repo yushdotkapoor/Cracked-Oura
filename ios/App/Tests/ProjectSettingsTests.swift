@@ -66,6 +66,28 @@ final class ProjectSettingsTests: XCTestCase {
         XCTAssertFalse(lines[..<targets].contains { $0.hasPrefix("TARGETED_DEVICE_FAMILY") })
     }
 
+    /// The app icon: the OuraRing target alone names AppIcon, and its one image is a 1024 opaque RGB PNG
+    /// (an icon with alpha is refused at upload; iOS rounds the corners itself).
+    func testTheAppIcon() throws {
+        let lines = try projectLines()
+        let targets = try XCTUnwrap(lines.firstIndex(of: "targets:"))
+        let start = try XCTUnwrap(lines[targets...].firstIndex(of: "OuraRing:"))
+        let end = try XCTUnwrap(lines[start...].firstIndex(of: "OuraRingJTest:"))
+        XCTAssertTrue(lines[start ..< end].contains("ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon"))
+        XCTAssertEqual(lines.filter { $0.hasPrefix("ASSETCATALOG_COMPILER_APPICON_NAME") }.count, 1)
+
+        let set = Self.ios.appendingPathComponent("App/Sources/Assets.xcassets/AppIcon.appiconset")
+        let json = try JSONSerialization.jsonObject(with: Data(contentsOf: set.appendingPathComponent("Contents.json")))
+        let images = try XCTUnwrap((json as? [String: Any])?["images"] as? [[String: String]])
+        XCTAssertEqual(images, [["filename": "AppIcon.png", "idiom": "universal", "platform": "ios", "size": "1024x1024"]])
+
+        let png = try [UInt8](Data(contentsOf: set.appendingPathComponent("AppIcon.png")))
+        XCTAssertEqual(Array(png.prefix(16)), [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13] + Array("IHDR".utf8))
+        let be32 = { (i: Int) in png[i ..< i + 4].reduce(0) { $0 << 8 | Int($1) } }
+        XCTAssertEqual([be32(16), be32(20)], [1024, 1024])
+        XCTAssertEqual([png[24], png[25]], [8, 2], "bit depth 8, colour type 2 (RGB, no alpha)")
+    }
+
     /// The J test build (WP-J): the live bundle id plus `.jtest`, the app's iPhone guard and "Designed for
     /// iPhone" settings, its own compile condition, RingCore's sources compiled in rather than the package, and
     /// of the app only the transport, the clock and the digest. No background mode.
@@ -162,6 +184,18 @@ final class ProjectSettingsTests: XCTestCase {
         XCTAssertEqual(raw.filter { $0.contains("NSAllows") }, ["          NSAllowsArbitraryLoads: true"],
                        "No other NSAllows* key: with one, iOS ignores NSAllowsArbitraryLoads and ATS refuses the private CA again (-9802).")
         XCTAssertFalse(raw.contains { $0.contains("NSExceptionDomains") || $0.contains("NSPinnedDomains") })
+    }
+
+    /// v1 is dark only: the app's Info.plist says so, so the launch screen and the system's sheets are dark too. The
+    /// J test build keeps the system's choice.
+    func testTheAppIsDarkOnly() throws {
+        let raw = try lines(of: "project.yml", trimmed: false)
+        let targets = try XCTUnwrap(raw.firstIndex(of: "targets:"))
+        let app = try XCTUnwrap(raw[targets...].firstIndex(of: "  OuraRing:"))
+        let end = try XCTUnwrap(raw[app...].firstIndex(of: "  OuraRingJTest:"))
+        let properties = try XCTUnwrap(raw[app ..< end].firstIndex(of: "      properties:"))
+        XCTAssertTrue(raw[properties ..< end].contains("        UIUserInterfaceStyle: Dark"))
+        XCTAssertEqual(raw.filter { $0.contains("UIUserInterfaceStyle") }.count, 1, "the app only")
     }
 
     /// One bundle id, from Signing.xcconfig, which the owner's untracked Local.xcconfig overrides; nothing in

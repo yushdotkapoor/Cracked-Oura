@@ -206,6 +206,25 @@ final class WizardPagesTests: XCTestCase {
         XCTAssertFalse(w.model.keepsScreenOn, "the finished page")
     }
 
+    /// The restyled page: its first strong line is the large title, the rest body text in order; the buttons that give
+    /// up progress or take a ring over are drawn destructive.
+    func testThePagesTitleBodyAndDestructiveButtons() {
+        var page = WizardPage(kind: .question)
+        (page.text, page.prompt) = ("RingCore's text.", "The question?")
+        XCTAssertEqual(page.title, "The question?")
+        XCTAssertEqual(page.bodyLines, ["RingCore's text."])
+        page.latchReason = "the reason"
+        XCTAssertEqual(page.title, "Ring sync is stopped: the reason.", "the latch line comes first")
+        XCTAssertEqual(page.bodyLines, ["RingCore's text.", "The question?"])
+        let plain = WizardPage(kind: .stopped, text: "Only text.")
+        XCTAssertNil(plain.title)
+        XCTAssertEqual(plain.bodyLines, ["Only text."])
+        let destructive: [WizardPage.Action] = [.startOver, .abandon, .confirmTakeOver]
+        for action in [WizardPage.Action.start, .yes, .no, .submit, .cancel, .retry, .startOver, .clearStop, .done, .abandon, .takeOver, .confirmTakeOver] {
+            XCTAssertEqual(WizardPage.Button(action: action, title: "-").isDestructive, destructive.contains(action), "\(action)")
+        }
+    }
+
     /// WP-P review, fix 5: the bundling page gives its real reason: the probe's "off", or R16's refused fetch.
     func testTheBundlingPageSaysWhyItIsAsked() {
         let off = WizardModel.questionPage(.init(id: 1, question: .approveBundling(fetchRefused: false)), text: "")

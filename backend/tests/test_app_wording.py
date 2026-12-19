@@ -1,7 +1,7 @@
 """
-The Today wording of backend/src/app_view.py against the web app it is ported from: the cases of
-fixtures/app_v1/wording_cases.json, whose expected strings frontend/src/components/today/wording.test.ts
-checks against describe.ts, text.ts, format.ts and data.ts (`npm test`). Both pass, or the two have drifted.
+The Today wording of backend/src/app_view.py against the cases of fixtures/app_v1/wording_cases.json. Their
+expected strings were taken from the removed web app the wording was ported from; they are now the reference
+for app_view.py itself.
 """
 import json
 from pathlib import Path

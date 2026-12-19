@@ -1,8 +1,8 @@
 """
 The kept copies of a failed import, read-only: which copies there are, when the last import completed, and
 the "import_retry" object of the server status. Moved out of sync.py, which re-exports every name, so that
-the ring status (`cli ring status`, ring/service.py) can read them without loading the sync service, whose
-ConfigManager rewrites oura_config.json on load.
+the ring status (`cli ring status`, ring/service.py) can read them without loading the import pipeline (the
+database and the importer).
 """
 import json
 import re

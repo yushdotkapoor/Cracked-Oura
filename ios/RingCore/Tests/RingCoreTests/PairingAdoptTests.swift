@@ -177,10 +177,10 @@ final class PairingAdoptTests: XCTestCase {
     }
 
     /// Audit 1 items 5 and 13 (C-7): RA3 and RA4's scan stop never tell the owner to delete "an older copy":
-    /// only a second Ring Sync icon, never the app in use.
+    /// only a second Cracked Oura icon, never the app in use.
     func testRA3NamesOnlyASecondIconToDelete() {
         for text in [PairingFlow.takeOverPrepareText, PairingFlow.takeOverScanText] {
-            XCTAssertTrue(text.contains("If a second Ring Sync icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."), text)
+            XCTAssertTrue(text.contains("If a second Cracked Oura icon is on this phone (an install under another team or bundle id), delete that one, never the app you are using now."), text)
             XCTAssertFalse(text.contains("delete it now"), text)
             XCTAssertFalse(text.contains("older copy"), text)
         }

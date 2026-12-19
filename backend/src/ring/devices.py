@@ -76,7 +76,7 @@ DASHBOARD_SUFFIX = "-dash"
 _DASHBOARD_BASE_MAX = 32 - len(DASHBOARD_SUFFIX)  # names are capped at 32 (_NAME_RE)
 GRANT_KEY = "dashboard_grant"
 GRANT_TTL_S = 600
-_GRANT_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # the setup code's (api/auth.py): no 0/O or 1/I
+_GRANT_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # no 0/O or 1/I
 GRANT_CODE_RE = re.compile(r"[A-HJ-NP-Z2-9]{8}")
 _SHA256_RE = re.compile(r"[0-9a-f]{64}")
 # What the command line records in a device's place (keys.CLI_DEVICE_ID, the reset record of `ring mark-reset`).

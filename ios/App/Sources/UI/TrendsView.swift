@@ -35,7 +35,7 @@ struct TrendsView: View {
         let previous: (() -> Void)? = week?.previous.map { day in { weekEnd = day } }
         let next: (() -> Void)? = week?.next.map { day in { weekEnd = day } }
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: Theme.Space.gap) {
                 ChevronHeader(title: week?.title ?? WeekFace.title(of: weekEnd), unit: "week", previous: previous, next: next)
                 DetailSection(face: weekFace, dashboard: dashboard, perform: perform) {
                     if let week { WeekContent(week: week, go: go) }
@@ -46,11 +46,11 @@ struct TrendsView: View {
                     }
                 }
             }
-            .padding()
+            .padding(Theme.Space.page)
             .frame(maxWidth: .infinity, alignment: .leading)
             .redacted(reason: scenePhase == .active ? [] : .privacy)
         }
-        .background(Color(uiColor: .systemGroupedBackground))
+        .detailPage()
         .refreshable { await dashboard.show(paths) }
         .task(id: DetailVisit(paths: paths, visit: dashboard.visits)) { await dashboard.show(paths) }
         .navigationTitle("Trends")
@@ -58,42 +58,38 @@ struct TrendsView: View {
     }
 }
 
+/// The week: a hero card with the headline and the sentences (a linked one opens its metric), the events as tinted
+/// banners and the unusual days as rows with a chip.
 private struct WeekContent: View {
     let week: WeekFace
     let go: (DashboardLink) -> Void
 
     var body: some View {
-        Card {
-            Text(verbatim: week.headline).font(.title3)
+        GlowCard(tone: Theme.Palette.accent, hero: true) {
+            Text(verbatim: week.headline)
+                .font(Theme.Typeface.title)
+                .foregroundStyle(Theme.Palette.text)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityAddTraits(.isHeader)
             ForEach(Array(week.lines.enumerated()), id: \.offset) { _, line in
                 if let link = line.link {
-                    Button { go(link) } label: {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(verbatim: line.text).font(.subheadline).frame(maxWidth: .infinity, alignment: .leading)
-                            Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary)
-                        }
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+                    Button { go(link) } label: { LinkRow { InsightLine(text: line.text) } }.buttonStyle(.plain)
                 } else {
-                    Text(verbatim: line.text).font(.subheadline)
+                    InsightLine(text: line.text)
                 }
             }
         }
-        ForEach(Array(week.events.enumerated()), id: \.offset) { _, event in
-            Card {
-                Text(verbatim: event.title).font(.headline)
-                Text(verbatim: event.days).font(.caption).foregroundStyle(.secondary)
-                Text(verbatim: event.summary)
-                if let note = event.note { Text(verbatim: note).font(.footnote).foregroundStyle(.secondary) }
-            }
+        if !week.events.isEmpty {
+            SectionHeader("Events").padding(.top, Theme.Space.xs)
+            ForEach(Array(week.events.enumerated()), id: \.offset) { _, event in EventBanner(event: event) }
         }
         if !week.unusual.isEmpty {
-            Card {
-                CardTitle("Unusual days")
-                ForEach(Array(week.unusual.enumerated()), id: \.offset) { _, row in
+            SectionHeader("Unusual days").padding(.top, Theme.Space.xs)
+            GlowCard {
+                ForEach(Array(week.unusual.enumerated()), id: \.offset) { index, row in
+                    if index > 0 { Divider().overlay(Theme.Palette.hairline) }
                     if let link = row.link {
-                        Button { go(link) } label: { UnusualRow(row: row) }.buttonStyle(.plain)
+                        Button { go(link) } label: { LinkRow { UnusualRow(row: row) } }.buttonStyle(.plain)
                     } else {
                         UnusualRow(row: row)
                     }
@@ -103,37 +99,75 @@ private struct WeekContent: View {
     }
 }
 
-private struct UnusualRow: View {
-    let row: WeekFace.Unusual
+/// A tappable row: its content, then a faint chevron.
+private struct LinkRow<Content: View>: View {
+    @ViewBuilder let content: Content
 
     var body: some View {
-        Label {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: row.title)
-                Text(verbatim: row.day).font(.caption).foregroundStyle(.secondary)
-                if !row.detail.isEmpty { Text(verbatim: row.detail).font(.caption).foregroundStyle(.secondary) }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } icon: {
-            Image(systemName: row.isUp ? "arrow.up" : "arrow.down").foregroundStyle(row.good.signColor)
+        HStack(alignment: .center, spacing: Theme.Space.xs) {
+            content.frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(Theme.Palette.textFaint)
+                .accessibilityHidden(true)
         }
-        .padding(.vertical, 4)
         .contentShape(Rectangle())
+    }
+}
+
+/// An event of the week on a surface tinted in the accent colour.
+private struct EventBanner: View {
+    let event: WeekFace.Event
+
+    var body: some View {
+        TintedBanner(tint: Theme.Palette.accent, icon: "calendar") {
+            Text(verbatim: event.title).font(.headline).foregroundStyle(Theme.Palette.text)
+            Text(verbatim: event.days).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textMuted)
+            Text(verbatim: event.summary).font(.subheadline).foregroundStyle(Theme.Palette.text)
+                .fixedSize(horizontal: false, vertical: true)
+            if let note = event.note {
+                Text(verbatim: note).font(.footnote).foregroundStyle(Theme.Palette.textMuted).fixedSize(horizontal: false, vertical: true)
+            }
+        }
         .accessibilityElement(children: .combine)
     }
 }
 
+/// The day over what stood out, with the usual and the reasons under it; a chip with its direction.
+private struct UnusualRow: View {
+    let row: WeekFace.Unusual
+
+    var body: some View {
+        let vs: VsUsual = row.isUp ? .above : .below
+        HStack(alignment: .center, spacing: Theme.Space.s) {
+            VStack(alignment: .leading, spacing: 2) {
+                // The day is a whole date ("Sun, Aug 9, 2026"): above the label, not beside it, so the label keeps its width.
+                Text(verbatim: row.day).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textMuted)
+                Text(verbatim: row.title).font(Theme.Typeface.label).foregroundStyle(Theme.Palette.text)
+                if !row.detail.isEmpty {
+                    Text(verbatim: row.detail).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            DeltaChip(text: row.isUp ? "Above usual" : "Below usual", vs: vs, tone: ThemeValues.Tone(good: row.good))
+        }
+        .padding(.vertical, Theme.Space.xxs)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// Every metric with data: a header per category, its rows in one card on the page.
 private struct MetricList: View {
     let list: MetricsFace
     let go: (DashboardLink) -> Void
 
     var body: some View {
         ForEach(Array(list.groups.enumerated()), id: \.offset) { _, group in
-            Card {
-                CardTitle(group.label)
-                ForEach(Array(group.rows.enumerated()), id: \.offset) { _, row in
+            SectionHeader(group.label).padding(.top, Theme.Space.xs)
+            GlowCard {
+                ForEach(Array(group.rows.enumerated()), id: \.offset) { index, row in
+                    if index > 0 { Divider().overlay(Theme.Palette.hairline) }
                     if let link = row.link {
-                        Button { go(link) } label: { MetricRow(row: row) }.buttonStyle(.plain)
+                        Button { go(link) } label: { LinkRow { MetricRow(row: row) } }.buttonStyle(.plain)
                     } else {
                         MetricRow(row: row)
                     }
@@ -143,22 +177,26 @@ private struct MetricList: View {
     }
 }
 
+/// Dot · label (and the day, when older than the list's) · value · how it stands against the usual.
 private struct MetricRow: View {
     let row: MetricsFace.Row
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
+        let tone = ThemeValues.Tone(good: row.good)
+        HStack(alignment: .center, spacing: Theme.Space.xs) {
+            Circle().fill(Theme.Palette.tone(tone)).frame(width: 8, height: 8).accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: row.label).font(.subheadline)
-                Text(verbatim: row.phrase).font(.caption).foregroundStyle(row.good.signColor)
-                if let day = row.day { Text(verbatim: day).font(.caption).foregroundStyle(.secondary) }
+                Text(verbatim: row.label).font(Theme.Typeface.label).foregroundStyle(Theme.Palette.text)
+                if let day = row.day { Text(verbatim: day).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint) }
             }
-            Spacer(minLength: 8)
-            Text(verbatim: row.display).font(.body.weight(.semibold))
-            if row.link != nil { Image(systemName: "chevron.right").font(.caption).foregroundStyle(.secondary) }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .trailing, spacing: Theme.Space.xxs) {
+                Text(verbatim: row.display).font(.body.weight(.semibold)).monospacedDigit().foregroundStyle(Theme.Palette.text)
+                // The phrase is the app's own words for vs_usual; the face keeps no direction, so the chip has no arrow.
+                DeltaChip(text: row.phrase, vs: .unknown, tone: tone)
+            }
         }
-        .padding(.vertical, 4)
-        .contentShape(Rectangle())
+        .padding(.vertical, Theme.Space.xxs)
         .accessibilityElement(children: .combine)
     }
 }

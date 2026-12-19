@@ -8,7 +8,6 @@ phone's decoding tests. After a deliberate change, rewrite them with APP_V1_WRIT
 """
 import json
 import random
-import re
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -26,7 +25,6 @@ from test_app_today import (ALL_KINDS_DAY, ERROR_KEYS, EVENT_KEYS, ITEM_KEYS, RI
                             WHERE, WRITE, _assert_error, _check_item, _number, _plant_ring)
 
 FIXTURES = Path(__file__).parent / "fixtures" / "app_v1" / "release2"  # beside Today's, which the app lists by name
-REPO = Path(__file__).resolve().parents[2]
 V1 = "/api/app/v1"
 MAX_BYTES = 40 * 1024
 EXPORT_LAST = "2026-11-30"
@@ -373,13 +371,21 @@ def test_metrics_lists_only_what_has_data(bodies):
     assert {g["category"] for g in export["groups"]} >= {"sleep", "readiness", "activity", "night"}
 
 
-def test_the_sleep_ids_match_the_web_apps():
-    """app_detail.SLEEP_TOTALS and SLEEP_BASELINE_IDS were ported from frontend sleep/ids.ts."""
-    source = (REPO / "frontend/src/components/sleep/ids.ts").read_text(encoding="utf-8")
-    tiles = source[source.index("SLEEP_TILES"):source.index("SLEEP_BASELINE_IDS")]
-    assert re.findall(r"id: '([a-z_.]+)'", tiles) == [mid for mid, _, _ in app_detail.SLEEP_TOTALS]
-    head = re.search(r"SLEEP_BASELINE_IDS = \[([^\]]*)\]", source).group(1)
-    assert re.findall(r"'([a-z_.]+)'", head) == list(app_detail.SLEEP_BASELINE_IDS[:3])
+# Copied at 588b552 from the removed web app's sleep/ids.ts (SLEEP_TILES: id, field, divisor), which the Sleep
+# tab's ids were ported from.
+WEB_SLEEP_TILES = (
+    ("night.total_sleep", "total_sleep_s", 3600), ("night.deep_sleep", "deep_s", 3600),
+    ("night.rem_sleep", "rem_s", 3600), ("night.light_sleep", "light_s", 3600), ("night.awake_time", "awake_s", 60),
+    ("night.efficiency", "efficiency", 1), ("night.latency", "latency_s", 60),
+    ("night.lowest_heart_rate", "lowest_heart_rate", 1), ("night.average_hrv", "average_hrv", 1),
+    ("night.average_breath", "average_breath", 1),
+)
+
+
+def test_the_sleep_ids_and_divisors_match_the_web_apps():
+    assert app_detail.SLEEP_TOTALS == WEB_SLEEP_TILES
+    assert app_detail.SLEEP_BASELINE_IDS == ("night.bedtime", "night.wake_time", "sleep.score") + tuple(
+        mid for mid, _, _ in WEB_SLEEP_TILES)
 
 
 # --- the routes: fixed errors that echo nothing --------------------------------------------------------
@@ -533,8 +539,9 @@ def test_the_largest_metric_fits(monkeypatch):
     monkeypatch.setattr(data_api, "get_day", lambda day: {"scores": {"sleep": {"contributors": [big] * 50}}})
     base = {"id": "sleep.score", "value": NUMBER, "baseline": NUMBER, "low": NUMBER, "high": NUMBER,
             "status": "above", "good": True}
-    monkeypatch.setattr(insights, "baselines", lambda day, ids: {"day": MIXED_RING_DAY, "metrics": [base]})
-    monkeypatch.setattr(insights, "baseline_series", lambda mid, s, e: {"points": [
+    monkeypatch.setattr(insights, "baselines",
+                        lambda day, ids, allow_own=False: {"day": MIXED_RING_DAY, "metrics": [base]})
+    monkeypatch.setattr(insights, "baseline_series", lambda mid, s, e, allow_own=False: {"points": [
         {"t": s, "v": NUMBER, "baseline": NUMBER, "low": NUMBER, "high": NUMBER}] * 365})
     body = app_detail.metric("sleep.score", "latest", 365)
     validate_metric(body)
@@ -658,17 +665,3 @@ def test_a_bucket_without_a_value_is_null():
     assert len(series["t"]) <= 200 and len(nulls) == 10
     assert all(series["t"][i + 1] - series["t"][i] == 120 for i in range(len(series["t"]) - 1)), "no gap put in"
     assert all(50 <= v <= 56 for v in series["v"] if v is not None)
-
-
-def test_the_sleep_totals_divisors_match_the_web_apps():
-    source = (REPO / "frontend/src/components/sleep/ids.ts").read_text(encoding="utf-8")
-    tiles = source[source.index("SLEEP_TILES"):source.index("SLEEP_BASELINE_IDS")]
-    found = []
-    for line in tiles.splitlines():
-        match = re.search(r"id: '([a-z_.]+)', value: s => (.*)\},", line)
-        if match:
-            divided = re.search(r"s\.([a-z_]+) / (\d+)", match.group(2))
-            plain = re.fullmatch(r"s\.([a-z_]+) ", match.group(2))
-            found.append((match.group(1), divided.group(1), int(divided.group(2))) if divided
-                         else (match.group(1), plain.group(1), 1))
-    assert found == list(app_detail.SLEEP_TOTALS)

@@ -1,5 +1,5 @@
 """
-Our own sleep and readiness scores (the scores package, own-1), computed on read from the ring's main nights and
+Our own sleep and readiness scores (the scores package, SCORE_VERSION), computed on read from the ring's main nights and
 never stored. Two readers:
 
 - `load` behind the catalogue's pseudo-table "own" (metric_catalog.OWN_TABLE), for the own baselines and history;
@@ -162,7 +162,7 @@ def block(conn: Connection, day: date) -> Optional[dict]:
     found = nights(conn, day, day) if show & set(SCORED) else {}
     out = {"version": scores.version(),
            **{kind: component(kind, day, found) if kind in show else None for kind in SCORED}, "activity": None}
-    # "activity" stays null: the web and the app read it as a score (OwnScore, app_view._own). The measurements
+    # "activity" stays null: the app reads it as a score (app_view._own). The measurements
     # get their own key, present only when shown, so the block's default shape is unchanged.
     if "activity" in show:
         out["activity_measures"] = activity(conn, day)

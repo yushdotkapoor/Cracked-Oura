@@ -23,7 +23,7 @@ def baselines(day: DateLike = None, ids=None, allow_own: bool = False) -> dict:
     """
     Each metric's value on `day` (default: the last data day) against its personal baseline:
     median and 25th-75th percentile of the 28 days before, robust z and a status.
-    Own score ids are accepted only with allow_own (the web's two routes; the advisor never passes it).
+    Own score ids are accepted only with allow_own (the phone's screens pass it).
     """
     snap = snapshot()
     ids = metric_ids(ids, allow_own=allow_own)
