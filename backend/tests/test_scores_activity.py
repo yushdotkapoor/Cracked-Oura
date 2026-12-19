@@ -148,5 +148,9 @@ def test_no_eligible_hour_leaves_move_every_hour_out_of_the_mean():
                                                       "meet_daily_targets": 60})
 
 
-def test_the_version_is_the_next_free_one():
-    assert scores.version() == "own-3"
+def test_activity_has_its_own_version_and_sleep_readiness_keep_own_2():
+    from backend.src.devtools import score_agreement as sa
+
+    assert scores.activity_version() == "own-activity-1" and sa._value_ok("version", scores.activity_version())
+    assert scores.version() == "own-2"
+    assert not sa._value_ok("version", "own-activity-x") and not sa._value_ok("version", "activity-1")

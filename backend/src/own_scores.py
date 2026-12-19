@@ -150,7 +150,7 @@ def activity(conn: Connection, day: date) -> dict:
     """The day's own activity measurements (3.8) from the ring's bins, waking minutes only; not a score. Measures
     are null on a day without bins; valid = at least 600 worn waking minutes."""
     found = scores.activity_days(conn.connection.driver_connection, "ring", day, day).get(day)
-    return {"id": "own.activity", "valid": bool(found and found["valid"]),
+    return {"id": "own.activity", "version": scores.activity_version(), "valid": bool(found and found["valid"]),
             "measurements": {k: found[k] if found else None for k in ACTIVITY_MEASURES}}
 
 

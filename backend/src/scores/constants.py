@@ -6,7 +6,7 @@ second-hand. Oura's data never sets a constant here; it only checks them.
 
 from datetime import timedelta
 
-SCORE_VERSION = "own-3"  # own-3 adds activity (3.8); sleep and readiness are as own-2
+SCORE_VERSION = "own-2"
 ERAS = ("oura", "ring")
 
 # --- Baselines ---
@@ -102,3 +102,5 @@ MEET_TARGETS_KNOTS = ((0.5, 0), (1.0, 100))  # q = active min / median60; design
 MOVE_EVERY_HOUR_KNOTS = ((0.5, 0), (1.0, 100))  # moved / eligible hours; design choices
 ACTIVITY_WEIGHTS = {"stay_active": 1, "move_every_hour": 1, "meet_daily_targets": 1}
 ACTIVITY_REQUIRED = ("stay_active", "meet_daily_targets")  # design choice: both need >= 7 valid earlier days
+# Activity has its own version, so it never relabels the sleep and readiness scores (SCORE_VERSION).
+ACTIVITY_VERSION = "own-activity-1"

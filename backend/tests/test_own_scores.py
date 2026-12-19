@@ -132,7 +132,7 @@ def test_the_last_ring_day_scores_by_hand(ring_days, switch):
     assert day["scores"]["sleep"]["score"] == 70  # Oura's, untouched
     own = day["own_scores"]
     assert set(own) == {"version", "sleep", "readiness", "activity"}
-    assert own["version"] == "own-3" and own["activity"] is None
+    assert own["version"] == "own-2" and own["activity"] is None
     # Sleep: total sleep 6 h -> 66 2/3; efficiency 100 %, latency 0, WASO 0 with no awakening, midpoint 03:00 at
     # the usual 03:00: each 100. (2 x 66.67 + 4 x 100) / 6 = 88.9 -> 89.
     sleep = own["sleep"]
@@ -161,7 +161,7 @@ def test_the_last_ring_day_scores_by_hand(ring_days, switch):
 
 def test_the_switch_is_off_by_default_and_each_component_shows_alone(ring_days, switch):
     assert own_scores.shown() == set()
-    assert _block(LAST) == {"version": "own-3", "sleep": None, "readiness": None, "activity": None}
+    assert _block(LAST) == {"version": "own-2", "sleep": None, "readiness": None, "activity": None}
     switch(["sleep"])
     own = _block(LAST)
     assert own["sleep"]["score"] == 89 and own["readiness"] is None
@@ -187,11 +187,13 @@ def test_the_activity_block_is_measurements_not_a_score(ring_days, switch):
     assert "activity_measures" not in _block(LAST)       # hidden: the block's shape is as before
     switch(["activity"])
     own = _block(LAST)
-    assert (own["sleep"], own["readiness"], own["activity"], own["version"]) == (None, None, None, "own-3")
-    assert own["activity_measures"] == {"id": "own.activity", "valid": False, "measurements": {
-        "worn_min": 65, "active_min": 4, "eligible_hours": 1, "moved_hours": 1, "sedentary_hours": 0}}
+    assert (own["sleep"], own["readiness"], own["activity"], own["version"]) == (None, None, None, "own-2")
+    assert own["activity_measures"] == {
+        "id": "own.activity", "version": "own-activity-1", "valid": False, "measurements": {
+            "worn_min": 65, "active_min": 4, "eligible_hours": 1, "moved_hours": 1, "sedentary_hours": 0}}
     assert _block(date(2026, 12, 23))["activity_measures"] == {
-        "id": "own.activity", "valid": False, "measurements": dict.fromkeys(own_scores.ACTIVITY_MEASURES)}
+        "id": "own.activity", "version": "own-activity-1", "valid": False,
+        "measurements": dict.fromkeys(own_scores.ACTIVITY_MEASURES)}
     switch(["sleep"])
     assert "activity_measures" not in _block(LAST)
 

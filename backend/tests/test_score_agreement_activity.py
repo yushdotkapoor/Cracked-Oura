@@ -19,6 +19,9 @@ from backend.src.devtools import score_agreement as sa
 
 
 class FakeActivity(FakeScores):
+    def activity_version(self):
+        return "own-activity-1"
+
     def activity_days(self, conn, era):
         assert era == "oura"
         return {date.fromisoformat(d): {"x": x} for d, x in conn.execute("SELECT day, steps FROM activity")}
@@ -62,7 +65,7 @@ def test_development_prints_only_activity_lines(tmp_path, capsys):
     assert {x["section"] for x in lines} == {"meta", "V1"}
     v1 = {(x["component"], x["metric"]) for x in lines if x["section"] == "V1"}
     assert v1 == {("activity", m) for m in ("score", *sa.ACTIVITY_CONTRIBUTORS)}
-    assert meta(lines) == {"package_sha256": meta(lines)["package_sha256"], "version": "own-1",
+    assert meta(lines) == {"package_sha256": meta(lines)["package_sha256"], "version": "own-activity-1",
                            "part": "development"}
     assert {"gate", "kappa"} <= {x["statistic"] for x in lines if x["metric"] == "score"}
 
@@ -75,7 +78,9 @@ def test_oura_and_activity_outputs_are_disjoint(tmp_path, capsys):
     assert all(x["component"] == "activity" for x in activity if x["section"] != "meta")
     key = lambda x: (x["section"], x["component"], x["metric"])  # noqa: E731
     assert not {key(x) for x in oura if x["section"] != "meta"} & {key(x) for x in activity}
-    assert meta(oura) == meta(activity)   # the same package, version and part
+    assert (meta(oura)["version"], meta(activity)["version"]) == ("own-1", "own-activity-1")
+    assert {k: v for k, v in meta(oura).items() if k != "version"} == {
+        k: v for k, v in meta(activity).items() if k != "version"}   # the same package and part
 
 
 def test_the_activity_ledger_is_its_own(tmp_path, capsys):
@@ -90,6 +95,8 @@ def test_the_activity_ledger_is_its_own(tmp_path, capsys):
     assert meta(h1)["ledger_sha256"] == hashlib.sha256(activity_ledger.read_bytes()).hexdigest()
     code, again = run(capsys, "--db", db, "activity", "--part", "h1", "--ledger", activity_ledger)
     assert (code, [x["value"] for x in again]) == (1, ["LedgerRefused"])
+    assert [o["version"] for o in json.loads(activity_ledger.read_bytes())["openings"]] == ["own-activity-1"]
+    assert [o["version"] for o in json.loads(ledger.read_bytes())["openings"]] == ["own-1"]
     code, h2 = run(capsys, "--db", db, "activity", "--part", "h2", "--ledger", activity_ledger)
     assert code == 0 and meta(h2)["opening"] == 2 and meta(h2)["ledger_id"] == meta(h1)["ledger_id"]
     assert ledger.read_bytes() == before                     # the sleep/readiness ledger is byte-identical

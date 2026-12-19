@@ -65,7 +65,7 @@ def test_v1_v2_v3_run_on_both_eras(both_eras, capsys):
     assert ("sleep", "score") in v1 and ("readiness", "score") in v1
     v2 = {(line["component"], line["metric"]) for line in lines if line["section"] == "V2"}
     assert {("items-motion-1", "tst"), ("own-sw-1", "tst")} <= v2
-    assert {"value": "own-3", "statistic": "version"}.items() <= next(
+    assert {"value": "own-2", "statistic": "version"}.items() <= next(
         line for line in lines if line["statistic"] == "version").items()
 
     for candidate in sa.CANDIDATES:
@@ -76,7 +76,7 @@ def test_v1_v2_v3_run_on_both_eras(both_eras, capsys):
         assert not [line for line in lines if line["statistic"] == "error"]
 
 
-# --- Activity (own-3): its own subcommand; sleep and readiness byte-identical to own-2 ---
+# --- Activity (own-activity-1): its own subcommand; sleep and readiness byte-identical to own-2 ---
 
 # The digest below of every sleep and readiness score and contributor, both eras, and of the `oura --part
 # development` output without its meta lines, on this fixture's data. It was computed at the commit before activity
@@ -108,6 +108,8 @@ def sleep_readiness_digest(capsys) -> str:
 
 def test_sleep_and_readiness_are_byte_identical_to_own_2(both_eras, capsys):
     assert sleep_readiness_digest(capsys) == SLEEP_READINESS_SHA256
+    meta = {x["statistic"]: x["value"] for x in run(capsys, "oura", "--part", "development") if x["section"] == "meta"}
+    assert meta["version"] == "own-2"
 
 
 def test_activity_runs_on_both_eras_and_prints_only_activity_lines(both_eras, capsys):
@@ -129,7 +131,7 @@ def test_activity_runs_on_both_eras_and_prints_only_activity_lines(both_eras, ca
     assert {line["section"] for line in lines} == {"meta", "V1"}
     assert {line["component"] for line in lines if line["section"] == "V1"} == {"activity"}
     assert ("activity", "score") in {(x["component"], x["metric"]) for x in lines}
-    assert {"value": "own-3", "statistic": "version"}.items() <= next(
+    assert {"value": "own-activity-1", "statistic": "version"}.items() <= next(
         x for x in lines if x["statistic"] == "version").items()
 
 

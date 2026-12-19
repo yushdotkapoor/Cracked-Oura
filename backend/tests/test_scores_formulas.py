@@ -342,7 +342,7 @@ def test_plateau_and_deviation_equal_raw_metrics_on_single_era_data(synthetic):
 # --- own-2: early HRV out of the readiness mean (weight 0) ---
 
 def test_own2_version_and_early_hrv_weight():
-    assert scores.version() == "own-3" and sa._value_ok("version", scores.version())
+    assert scores.version() == "own-2" and sa._value_ok("version", scores.version())
     assert readiness.c.READINESS_WEIGHTS["early_hrv"] == 0
     assert {k for k, w in readiness.c.READINESS_WEIGHTS.items() if w != 1} == {"early_hrv"}
 
@@ -378,6 +378,6 @@ def test_own2_changes_the_package_hash(tmp_path):
     own2 = sa.package_sha256(root)
     consts = root / "backend/src/scores/constants.py"
     text = consts.read_text()
-    assert '"own-3"' in text and '"early_hrv": 0,' in text
-    consts.write_text(text.replace('"own-3"', '"own-1"').replace('"early_hrv": 0,', '"early_hrv": 1,'))
+    assert '"own-2"' in text and '"early_hrv": 0,' in text
+    consts.write_text(text.replace('"own-2"', '"own-1"').replace('"early_hrv": 0,', '"early_hrv": 1,'))
     assert sa.package_sha256(root) != own2

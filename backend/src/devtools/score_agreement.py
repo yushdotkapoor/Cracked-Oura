@@ -68,6 +68,7 @@ STATISTICS = NUMBER_STATISTICS | {"gate", "match", "package_sha256", "version", 
 PARTS = ("development", "h1", "h2")
 N_BINS = {None, "20-39", "40-79", "80-159", "160+"}
 _VERSION = re.compile(r"own-[1-9]")
+_ACTIVITY_VERSION = re.compile(r"own-activity-[1-9]")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -86,7 +87,7 @@ def _value_ok(statistic: str, value) -> bool:
         "gate": lambda v: v in ("pass", "fail"),
         "match": lambda v: v in ("yes", "no", "n/a"),
         "package_sha256": _HEX64.fullmatch, "ledger_sha256": _HEX64.fullmatch, "ledger_id": _HEX32.fullmatch,
-        "version": lambda v: _VERSION.fullmatch(v) or v in CANDIDATES,
+        "version": lambda v: _VERSION.fullmatch(v) or _ACTIVITY_VERSION.fullmatch(v) or v in CANDIDATES,
         "part": lambda v: v in PARTS,
         "error": _IDENTIFIER.fullmatch,
     }[statistic](value))
@@ -303,6 +304,9 @@ class Scores(Protocol):
 
     def activity_days(self, conn: sqlite3.Connection, era: str) -> dict:
         """{day: activity measures} of one era (3.8), what score("activity", day, ...) reads. conn is read-only."""
+
+    def activity_version(self) -> str:
+        """ACTIVITY_VERSION, e.g. "own-activity-1": activity's own, so it never relabels sleep and readiness."""
 
 
 def load_scores() -> Scores:
@@ -545,7 +549,7 @@ def _v1_v2(conn, scores: Scores, part: str, ledger: Optional[Path]) -> Optional[
 def _activity(conn, scores: Scores, part: str, ledger: Optional[Path]) -> Optional[Callable[[], None]]:
     """V1 of the activity score on one part of the Oura-era main nights' days, with the activity ledger; returns
     its record() as _v1_v2 does. Every day's measures are computed so the baselines can look back."""
-    version = scores.version()
+    version = scores.activity_version()
     package = package_sha256(repo_root())
     parts = split(list(main_nights(conn)["oura"]))
     if part != "development":

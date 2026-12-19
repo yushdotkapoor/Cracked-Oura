@@ -172,7 +172,7 @@ def test_a_bad_argument_prints_only_the_class_name():
 def test_load_scores_returns_the_real_package():
     from backend.src import scores
 
-    assert sa.load_scores() is scores and scores.version() == "own-3"
+    assert sa.load_scores() is scores and scores.version() == "own-2"
 
 
 # --- N and the 28-night steps ---
