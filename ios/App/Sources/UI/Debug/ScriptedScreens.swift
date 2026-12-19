@@ -21,6 +21,11 @@ enum ScriptedScreen: String, CaseIterable, Sendable {
     case hostAgain = "host-again"
     /// The wizard waits for a sync to end; and the same after a visit to another tab.
     case waiting = "wizard-waiting", left = "wizard-left"
+    /// The Sleep and Trends tabs, and the sleep score's metric screen over Today: ScriptedDetailBodies' pages.
+    case sleep, trends, metric
+
+    /// The metric screen's route: the captured metric page's id and last day, at the screen's default 30 days.
+    static let metricRoute = MetricRoute("sleep.score", end: DashboardDay("2026-11-30")!)!
 
     static func from(_ arguments: [String]) -> ScriptedScreen? {
         guard let at = arguments.firstIndex(of: argument), at + 1 < arguments.count else { return nil }
@@ -81,6 +86,14 @@ extension ScriptedFakes {
             await show(at)
             await pause()
             at.showServer()
+            await show(at)
+        case .sleep, .trends, .metric:
+            await until(isLoaded)
+            switch screen {
+            case .sleep: at.pane = .sleep
+            case .trends: at.pane = .trends
+            default: at.todayPath = [ScriptedScreen.metricRoute]
+            }
             await show(at)
         case .waiting, .left:
             await screens.services.gate.enterPairing()   // never left: the wizard waits for it as for a running sync

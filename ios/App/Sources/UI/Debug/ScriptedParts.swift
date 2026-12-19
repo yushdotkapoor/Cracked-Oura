@@ -155,7 +155,7 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
         await DashboardClient(address: address, token: token, transport: self, log: log).today(day)
     }
 
-    /// The Sleep and Trends tabs and the metric screens: no data (any path but Today's answers 404 `no_data`).
+    /// The Sleep and Trends tabs and the metric screens: the captured bodies of ScriptedDetailBodies, whatever the day.
     func fetch(_ path: DashboardPath, token: DashboardToken, over connection: DashboardConnection) async -> DashboardFetch {
         await DashboardClient(address: address, token: token, transport: self, log: log).fetch(path)
     }
@@ -166,6 +166,11 @@ struct ScriptedDashboardServer: DashboardServer, HTTPTransport {
             return .success(request.body == Array(#"{"code":"ABCDEFGH"}"#.utf8)
                 ? HTTPResponse(status: 200, headers: [:], body: Array("{\"contract\": 1, \"token\": \"\(Self.token.value)\"}".utf8))
                 : HTTPResponse(status: 409, headers: [:], body: Array(#"{"detail": "scripted", "code": "dashboard_not_granted"}"#.utf8)))
+        }
+        let detail = [("/api/app/v1/night/", ScriptedDetailBodies.night), ("/api/app/v1/week", ScriptedDetailBodies.week),
+                      ("/api/app/v1/metrics", ScriptedDetailBodies.metrics), ("/api/app/v1/metric/", ScriptedDetailBodies.metric)]
+        if let text = detail.first(where: { request.url.path.hasPrefix($0.0) })?.1 {
+            return .success(HTTPResponse(status: 200, headers: [:], body: Array(text.utf8)))
         }
         let query = request.url.query ?? ""
         let index = query == "day=latest" ? Self.days.count - 1 : Self.days.firstIndex { query == "day=" + $0 }

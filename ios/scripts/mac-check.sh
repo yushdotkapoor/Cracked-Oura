@@ -388,9 +388,9 @@ shoot() {
     cat "$out/sim-$shot-stderr.log" >>"$out/sim-stderr.log" 2>/dev/null
 }
 
-# Each screen of App/Sources/UI/Debug/ScriptedScreens.swift, then Today dark and at the largest text size, and last
-# Today as it is, which stays open. docs/dev/mac-first-build.md says what each picture must show.
-shots="tiles rest locked no-server no-access code stale status server host-again wizard-waiting wizard-left"
+# Each screen of App/Sources/UI/Debug/ScriptedScreens.swift, then Today, Sleep and the metric screen dark or at the
+# largest text size, and last Today as it is, which stays open. docs/dev/mac-first-build.md says what each picture must show.
+shots="tiles rest locked no-server no-access code stale status server host-again wizard-waiting wizard-left sleep trends metric"
 
 sim_run() {
     bundle=$(python3 -I -c 'import plistlib, sys; print(plistlib.load(open(sys.argv[1], "rb"))["CFBundleIdentifier"])' \
@@ -406,10 +406,12 @@ sim_run() {
     xcrun simctl ui "$udid" appearance dark || broken="$broken (dark)"
     shoot dark
     shoot dark-tiles -scriptedScreen tiles
+    shoot dark-sleep -scriptedScreen sleep
     xcrun simctl ui "$udid" appearance light || broken="$broken (light)"
     xcrun simctl ui "$udid" content_size accessibility-extra-extra-extra-large || broken="$broken (text size)"
     shoot large
     shoot large-tiles -scriptedScreen tiles
+    shoot large-metric -scriptedScreen metric
     xcrun simctl ui "$udid" appearance "${appearance:-light}"
     xcrun simctl ui "$udid" content_size "${text_size:-large}"
     shoot launch

@@ -77,6 +77,14 @@ final class UIScriptedPartsTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: root + "/Ring/state.json"))
     }
 
+    /// The detail bodies are the backend's captured files, byte for byte, so that a new capture cannot leave them behind.
+    func testTheScriptedDetailBodiesAreTheCapturedFiles() throws {
+        for (name, text) in [("night", ScriptedDetailBodies.night), ("week", ScriptedDetailBodies.week),
+                             ("metrics", ScriptedDetailBodies.metrics), ("metric", ScriptedDetailBodies.metric)] {
+            XCTAssertEqual(Array(text.utf8), try DashboardDetailPagesTests.fixture(name + "_export_only"), name)
+        }
+    }
+
     /// Today over the scripted facade, with no server: locked, unlocked by any owner, three days, and every kind
     /// of section with the fields the backend's captured page has.
     func testTheScriptedPartsShowTheDashboard() async throws {
