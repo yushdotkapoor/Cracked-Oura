@@ -391,6 +391,10 @@ final class SimRing: RingTransport, @unchecked Sendable {
     var packBeatWithReply = false
     /// LIVE-2: the status of the subscription's replies (`2f 03 27 02 xx`); nil sends none.
     var subscriptionReply: UInt8? = 0x00
+    /// The second payload byte of those replies (`2f 03 27 xx ..`): 02 as open_oura saw it.
+    var subscriptionReplyId: UInt8 = 0x02
+    /// Audit 0e01d08d, nit 5: a Ring 5 (`.ring5`) that also sends `2f .. 28` beats of this interval, valid, this often.
+    var ring5Also28: (ibiMs: UInt16, everyMs: UInt64)?
     /// LIVE-2: the daytime heart rate subscription is LATEST.
     private(set) var subscribed = false
     var liveHeartRateMode = LiveHeartRateMode.beats(ibiMs: 857, validity: 1, everyMs: 857)
@@ -674,12 +678,13 @@ final class SimRing: RingTransport, @unchecked Sendable {
                 heartRateLive = true
                 deliver([[0x2f, 0x03, 0x23, 0x02, 0x00]])
                 pushedBeats(generation, ibi: ibi, quality: quality, everyMs: every)
+                if let also = ring5Also28 { beats(generation, ibi: also.ibiMs, validity: 1, everyMs: also.everyMs) }
             case .status(let x): deliver([[0x2f, 0x03, 0x23, 0x02, x]])
             case .refuse(let x): deliver([[0x2f, 0x02, 0x2f, x]])
             }
         } else if bytes == [0x2f, 0x03, 0x26, 0x02, 0x02] || bytes == [0x2f, 0x03, 0x26, 0x02, 0x00] {
             subscribed = bytes[4] == 0x02
-            if let x = subscriptionReply { deliver([[0x2f, 0x03, 0x27, 0x02, x]]) }
+            if let x = subscriptionReply { deliver([[0x2f, 0x03, 0x27, subscriptionReplyId, x]]) }
         } else if bytes == [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00] {
             acmUntilMs = clock.nowMs() + 60_000
             deliver([[0x07, 0x01, 0x00]])

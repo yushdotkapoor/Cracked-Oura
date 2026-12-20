@@ -181,6 +181,9 @@ public struct LiveSummary: Equatable, Sendable {
     public var beatSources: Set<String> = []
     /// A cleanup-only session (audit A): authentication, OFF and the restore, no start.
     public var cleanup = false
+    /// Audit 0e01d08d, major 1: a motion session found a heart rate cleanup pending, kept that flag, and undoes the
+    /// subscription in its stop.
+    public var heartRatePending = false
     private var lastSeq: UInt8?
 
     public init(kind: LiveKind, end: LiveEnd) {
@@ -402,10 +405,16 @@ public final class LiveSession: @unchecked Sendable {
             s.end = asked
             return
         }
-        guard setRing({ $0.liveCleanup = kind.rawValue }) else {
+        // A pending "heart rate" flag is kept: only a stop that writes the subscription's 0 may clear it (audit 0e01d08d).
+        var pending = false
+        guard setRing({
+            pending = $0.liveCleanup == LiveKind.heartRate.rawValue
+            if !pending { $0.liveCleanup = kind.rawValue }
+        }) else {
             s.end = .stateFailed
             return
         }
+        s.heartRatePending = pending && kind == .motion
         defer { settle(s) }
         let startedMs = deps.clock.nowMs()
         do {
@@ -467,6 +476,8 @@ public final class LiveSession: @unchecked Sendable {
                         s.words28 += 1
                         if LiveParse.ring5Plausible(frame) { s.plausible28 += 1 }
                         s.count(beat)
+                        // Audit 0e01d08d, nit 5: once 0x80 gave a valid beat, 2f28 words are counted, not shown.
+                        guard !s.beatSources.contains("80") else { continue }
                         if beat.valid { (valid, _) = (true, s.beatSources.insert("2f28")) }
                         onEvent(.beat(beat))
                     } else if kind == .heartRate, frame.tag == 0x80 {
@@ -506,14 +517,15 @@ public final class LiveSession: @unchecked Sendable {
         }
     }
 
-    /// For the heart rate the subscription back to 0 (LIVE-2), then real-time OFF, then daytime heart rate AUTOMATIC, each
-    /// waited for. A reply that does not come is noted and the
-    /// next is sent; `withConnection` drops the link after this in every case.
+    /// For the heart rate, or a pending heart rate flag, the subscription back to 0 (LIVE-2), then real-time OFF, then
+    /// daytime heart rate AUTOMATIC, each waited for. A reply that does not come is noted and the next is sent; a link
+    /// error stops there, so the flag stays. `withConnection` drops the link after this in every case.
     private func stopStreams(_ s: inout LiveSummary) async {
-        if s.kind == .heartRate {   // LIVE-2: the subscription back to 0 first, also in a cleanup
+        // LIVE-2: the subscription back to 0 first, also in a cleanup, and in a motion session that kept a heart rate flag.
+        if s.kind == .heartRate || s.heartRatePending {
             do {
                 let reply = try await sender.request(.liveHeartRateUnsubscribe, context: context, timeoutMs: Self.replyMs) {
-                    $0.tag == 0x2f && $0.payload.first == 0x27
+                    $0.tag == 0x2f && $0.payload.count > 1 && $0.payload[0] == 0x27 && $0.payload[1] == 0x02
                 }
                 s.unsubscribeStatus = reply.payload.count > 2 ? DrainEngine.hexByte(reply.payload[2]) : "none"
             } catch LinkError.timeout {

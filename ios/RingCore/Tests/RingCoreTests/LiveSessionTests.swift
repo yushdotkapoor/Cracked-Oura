@@ -427,6 +427,78 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(lines[0], "live motion: 10 s, ended: time limit; rate byte 50, 249 frames, 498 samples, 0 seq jumps; off acked, restore status 00")
     }
 
+    /// Audit 0e01d08d, major 1: a heart rate session that lost its link leaves the subscription on and "heart rate" set.
+    /// A motion session before any drain keeps that flag, and its stop writes the subscription's 0 before OFF and the
+    /// restore; only then is the flag cleared.
+    func testAMotionSessionUndoesALostHeartRateSubscription() {
+        let w = DrainWorld()
+        w.ring.liveHeartRateMode = .ring5(ibiMs: 857, quality: 1, everyMs: 857)
+        let lost = ResultBox<LiveSummary>()
+        w.spawnLive(w.live(), .heartRate, into: lost)
+        w.sim.runUntil(ms: DrainWorld.start + 10_000)
+        w.ring.dropLink()
+        w.sim.runUntil(ms: DrainWorld.start + 15_000)
+        XCTAssertEqual(lost.value?.end, .linkLost)
+        XCTAssertTrue(w.ring.subscribed)
+        XCTAssertEqual(w.ringState.liveCleanup, "heart rate")
+        let before = w.ring.writes.count
+        let live = w.live()
+        let motion = ResultBox<LiveSummary>()
+        w.spawnLive(live, .motion, into: motion)
+        w.sim.runUntil(ms: DrainWorld.start + 20_000)
+        XCTAssertEqual(w.ringState.liveCleanup, "heart rate", "not replaced by motion")
+        live.stop()
+        w.sim.runUntil(ms: DrainWorld.start + 25_000)
+        XCTAssertEqual(motion.value?.end, .stopped)
+        XCTAssertEqual(Array(w.ring.writes[(before + 2)...]), [acmStart, unsubscribe, off, restore])
+        XCTAssertFalse(w.ring.subscribed)
+        XCTAssertNil(w.ringState.liveCleanup, "cleared once the 0 was written")
+        XCTAssertEqual(motion.value?.unsubscribeStatus, "00")
+        XCTAssertEqual(w.ring.refusedWrites.count, 0)
+    }
+
+    /// Audit 0e01d08d, major 1: that motion session's subscription 0 lost to a link error sends nothing more and keeps
+    /// "heart rate".
+    func testAMotionSessionWhoseUnsubscribeFailsKeepsTheHeartRateFlag() {
+        let w = DrainWorld()
+        w.setRing { $0.liveCleanup = "heart rate" }
+        w.ring.failWrite = w.ring.writeCalls + 4   // nonce, AUTH, the accelerometer, then the subscription's 0
+        let live = w.live()
+        let motion = ResultBox<LiveSummary>()
+        w.spawnLive(live, .motion, into: motion)
+        w.sim.runUntil(ms: DrainWorld.start + 5_000)
+        live.stop()
+        w.sim.runUntil(ms: DrainWorld.start + 10_000)
+        XCTAssertEqual(motion.value?.unsubscribeStatus, "not sent")
+        XCTAssertEqual(Array(w.ring.writes.suffix(2)), [acmStart, unsubscribe])
+        XCTAssertEqual(w.ringState.liveCleanup, "heart rate")
+    }
+
+    /// Audit 0e01d08d, nit 2: a `2f .. 27` reply of another id is not taken for the subscription 0's.
+    func testTheUnsubscribeTakesOnlyItsOwnReply() {
+        let w = DrainWorld()
+        w.ring.liveHeartRateMode = .ring5(ibiMs: 857, quality: 1, everyMs: 857)
+        w.ring.subscriptionReplyId = 0x05
+        let summary = w.runLive(w.live(), .heartRate, limitMs: 5_000)
+        XCTAssertEqual(summary.unsubscribeStatus, "no reply")
+        XCTAssertEqual([summary.offAcked, summary.restoreWritten], [true, true])
+    }
+
+    /// Audit 0e01d08d, nit 5: once a valid 0x80 beat came, `2f .. 28` beats are counted but not shown.
+    func testPushedBeatsSilenceThe2f28Beats() {
+        let w = DrainWorld()
+        w.ring.liveHeartRateMode = .ring5(ibiMs: 857, quality: 1, everyMs: 857)
+        w.ring.ring5Also28 = (ibiMs: 500, everyMs: 600)
+        let events = LiveEvents()
+        let summary = w.runLive(w.live(), .heartRate, events: events, limitMs: 10_000)
+        let shown = events.events
+        let first80 = shown.firstIndex(of: .beat(LiveBeat(ibiMs: 857, valid: true)))!
+        XCTAssertGreaterThan(first80, 0, "a 2f28 beat before the first 0x80 one is shown")
+        XCTAssertFalse(shown[first80...].contains(.beat(LiveBeat(ibiMs: 500, valid: true))))
+        XCTAssertGreaterThan(summary.words28, 10, "still counted")
+        XCTAssertEqual(summary.beatSources, ["80", "2f28"])
+    }
+
     /// The wizard's `enterPairing()` stops a live session and is entered once it has ended.
     func testTheWizardStopsLive() {
         let w = DrainWorld()
