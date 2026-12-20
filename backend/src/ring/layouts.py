@@ -316,7 +316,7 @@ def _decode_debug_data(body: bytes) -> Optional[Battery]:
 
 
 def decode_sleep_acm(body: bytes) -> SleepAcm:
-    """A 0x72 body (see the module docstring). Not part of decode_record. Raises LayoutError."""
+    """A 0x72 body (see the module docstring); decode_record calls it for 0x72 since version 3. Raises LayoutError."""
     body = bytes(body)
     _need(TAG_SLEEP_ACM, body, SLEEP_ACM_MIN_LEN)
     fixed = [body[2 * k + 1] + body[2 * k] / _FP_SCALE for k in range(3)]
@@ -329,7 +329,7 @@ def _shifted(byte: int, shift: int) -> int:
 
 
 def decode_ibi_amplitude(body: bytes) -> IbiAmplitude:
-    """A 0x60 body (see the module docstring). Not part of decode_record. Raises LayoutError."""
+    """A 0x60 body (see the module docstring); decode_record calls it for 0x60 since version 4. Raises LayoutError."""
     body = bytes(body)
     if len(body) != IBI_AMPLITUDE_LEN:
         raise LayoutError(f"tag 0x{TAG_IBI_AMPLITUDE:02x}: length {len(body)}, expected {IBI_AMPLITUDE_LEN}")

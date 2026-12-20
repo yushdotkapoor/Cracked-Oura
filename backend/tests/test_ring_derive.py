@@ -1445,3 +1445,34 @@ def test_0x60_rmssd_rounds_half_up_exactly():
 
 def test_a_0x60_bin_with_rmssd_0_gives_no_pair():
     assert night([1000] * 24)[0] == []
+
+
+# Review a6d7ff8e F2/F3: the edges three mutations and the session selection left untested.
+
+@pytest.mark.parametrize("ibi_ms, kept", [(300, True), (299, False)])
+def test_0x60_intervals_below_300_are_dropped(ibi_ms, kept):
+    # Base 300/320: 299 is within 30 % of the median 300; only the range drops it.
+    assert candidate_kept([ibi_ms] + alt(19, 300, 320)) is kept
+
+
+def test_0x60_beats_at_or_after_the_interval_end_count_in_no_bin():
+    # Interval end 30 s into BIN: the bin starts inside the interval, but the second record's 12 beats lie after
+    # the end, leaving 12 beats. Without the interval both records make the bin.
+    samples = [ibi(BIN + 30 * SEC * k, 7000 + k, alt(12)) for k in range(2)]
+    assert run(samples, interval=(T0, BIN + 30 * SEC)).heart_rate == []
+    assert run(samples).heart_rate == [(L(2026, 6, 1, 14, 0), 60, "awake")]
+
+
+def test_0x60_bpm_rounds_half_up():
+    # Ten 950 and ten 970: median 960, 60000 / 960 = 62.5 -> 63 (int() gives 62).
+    assert night(alt(20, 950, 970))[0] == [(L(2026, 6, 1, 22, 0), 63, "rest")]
+
+
+def test_a_session_takes_the_0x60_bins_that_start_inside_it():
+    # Window 22:01-22:41. The bin starting 22:00 (stamped 22:05, inside the window) starts before it: out. The bin
+    # starting 22:40 (stamped 22:45, after the window) starts inside it: in.
+    samples = [window_sample(W0 + MIN, W0 + 41 * MIN)]
+    samples += [ibi(W0 + 30 * SEC * k, 7000 + k, alt(12)) for k in range(2)]
+    samples += [ibi(W0 + 40 * MIN + 30 * SEC * k, 7100 + k, alt(12, 790, 810)) for k in range(2)]
+    session = only_session(run(samples))
+    assert session["hr_data"] == [{"timestamp": "2026-06-01T22:45:00", "value": 75}]
