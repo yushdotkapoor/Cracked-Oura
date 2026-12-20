@@ -693,6 +693,20 @@ def test_statement_7_exact_output(pipeline_env):  # noqa: F811
     ]
 
 
+def test_statement_7_reads_the_start_after_the_last_dash_of_the_session_id(pipeline_env):  # noqa: F811
+    # The store refuses a serial with "-", so the ring is renamed in the database after the run: the ids become
+    # ring-SYN-12-34-<start_s>, whose third "-" field is the serial's. The block is the same as before the rename.
+    db = _stage_ring(5)
+    before = _block7(own_scores_count.run(db))
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE ring_device SET serial = 'SYN-12-34'")
+    conn.execute("UPDATE sleep_session SET id = replace(id, 'ring-PIPE0001-', 'ring-SYN-12-34-')")
+    conn.commit()
+    conn.close()
+    assert before[1] == "statement7\t5\t0\t0"
+    assert _block7(own_scores_count.run(db)) == before
+
+
 def test_statement_7_counts_a_nap_nowhere(pipeline_env):  # noqa: F811
     # The 2-hour nap would be excluded_short if it were counted.
     assert _block7(own_scores_count.run(_stage_ring(1, nap=True)))[1] == "statement7\t1\t0\t0"
