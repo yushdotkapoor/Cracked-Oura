@@ -52,7 +52,7 @@ ORDER BY tag, pairs DESC, interval_s;
 -- After WP-OS5a, use the winning candidate's name (ring/derive.py SLEEP_ALGORITHM_VERSION).
 SELECT COUNT(*) AS ring_nights, COALESCE(SUM(total_sleep_duration IS NULL), 0) AS null_tst_nights
 FROM sleep_session
-WHERE sleep_algorithm_version = 'ring-motion-1' AND type = 'long_sleep';
+WHERE sleep_algorithm_version LIKE 'ring-motion-%' AND type = 'long_sleep';
 
 -- Statement 4: 0x47 per-record timing jitter. Pairs as in statement 2 whose interval is 25000..35000 ms,
 -- counted by |interval - 30000 ms|. Every bin prints, zero counts too.
@@ -89,7 +89,7 @@ WITH nights AS (
   SELECT d.id AS ring_id, s.id AS night, s.type, s.bedtime_start, s.bedtime_end
   FROM sleep_session AS s
   JOIN ring_device AS d ON substr(s.id, 1, length(d.serial) + 6) = 'ring-' || d.serial || '-'
-  WHERE s.sleep_algorithm_version = 'ring-motion-1'
+  WHERE s.sleep_algorithm_version LIKE 'ring-motion-%'
 ),
 timed AS (
   SELECT id, ring_id, tag, ring_local(id) AS at FROM ring_record WHERE tag IN (0x60, 0x72)

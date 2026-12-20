@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import calendar
+import hashlib
 import random
 from itertools import accumulate
 from datetime import date, datetime, timedelta, timezone
@@ -31,6 +32,7 @@ from backend.src.ring.layouts import (
     Beats,
     HrvWindows,
     Motion,
+    SleepAcm,
     SleepTemperatures,
     Temperatures,
     TimeAnchor,
@@ -268,7 +270,7 @@ def test_session_fields_for_a_window_without_other_data():
     assert session["bedtime_end"] == session["end_time"] == L(2026, 6, 2, 6, 30)
     assert session["time_in_bed"] == 30_600
     assert session["type"] == "long_sleep"
-    assert session["sleep_algorithm_version"] == "ring-motion-1"
+    assert session["sleep_algorithm_version"] == "ring-motion-2"
     assert session["hr_data"] == [] and session["hrv_data"] == []
     assert session["average_heart_rate"] is None and session["average_hrv"] is None
     assert session["lowest_heart_rate"] is None
@@ -1210,3 +1212,114 @@ def test_one_window_sample_alone_gives_one_session_and_no_readings():
     rows = run([window_sample(W0, W0 + HOUR)])
     assert len(rows.sessions) == 1
     assert (rows.heart_rate, rows.temperature, rows.ring_battery) == ([], [], [])
+
+
+# --- 0x72 in the slots 0x47 leaves empty (WP-C, ring-motion-2) ---
+
+T_TEST = 1.5   # tests inject their own statistic and threshold; derive's own are set from the owner's data
+
+
+@pytest.fixture
+def acm_rule(monkeypatch):
+    monkeypatch.setattr(derive_mod, "RING_ACM_STAT", 2)
+    monkeypatch.setattr(derive_mod, "RING_ACM_T", T_TEST)
+
+
+def acm_samples(start_ms: int, by_slot: dict[int, float], first_id: int = 5000) -> list[Sample]:
+    """One 0x72 record 1 s into each listed slot, statistic 2 = the given value and the others far above T."""
+    return [Sample(start_ms + 30 * SEC * slot + SEC, first_id + n, SleepAcm((9.0, 9.0, value, 9.0, 9.0, 9.0)))
+            for n, (slot, value) in enumerate(sorted(by_slot.items()))]
+
+
+def test_0x72_fills_a_night_the_ring_wrote_no_0x47_for(acm_rule):
+    # 2 h window (240 slots, 24 epochs): 0x47 only in the first 20 slots (still), 0x72 in the other 220.
+    # Epoch e >= 2 has 4 moving slots (sum 20 s: awake) when e % 4 == 0, 3 (15 s: asleep) when e % 4 == 1.
+    end = W0 + 2 * HOUR
+    moving = {}
+    for epoch in range(2, 24):
+        count = 4 if epoch % 4 == 0 else 3 if epoch % 4 == 1 else 0
+        moving.update({10 * epoch + k: True for k in range(count)})
+    acm = {slot: (2.0 if moving.get(slot) else 1.0) for slot in range(20, 240)}
+    session = only_session(run([window_sample(W0, end)] + motion_samples(W0, {k: 0 for k in range(20)})
+                               + acm_samples(W0, acm)))
+    items = session["movement_30_sec"]["items"]
+    assert items == [1] * 20 + [2 if moving.get(slot) else 1 for slot in range(20, 240)]
+    awake_epochs = [e for e in range(2, 24) if e % 4 == 0]          # 4, 8, ..., 20: 5 epochs
+    assert estimate(session) == (0, 300 * len(awake_epochs), 7_200 - 300 * len(awake_epochs),
+                                 half_up(Fraction(100 * (7_200 - 1_500), 7_200)))
+    assert session["total_sleep_duration"] is not None
+    assert session["sleep_algorithm_version"] == "ring-motion-2"
+
+
+def test_without_0x72_the_same_night_has_no_sleep_time(acm_rule):
+    session = only_session(run([window_sample(W0, W0 + 2 * HOUR)] + motion_samples(W0, {k: 0 for k in range(20)})))
+    assert session["total_sleep_duration"] is None
+    assert session["movement_30_sec"]["items"] == [1] * 20 + [None] * 220
+
+
+def test_a_slot_with_both_records_takes_the_0x47(acm_rule):
+    # 40 min, every slot a 0x47 still; slots 0-3 also hold a moving 0x72: the 0x47s win, nothing is awake.
+    samples = [window_sample(W0, W0 + 40 * MIN)] + motion_samples(W0, {k: 0 for k in range(80)})
+    samples += acm_samples(W0, {k: 9.0 for k in range(4)})
+    session = only_session(run(samples))
+    assert session["movement_30_sec"]["items"] == [1] * 80
+    assert estimate(session) == (0, 0, 2_400, 100)
+    # And a moving 0x47 is not overridden by a still 0x72.
+    samples = [window_sample(W0, W0 + 40 * MIN)] + motion_samples(W0, full_coverage(80, {0: 31}))
+    samples += acm_samples(W0, {0: 0.0})
+    assert only_session(run(samples))["movement_30_sec"]["items"][0] == 4
+
+
+@pytest.mark.parametrize("value, item", [(T_TEST, 1), (T_TEST + 1e-9, 2), (T_TEST - 1e-9, 1), (0.0, 1)])
+def test_moving_is_strictly_above_the_threshold(acm_rule, value, item):
+    session = only_session(run([window_sample(W0, W0 + 40 * MIN)] + acm_samples(W0, {k: value for k in range(80)})))
+    assert session["movement_30_sec"]["items"] == [item] * 80
+    # 10 moving slots of 5 s are 50 s per epoch: every epoch awake; still: none.
+    assert session["awake_time"] == (2_400 if item == 2 else 0)
+
+
+def test_two_0x72_in_one_empty_slot_moving_wins(acm_rule):
+    samples = [window_sample(W0, W0 + 40 * MIN)] + acm_samples(W0, {k: 0.0 for k in range(80)})
+    samples.append(Sample(W0 + 20 * SEC, 9000, SleepAcm((0.0, 0.0, 2.0, 0.0, 0.0, 0.0))))
+    assert only_session(run(samples))["movement_30_sec"]["items"][:2] == [2, 1]
+
+
+def test_four_of_ten_moving_slots_is_an_awake_epoch_three_is_not(acm_rule):
+    for count, awake in ((3, 0), (4, 300)):
+        acm = {k: (2.0 if k % 10 < count and k < 10 else 0.0) for k in range(80)}
+        session = only_session(run([window_sample(W0, W0 + 40 * MIN)] + acm_samples(W0, acm)))
+        assert session["awake_time"] == awake
+
+
+def test_the_statistic_index_is_the_constant(monkeypatch):
+    monkeypatch.setattr(derive_mod, "RING_ACM_T", 1.0)
+    samples = [window_sample(W0, W0 + 40 * MIN)] + [
+        Sample(W0 + 30 * SEC * k + SEC, 100 + k, SleepAcm((0.0, 0.0, 0.0, 0.0, 0.0, 2.0))) for k in range(80)]
+    monkeypatch.setattr(derive_mod, "RING_ACM_STAT", 4)
+    assert set(only_session(run(samples))["movement_30_sec"]["items"]) == {1}
+    monkeypatch.setattr(derive_mod, "RING_ACM_STAT", 5)
+    assert set(only_session(run(samples))["movement_30_sec"]["items"]) == {2}
+
+
+def test_the_ring_acm_values_are_set_from_the_owners_data():
+    """Fails if the three constants go back to the values they held before the owner's statement 6."""
+    assert derive_mod.RING_ACM_CALIBRATION in ("overlap-kappa", "quantile-match")
+    assert derive_mod.RING_ACM_STAT in range(6)   # 0 may be the real choice, so only the range is checked
+    assert derive_mod.RING_ACM_T != 1.0           # statement 6 option B gave 4.4684, never exactly 1.0
+
+
+# The rows of mixed_samples() (0x47 only, no 0x72), sleep_algorithm_version left out, as derived at ff826df (before
+# WP-C): a night with no 0x72 derives byte-identically under ring-motion-2.
+NO_0X72_ROWS_SHA256 = "9a0765dc571bed7bb742ae78ffd372654bbcc74877489b59194996db214e85e5"
+
+
+def _rows_digest(rows: ChunkRows) -> str:
+    sessions = [{k: v for k, v in s.items() if k != "sleep_algorithm_version"} for s in rows.sessions]
+    return hashlib.sha256(repr((sessions, rows.heart_rate, rows.temperature, rows.ring_battery,
+                                rows.activity)).encode()).hexdigest()
+
+
+def test_a_night_without_0x72_derives_as_before(acm_rule):
+    samples = mixed_samples()
+    assert not any(isinstance(s.decoded, SleepAcm) for s in samples)
+    assert _rows_digest(run(samples)) == NO_0X72_ROWS_SHA256

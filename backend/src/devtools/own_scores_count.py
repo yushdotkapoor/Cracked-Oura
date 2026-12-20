@@ -10,7 +10,7 @@ rows still in a -wal file are not seen. If the file or its -wal changes during t
 DatabaseChanged: run it again. Every printed cell is checked against its column's allow-list first.
 On any error only the exception's class name is printed, and the exit code is 1.
 
-Table 5 takes its windows from the stored ring sleep sessions (sleep_session, ring-motion-1: bedtime_start
+Table 5 takes its windows from the stored ring sleep sessions (sleep_session, ring-motion-1 or -2: bedtime_start
 <= t < bedtime_end, local time). Its places: "in a night" is inside any such session, naps included; "outside"
 is dated and inside none, which also takes in records from before the cutover, after the ring's end and from
 nights not yet derived, so in/outside is not the share written during sleep: nights_with out of ring_nights is
@@ -20,7 +20,7 @@ its own, so it is dated as the decode pipeline dates it, from the ring's clock a
 bodies into memory to find them; no body is decoded or printed, only clock anchors are decoded.
 
 Statement 6 (WP-B) decodes the stored 0x47, 0x5d, 0x60 and 0x72 bodies in Python (0x60 and 0x72 with their own
-layouts functions: the pipeline stores them raw) and dates them as table 5 does. It prints aggregates only: 0x72
+layouts functions; the pipeline stores 0x60 raw) and dates them as table 5 does. It prints aggregates only: 0x72
 body lengths, the p5/p50/p95 of each statistic v0-v5 in a night and outside (table 5's places), the 0x47/0x72
 pairs (each 0x72 with the nearest 0x47 of its ring within 15 s, each 0x47 used once), then, with >= 200 pairs,
 Cohen's kappa of (v > T) against (0x47 motion_seconds > 0) on those pairs, T the statistic's in-night p10..p90,
@@ -94,7 +94,7 @@ IBI_SUM_RANGE = (0.6, 1.1)
 HRV_PAIRS_MIN = 6
 HR_AGREE_BPM, HR_AGREE_SHARE = 5, 0.8
 _TAGS6 = (layouts.TAG_MOTION, layouts.TAG_HRV, layouts.TAG_IBI_AMPLITUDE, layouts.TAG_SLEEP_ACM)
-# 0x60 and 0x72 are not decode_record tags (the pipeline stores them raw): their own functions read them here.
+# 0x60 is not a decode_record tag (stored raw) and 0x72 is decode_sleep_acm itself: both read by their functions.
 _DECODE6 = {layouts.TAG_SLEEP_ACM: layouts.decode_sleep_acm, layouts.TAG_IBI_AMPLITUDE: layouts.decode_ibi_amplitude}
 
 
@@ -158,11 +158,11 @@ def _fmt(value, places: int = 4) -> str:
 
 
 def _ring_nights(conn: sqlite3.Connection) -> list[tuple[int, str, datetime, datetime]]:
-    """(ring_id, type, start, end) of every ring-motion-1 session, ordered by start: table 5's windows."""
+    """(ring_id, type, start, end) of every ring-motion-N session, ordered by start: table 5's windows."""
     rows = conn.execute(
         "SELECT d.id, s.type, s.bedtime_start, s.bedtime_end FROM sleep_session AS s "
         "JOIN ring_device AS d ON substr(s.id, 1, length(d.serial) + 6) = 'ring-' || d.serial || '-' "
-        "WHERE s.sleep_algorithm_version = 'ring-motion-1' AND s.bedtime_start IS NOT NULL "
+        "WHERE s.sleep_algorithm_version LIKE 'ring-motion-%' AND s.bedtime_start IS NOT NULL "
         "AND s.bedtime_end IS NOT NULL ORDER BY s.bedtime_start, d.id").fetchall()
     return [(ring, kind, datetime.fromisoformat(a), datetime.fromisoformat(b)) for ring, kind, a, b in rows]
 

@@ -4,8 +4,10 @@ C3-I2). Seeded and invented: no value here comes from a real ring, a real export
 
     generate(seed, start_utc, nights, ...) -> Synthetic(sessions, truth)
 
-Every body of a tag that `layouts.decode_record` reads is built by an encoder of ring/layouts.py. Bodies of the other
-tags are seeded random bytes (amendment 1, F1-1), and the one malformed 0x46 is `encode_temperatures` output with its
+Every body of a tag that `layouts.decode_record` reads is built by an encoder of ring/layouts.py, except 0x72: it is
+still one of IGNORED_TAGS, drawn as seeded random bytes so the pinned byte streams do not move, and since decoder
+version 3 (WP-C) some of those bodies decode and the others are decode errors. Bodies of the other tags are seeded
+random bytes (amendment 1, F1-1), and the one malformed 0x46 is `encode_temperatures` output with its
 last byte removed. Every upload body is built by `wire.encode_batch`, with the header in the canonical form of
 amendment 1, A2-2. Nothing here touches a database, the network or the wall clock; the only file it reads is the
 zone database (through zoneinfo), and it writes none.

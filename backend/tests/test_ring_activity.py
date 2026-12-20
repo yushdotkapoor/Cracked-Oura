@@ -133,12 +133,12 @@ def _dump(ring) -> dict:
 
 
 def test_the_version_bump_re_derives_every_other_row_byte_identical(env, monkeypatch):
-    """A ring decoded without activity (as version 1 did), then the version-2 re-derive: heart_rate, temperature,
-    ring_battery and sleep_session are byte-identical, and ring_activity_5min is filled."""
+    """A ring decoded without activity (as version 1 did), then the current version's re-derive: heart_rate,
+    temperature, ring_battery and sleep_session are byte-identical, and ring_activity_5min is filled."""
     syn = synthetic("plain", 1)
     ring = synthetic_ring("plain")
     real = derive._activity_rows
-    assert layouts.DECODER_VERSION == 2
+    current = layouts.DECODER_VERSION
     monkeypatch.setattr(derive, "_activity_rows", lambda *a: [])
     monkeypatch.setattr(layouts, "DECODER_VERSION", 1)
     replay(syn, ring, planned(syn, "plan", 1), check=False)
@@ -146,7 +146,7 @@ def test_the_version_bump_re_derives_every_other_row_byte_identical(env, monkeyp
     assert before["heart_rate"] and before["sleep_session"] and before["temperature"]
     assert rows("SELECT COUNT(*) FROM ring_activity_5min")[0][0] == 0
     monkeypatch.setattr(derive, "_activity_rows", real)
-    monkeypatch.setattr(layouts, "DECODER_VERSION", 2)
+    monkeypatch.setattr(layouts, "DECODER_VERSION", current)
     report = ring.run()
     assert report.full and not report.chunks_failed
     assert _dump(ring) == before
@@ -154,6 +154,43 @@ def test_the_version_bump_re_derives_every_other_row_byte_identical(env, monkeyp
                              "WHERE ring_id = ?", (ring.id,))[0]
     assert worn > 0 and fast > 0 and known > 0
     ring.check()   # incremental equals the reference, activity included
+
+
+def test_the_version_bump_re_derives_sessions_as_ring_motion_2(env, monkeypatch):
+    """A ring decoded as version 2 (no 0x72 decoder, sessions ring-motion-1), then version 3: every chunk re-derives,
+    so the sessions say ring-motion-2. The synthetic ring writes a 0x47 in every slot, so its random 0x72 bodies fill
+    nothing: every row, activity included, is otherwise byte-identical."""
+    assert layouts.DECODER_VERSION == 3 and derive.SLEEP_ALGORITHM_VERSION == "ring-motion-2"
+    syn = synthetic("plain", 2)
+    ring = synthetic_ring("plain")
+    v3 = layouts._DECODERS
+    v2 = {t: f for t, f in v3.items() if t != layouts.TAG_SLEEP_ACM}
+    monkeypatch.setattr(layouts, "_DECODERS", v2)
+    monkeypatch.setattr(layouts, "DECODER_VERSION", 2)
+    monkeypatch.setattr(derive, "SLEEP_ALGORITHM_VERSION", "ring-motion-1")
+    replay(syn, ring, planned(syn, "plan", 2), check=False)
+
+    def dump():
+        out = {**_dump(ring), "activity": rows("SELECT * FROM ring_activity_5min WHERE ring_id = ? ORDER BY timestamp",
+                                               (ring.id,))}
+        out["versions"] = sorted({r[0] for r in rows("SELECT sleep_algorithm_version FROM sleep_session WHERE "
+                                                     "substr(id, 1, ?) = ?", (len(ring.prefix), ring.prefix))})
+        return out
+
+    before = dump()
+    assert before["activity"] and before["sleep_session"] and before["heart_rate"]
+    assert before["versions"] == ["ring-motion-1"]
+    monkeypatch.setattr(layouts, "_DECODERS", v3)
+    monkeypatch.setattr(layouts, "DECODER_VERSION", 3)
+    monkeypatch.setattr(derive, "SLEEP_ALGORITHM_VERSION", "ring-motion-2")
+    assert ring.run().full
+    after = dump()
+    assert after["versions"] == ["ring-motion-2"]
+    swap = [tuple("ring-motion-2" if v == "ring-motion-1" else v for v in r) for r in before["sleep_session"]]
+    assert after["sleep_session"] == swap
+    assert {k: v for k, v in after.items() if k not in ("versions", "sleep_session")} == {
+        k: v for k, v in before.items() if k not in ("versions", "sleep_session")}
+    assert rows("SELECT COUNT(*) FROM ring_record WHERE tag = 114 AND ring_id = ?", (ring.id,))[0][0]
 
 
 def test_the_chunk_delete_removes_only_this_rings_activity_rows(env, monkeypatch):

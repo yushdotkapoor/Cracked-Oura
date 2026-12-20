@@ -44,10 +44,11 @@ The steps of one run, as built here:
 
 Readings of the text where it leaves room, and the choice made here (each is one function or constant):
 
-- "Dated records" and the record counters cover the tags `layouts.decode_record` reads (`layouts.DECODED_TAGS`);
-  other tags are stored raw and never loaded. `approx_dated_records` and `ambiguous_records` count every dated
-  record, inside the interval or not; `undated_windows` and `far_windows` count only 0x76 records that are dated
-  inside the interval and decode (a10 F-4, X P-2).
+- "Dated records" and the record counters cover the tags `layouts.decode_record` reads (`layouts.DECODED_TAGS`),
+  0x72 left out of the counters (UNCOUNTED_TAGS); other tags are stored raw and never loaded.
+  `approx_dated_records` and `ambiguous_records` count every dated record, inside the interval or not;
+  `undated_windows` and `far_windows` count only 0x76 records that are dated inside the interval and decode
+  (a10 F-4, X P-2).
 - Rule (a) needs the greatest local date, which after a westward zone change of more than a day is not the date of
   the newest record. It is found by locating the newest dated record inside I (windows of two days, walking back
   from the newest seen time plus ten minutes, which bounds every date by rule 1 of the clock) and then taking the
@@ -153,6 +154,11 @@ DECODED_TAGS = tuple(sorted(layouts.DECODED_TAGS))
 OTHER_TAGS = tuple(t for t in DECODED_TAGS if t != BEDTIME_TAG)
 _BATCHED = {layouts.HrvWindows: (lambda d: d.pairs, derive.HRV_SAMPLE_INTERVAL_MS),
             layouts.SleepTemperatures: (lambda d: d.celsius, derive.SLEEP_TEMP_SAMPLE_INTERVAL_MS)}
+
+# 0x72 (WP-C) is decoded for the sleep slots but counted in none of the six record counters: about a thousand a
+# night would swell the counts `cli ring status` warns about or prints (cli.py:1202-1212, :1254). A malformed
+# 0x72 still becomes a ring_decode_error row (failed_records).
+UNCOUNTED_TAGS = frozenset({layouts.TAG_SLEEP_ACM})
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _COUNTERS = ("undated_records", "outside_interval_records", "approx_dated_records", "ambiguous_records",
@@ -506,7 +512,7 @@ class _Run:
 
     def counts(self, rec: _Rec, res: Optional[_Result]) -> Tuple[int, ...]:
         """This record's contribution to the six record counters, in the order of `_COUNTERS`."""
-        if res is None:
+        if res is None or rec.tag in UNCOUNTED_TAGS:
             return (0,) * len(_COUNTERS)
         dated = res.dated
         if dated is None:

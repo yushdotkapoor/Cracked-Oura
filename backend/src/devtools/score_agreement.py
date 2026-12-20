@@ -64,7 +64,9 @@ METRICS = {None, "score", *SLEEP_CONTRIBUTORS, *READINESS_CONTRIBUTORS, *ACTIVIT
 NUMBER_STATISTICS = {"r", "rho", "kappa", "bias", "ba_low", "ba_high", "mae_debiased", "within5", "within10",
                      "accuracy", "sensitivity", "mean", "sd", "q1", "median", "q3", "d", "opening"}
 STATISTICS = NUMBER_STATISTICS | {"gate", "match", "package_sha256", "version", "part", "ledger_id",
-                                  "ledger_sha256", "lag", "error"}
+                                  "ledger_sha256", "lag", "error", "calibration"}
+# How derive's 0x72 threshold was set (derive.RING_ACM_CALIBRATION): ring-era moving shares depend on it.
+CALIBRATIONS = ("overlap-kappa", "quantile-match", "provisional")
 PARTS = ("development", "h1", "h2")
 N_BINS = {None, "20-39", "40-79", "80-159", "160+"}
 _VERSION = re.compile(r"own-[1-9]")
@@ -90,6 +92,7 @@ def _value_ok(statistic: str, value) -> bool:
         "version": lambda v: _VERSION.fullmatch(v) or _ACTIVITY_VERSION.fullmatch(v) or v in CANDIDATES,
         "part": lambda v: v in PARTS,
         "error": _IDENTIFIER.fullmatch,
+        "calibration": lambda v: v in CALIBRATIONS,
     }[statistic](value))
 
 
@@ -485,7 +488,10 @@ def open_part(ledger: Path, part: str, parts: dict, version: str, package: str) 
         raise LedgerRefused
     if part == "h2" and not any(o["part"] == "h1" for o in data["openings"]):
         raise H1NotOpened
+    from backend.src.ring import derive
+
     data["openings"].append({"part": part, "version": version, "package_sha256": package,
+                             "ring_acm_calibration": derive.RING_ACM_CALIBRATION,
                              "utc": datetime.now(timezone.utc).isoformat(timespec="seconds")})
     body = (json.dumps(data, sort_keys=True, indent=1) + "\n").encode()
 
@@ -604,7 +610,10 @@ def read_diary(path: Path) -> dict:
 def _v3_v4(conn, scores: Scores, candidate: str, diary: Optional[Path]) -> None:
     if candidate not in CANDIDATES:
         raise ArgumentError
+    from backend.src.ring import derive
+
     _line("meta", None, None, "version", candidate)
+    _line("meta", None, None, "calibration", derive.RING_ACM_CALIBRATION)
     eras = main_nights(conn)
     ring_days = _steps(list(eras["ring"]))
     oura_days = sorted(eras["oura"])[-60:]
