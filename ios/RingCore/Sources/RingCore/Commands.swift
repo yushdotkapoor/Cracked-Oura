@@ -15,6 +15,8 @@ public enum Command: Equatable, Sendable {
     /// Live, foreground only (LiveSession.swift): the accelerometer stream for one minute, every real-time stream off,
     /// and daytime heart rate CONNECTED_LIVE (undone by `daytimeHeartRateAuto`).
     case liveMotionStart, liveOff, liveHeartRateStart
+    /// LIVE-2: SetFeatureSubscription(DAYTIME_HR, LATEST), and back to 0. Ring 5 sends dense beats only with it.
+    case liveHeartRateSubscribe, liveHeartRateUnsubscribe
     #endif
 
     /// The frame bytes. Encoding never traps: a block or key of the wrong length gives a frame that no row
@@ -45,6 +47,8 @@ public enum Command: Equatable, Sendable {
         case .liveMotionStart: return [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]
         case .liveOff: return [0x06, 0x04, 0x00, 0x00, 0x00, 0x00]
         case .liveHeartRateStart: return [0x2f, 0x03, 0x22, 0x02, 0x03]
+        case .liveHeartRateSubscribe: return [0x2f, 0x03, 0x26, 0x02, 0x02]
+        case .liveHeartRateUnsubscribe: return [0x2f, 0x03, 0x26, 0x02, 0x00]
         #endif
         }
     }

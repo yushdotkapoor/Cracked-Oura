@@ -9,6 +9,11 @@
 // killed app leaves CONNECTED_LIVE on until the next sync at most; the accelerometer is asked for one minute at a time
 // (re-armed every 45 s), so it stops by itself within a minute.
 //
+// LIVE-2 (Ring 5): after the start's reply 00 the heart rate session subscribes to the daytime heart rate's latest values
+// (`2f 03 26 02 02`; open_oura saw dense beats on a Ring 5 only with it) and sets the subscription back to 0 first when it
+// stops, a cleanup too. Each notification is read frame by frame; beats come from pushed 0x80 frames (Ring 5's layout)
+// and from `2f .. 28` indications (the Gen 3/4 layout), and the evidence line names the frames seen, in buckets (few, tens, hundreds).
+//
 // The parsers port open_oura's (crates/oura-link/src/client.rs: parse_acm_frame, parse_live_hr_frame, bpm_from_ibi),
 // MIT License, Copyright (c) 2026 Thomas Marchand; the full notice is in THIRD_PARTY_NOTICES.md.
 
@@ -58,10 +63,50 @@ public enum LiveParse {
 
     /// A live heart rate notification `2f len 28 02 status state timeSince(u16) ibi(u16 LE)`: the interval is the low
     /// 12 bits in ms, the high nibble its validity (1 = valid). Nil for any other frame or fewer than 10 bytes.
+    /// A Gen 3/4 layout, never seen from a Ring 5 (LIVE-2): kept for display, with `ring5Plausible` beside it.
     public static func beat(_ n: [UInt8]) -> LiveBeat? {
         guard n.count >= 10, n[0] == 0x2f, n[2] == 0x28, n[3] == 0x02 else { return nil }
         let ibi = Int(n[9] & 0x0f) << 8 | Int(n[8])
         return LiveBeat(ibiMs: ibi, valid: n[9] >> 4 == 1 && (300 ... 2000).contains(ibi))
+    }
+
+    /// `beat` of one frame of a notification.
+    static func beat(_ frame: Frame) -> LiveBeat? {
+        beat([frame.tag, UInt8(truncatingIfNeeded: frame.payload.count)] + frame.payload)
+    }
+
+    /// LIVE-2, evidence only: whether the same `2f .. 28` word read as a Ring 5 beat (11-bit interval, 2-bit quality, as
+    /// `pushedBeats`) is a valid one.
+    static func ring5Plausible(_ frame: Frame) -> Bool {
+        let p = frame.payload
+        return ring5Beat(p[6], p[7]).valid
+    }
+
+    /// LIVE-2: the beats of a pushed 0x80 frame `80 len time(u32) [b0 b1]...`, in order: per two bytes ibi_ms =
+    /// (b1 & 7) | (b0 << 3) and quality = (b1 >> 3) & 3, valid when quality is 1 and the interval 300...2000 ms. The
+    /// backend's decoder exactly (backend/src/ring/layouts.py `_decode_beats`, derive.py `_plausible_beat`): an odd last
+    /// byte is ignored. Empty for a body under two bytes.
+    public static func pushedBeats(_ payload: [UInt8]) -> [LiveBeat] {
+        let body = Array(payload.dropFirst(4))
+        guard body.count >= 2 else { return [] }
+        return stride(from: 0, to: body.count - 1, by: 2).map { ring5Beat(body[$0], body[$0 + 1]) }
+    }
+
+    private static func ring5Beat(_ b0: UInt8, _ b1: UInt8) -> LiveBeat {
+        let ibi = Int(b1 & 0x07) | Int(b0) << 3
+        return LiveBeat(ibiMs: ibi, valid: (b1 >> 3) & 0x03 == 1 && (300 ... 2000).contains(ibi))
+    }
+
+    /// LIVE-2: the whole frames of a notification, in order (a Ring 5 packs several into one), and whether bytes were
+    /// left that make no whole frame. Not `FrameParser`, which drops the whole notification for a cut-short last frame.
+    static func frames(_ n: [UInt8]) -> (frames: [Frame], partial: Bool) {
+        var frames: [Frame] = []
+        var i = 0
+        while i + 2 <= n.count, i + 2 + Int(n[i + 1]) <= n.count {
+            frames.append(Frame(tag: n[i], payload: Array(n[(i + 2) ..< (i + 2 + Int(n[i + 1]))])))
+            i += 2 + Int(n[i + 1])
+        }
+        return (frames, i < n.count)
     }
 }
 
@@ -123,6 +168,17 @@ public struct LiveSummary: Equatable, Sendable {
     /// it (audit 5ac69fe3, N1).
     public var failure: SessionOutcome?
     public var restoreStatus: String?
+    /// LIVE-2: the status bytes of the replies (`2f .. 27`) to the subscription and to its 0, as hex.
+    public var subscribeStatus: String?
+    public var unsubscribeStatus: String?
+    /// LIVE-2: the frames seen while streaming, by name (`2f` and the first payload byte, else the tag; "partial" for
+    /// left bytes). The line shows buckets only.
+    public var tags: [String: Int] = [:]
+    /// LIVE-2: `2f .. 28` words, and those `LiveParse.ring5Plausible` finds valid.
+    public var words28 = 0
+    public var plausible28 = 0
+    /// LIVE-2: where valid beats came from: "80" (pushed 0x80) and "2f28".
+    public var beatSources: Set<String> = []
     /// A cleanup-only session (audit A): authentication, OFF and the restore, no start.
     public var cleanup = false
     private var lastSeq: UInt8?
@@ -144,10 +200,26 @@ public struct LiveSummary: Equatable, Sendable {
         if beat.valid { validBeats += 1 }
     }
 
+    mutating func see(_ frame: Frame) {
+        let name = frame.tag == 0x2f && !frame.payload.isEmpty ? "2f" + DrainEngine.hexByte(frame.payload[0]) : DrainEngine.hexByte(frame.tag)
+        tags[name, default: 0] += 1
+    }
+
+    /// One decimal, no counts: counts and the duration would give the mean heart rate.
+    private static func share(_ part: Int, of whole: Int) -> String {
+        guard whole > 0 else { return "none" }
+        let tenths = (part * 10 + whole / 2) / whole
+        return "\(tenths / 10).\(tenths % 10)"
+    }
+
+    /// 1-9, 10-99, 100+, as words: digits would link the tags into what the log's scrubber reads as a frame.
+    private static func bucket(_ n: Int) -> String { n >= 100 ? "hundreds" : n >= 10 ? "tens" : "few" }
+
     /// The session's line for the sync log: counts, status bytes and fixed words only. No battery level: the log's rule
     /// keeps it out (OSLogTests `privateWords`); the drain's batches carry it.
     public func line() -> String {
-        let stopped = offAcked.map { "; off \($0 ? "acked" : "not acked"), restore status \(restoreStatus ?? "none")" } ?? ""
+        let unsubscribed = unsubscribeStatus.map { ", unsubscribe status \($0)" } ?? ""
+        let stopped = offAcked.map { "; off \($0 ? "acked" : "not acked"), restore status \(restoreStatus ?? "none")\(unsubscribed)" } ?? ""
         if cleanup { return "live \(kind.rawValue) cleanup: ended: \(end.rawValue)\(stopped)" }
         let what: String
         switch kind {
@@ -155,10 +227,12 @@ public struct LiveSummary: Equatable, Sendable {
             let rateText = rates.isEmpty ? "none" : rates.sorted().map { "\($0)" }.joined(separator: "/")
             what = "rate byte \(rateText), \(acmFrames) frames, \(acmSamples) samples, \(seqJumps) seq jumps"
         case .heartRate:
-            // A share, not counts: counts and the duration would give the mean heart rate.
-            let tenths = beats == 0 ? 0 : (validBeats * 10 + beats / 2) / beats
-            let share = beats == 0 ? "none" : "\(tenths / 10).\(tenths % 10)"
-            what = "start status \(startStatus ?? "none"), valid share \(share)"
+            // Shares and buckets, not counts: counts and the duration would give the mean heart rate.
+            let seen = tags.isEmpty ? "none" : tags.keys.sorted().map { "\($0) \(Self.bucket(tags[$0]!))" }.joined(separator: ", ")
+            let source = beatSources.isEmpty ? "none" : beatSources.count == 2 ? "both" : beatSources.first!
+            what = "start status \(startStatus ?? "none"), valid share \(Self.share(validBeats, of: beats))"
+                + ", subscription status \(subscribeStatus ?? "none"), tags \(seen)"
+                + ", 2f28 ring 5 valid share \(Self.share(plausible28, of: words28)), beats from \(source)"
         }
         return "live \(kind.rawValue): \(durationMs / 1000) s, ended: \(end.rawValue); \(what)\(stopped)"
     }
@@ -180,7 +254,7 @@ public final class LiveSession: @unchecked Sendable {
     /// The accelerometer is asked for one minute; asked again this often while the session runs.
     static let rearmMs: UInt64 = 45_000
     /// The live heart rate is "not available" when no valid beat came this long after the start.
-    static let noBeatMs: UInt64 = 20_000
+    static let noBeatMs: UInt64 = 40_000   // LIVE-2: no Ring 5 warm-up figure is known
     /// After a valid beat, this long without another sends `.beatsStopped`.
     static let staleMs: UInt64 = 5_000
     static let replyMs: UInt64 = 2_000
@@ -360,22 +434,53 @@ public final class LiveSession: @unchecked Sendable {
             if let asked { return asked }
             switch await link.next() {
             case .notification(let bytes):
-                if let reply = Self.modeReply(bytes) {   // the reply to the live heart rate start
-                    s.startStatus = reply
-                    if reply != "00" { return .refused }
-                } else if Self.refusalCode(DrainEngine.replyFrames(bytes)) != nil {
-                    return .refused   // the ring refusing the live start: no latch (audit A)
-                } else if kind == .motion, let frame = LiveParse.acm(bytes) {
+                // An accelerometer notification is read whole, as before: its length byte is not its size.
+                if kind == .motion, bytes.first == 0x33, let frame = LiveParse.acm(bytes) {
                     s.count(frame)
                     onEvent(.motion(frame.samples))
-                } else if kind == .heartRate, let beat = LiveParse.beat(bytes) {
-                    s.count(beat)
-                    if beat.valid {
-                        for timer in [noBeat, stale].compactMap({ $0 }) { link.disarm(timer) }
-                        noBeat = nil
-                        stale = link.arm(afterMs: Self.staleMs)
+                    continue
+                }
+                let (frames, partial) = LiveParse.frames(bytes)
+                if partial { s.tags["partial", default: 0] += 1 }
+                var valid = false
+                for frame in frames {   // in order: a Ring 5 packs several frames into one notification
+                    s.see(frame)
+                    if frame.tag == 0x2f, frame.payload.first == 0x23 {   // the reply to the live heart rate start
+                        let status = frame.payload.count > 2 ? DrainEngine.hexByte(frame.payload[2]) : "none"
+                        s.startStatus = status
+                        if status != "00" { return .refused }
+                        if kind == .heartRate, s.subscribeStatus == nil {
+                            s.subscribeStatus = "no reply"
+                            do {
+                                try await sender.send(.liveHeartRateSubscribe, context: context)
+                            } catch is GuardError {
+                                return .guardRefused
+                            } catch {
+                                return .linkLost
+                            }
+                        }
+                    } else if Self.refusalCode([frame]) != nil {
+                        return .refused   // the ring refusing the live start: no latch (audit A)
+                    } else if frame.tag == 0x2f, frame.payload.first == 0x27 {   // the subscription's reply
+                        s.subscribeStatus = frame.payload.count > 2 ? DrainEngine.hexByte(frame.payload[2]) : "none"
+                    } else if kind == .heartRate, let beat = LiveParse.beat(frame) {
+                        s.words28 += 1
+                        if LiveParse.ring5Plausible(frame) { s.plausible28 += 1 }
+                        s.count(beat)
+                        if beat.valid { (valid, _) = (true, s.beatSources.insert("2f28")) }
+                        onEvent(.beat(beat))
+                    } else if kind == .heartRate, frame.tag == 0x80 {
+                        for beat in LiveParse.pushedBeats(frame.payload) {
+                            s.count(beat)
+                            if beat.valid { (valid, _) = (true, s.beatSources.insert("80")) }
+                            onEvent(.beat(beat))
+                        }
                     }
-                    onEvent(.beat(beat))
+                }
+                if valid {
+                    for timer in [noBeat, stale].compactMap({ $0 }) { link.disarm(timer) }
+                    noBeat = nil
+                    stale = link.arm(afterMs: Self.staleMs)
                 }
             case .timeout(let id) where id == limit:
                 return .timeLimit
@@ -401,9 +506,24 @@ public final class LiveSession: @unchecked Sendable {
         }
     }
 
-    /// Real-time OFF, then daytime heart rate AUTOMATIC, each waited for. A reply that does not come is noted and the
+    /// For the heart rate the subscription back to 0 (LIVE-2), then real-time OFF, then daytime heart rate AUTOMATIC, each
+    /// waited for. A reply that does not come is noted and the
     /// next is sent; `withConnection` drops the link after this in every case.
     private func stopStreams(_ s: inout LiveSummary) async {
+        if s.kind == .heartRate {   // LIVE-2: the subscription back to 0 first, also in a cleanup
+            do {
+                let reply = try await sender.request(.liveHeartRateUnsubscribe, context: context, timeoutMs: Self.replyMs) {
+                    $0.tag == 0x2f && $0.payload.first == 0x27
+                }
+                s.unsubscribeStatus = reply.payload.count > 2 ? DrainEngine.hexByte(reply.payload[2]) : "none"
+            } catch LinkError.timeout {
+                s.unsubscribeStatus = "no reply"
+            } catch {
+                s.unsubscribeStatus = "not sent"
+                s.offAcked = false
+                return
+            }
+        }
         do {
             _ = try await sender.request(.liveOff, context: context, timeoutMs: Self.replyMs) { $0.tag == 0x07 }
             (s.offAcked, s.offWritten) = (true, true)
@@ -423,13 +543,6 @@ public final class LiveSession: @unchecked Sendable {
             s.restoreStatus = "no reply"
             s.restoreWritten = true
         } catch {}
-    }
-
-    /// The status byte (hex) of a `2f .. 23` reply in this notification, if it holds one.
-    static func modeReply(_ bytes: [UInt8]) -> String? {
-        guard let frames = try? FrameParser.parse(bytes, lenient: false),
-              let reply = frames.first(where: { $0.tag == 0x2f && $0.payload.first == 0x23 }) else { return nil }
-        return reply.payload.count > 2 ? DrainEngine.hexByte(reply.payload[2]) : "none"
     }
 
     /// The code of a `2f 02 2f xx` refusal (xx not 00) among `frames`, as hex.

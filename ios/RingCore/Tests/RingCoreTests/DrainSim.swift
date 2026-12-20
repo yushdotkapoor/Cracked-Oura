@@ -383,9 +383,20 @@ final class SimRing: RingTransport, @unchecked Sendable {
         case status(UInt8)
         /// Replies `2f 02 2f xx`.
         case refuse(UInt8)
+        /// LIVE-2, a Ring 5 as open_oura saw it: replies status 00, then, only while subscribed (`2f 03 26 02 02`), pushes
+        /// 0x80 frames `80 06 time(u32) b0 b1` of one beat each (11-bit interval, 2-bit quality).
+        case ring5(ibiMs: UInt16, quality: UInt8, everyMs: UInt64)
     }
+    /// LIVE-2: the first beat (`2f .. 28`) comes in the start reply's notification, after the `2f .. 23` frame.
+    var packBeatWithReply = false
+    /// LIVE-2: the status of the subscription's replies (`2f 03 27 02 xx`); nil sends none.
+    var subscriptionReply: UInt8? = 0x00
+    /// LIVE-2: the daytime heart rate subscription is LATEST.
+    private(set) var subscribed = false
     var liveHeartRateMode = LiveHeartRateMode.beats(ibiMs: 857, validity: 1, everyMs: 857)
     var acmEveryMs: UInt64 = 40
+    /// The 0x33 frames' length byte: 0x0e fits their 14 bytes; open_oura's Ring 5 vector carries 0x0c for the same size.
+    var acmLengthByte: UInt8 = 0x0e
     /// Whether the ring answers real-time OFF (`07 01 00`).
     var answersOff = true
     /// The status byte of the restore's reply (`2f 03 23 02 xx`).
@@ -657,11 +668,18 @@ final class SimRing: RingTransport, @unchecked Sendable {
             switch liveHeartRateMode {
             case .beats(let ibi, let validity, let every):
                 heartRateLive = true
-                deliver([[0x2f, 0x03, 0x23, 0x02, 0x00]])
+                deliver([[0x2f, 0x03, 0x23, 0x02, 0x00] + (packBeatWithReply ? Self.beat28(ibi, validity) : [])])
                 beats(generation, ibi: ibi, validity: validity, everyMs: every)
+            case .ring5(let ibi, let quality, let every):
+                heartRateLive = true
+                deliver([[0x2f, 0x03, 0x23, 0x02, 0x00]])
+                pushedBeats(generation, ibi: ibi, quality: quality, everyMs: every)
             case .status(let x): deliver([[0x2f, 0x03, 0x23, 0x02, x]])
             case .refuse(let x): deliver([[0x2f, 0x02, 0x2f, x]])
             }
+        } else if bytes == [0x2f, 0x03, 0x26, 0x02, 0x02] || bytes == [0x2f, 0x03, 0x26, 0x02, 0x00] {
+            subscribed = bytes[4] == 0x02
+            if let x = subscriptionReply { deliver([[0x2f, 0x03, 0x27, 0x02, x]]) }
         } else if bytes == [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00] {
             acmUntilMs = clock.nowMs() + 60_000
             deliver([[0x07, 0x01, 0x00]])
@@ -682,8 +700,24 @@ final class SimRing: RingTransport, @unchecked Sendable {
     private func beats(_ gen: Int, ibi: UInt16, validity: UInt8, everyMs: UInt64) {
         clock.schedule(afterMs: everyMs) { [self] in
             guard gen == generation, heartRateLive else { return }
-            if !beatsPaused { continuation?.yield([0x2f, 0x08, 0x28, 0x02, 0x00, 0x02, 0x00, 0x00, UInt8(ibi & 0xff), validity << 4 | UInt8(ibi >> 8 & 0x0f)]) }
+            if !beatsPaused { continuation?.yield(Self.beat28(ibi, validity)) }
             beats(gen, ibi: ibi, validity: validity, everyMs: everyMs)
+        }
+    }
+
+    static func beat28(_ ibi: UInt16, _ validity: UInt8) -> [UInt8] {
+        [0x2f, 0x08, 0x28, 0x02, 0x00, 0x02, 0x00, 0x00, UInt8(ibi & 0xff), validity << 4 | UInt8(ibi >> 8 & 0x0f)]
+    }
+
+    private func pushedBeats(_ gen: Int, ibi: UInt16, quality: UInt8, everyMs: UInt64) {
+        clock.schedule(afterMs: everyMs) { [self] in
+            guard gen == generation, heartRateLive else { return }
+            if subscribed, !beatsPaused {
+                let t = UInt32(truncatingIfNeeded: clock.nowMs() / 100)
+                continuation?.yield([0x80, 0x06, UInt8(t & 0xff), UInt8(t >> 8 & 0xff), UInt8(t >> 16 & 0xff), UInt8(t >> 24),
+                                     UInt8(ibi >> 3), UInt8(ibi & 7) | quality << 3])
+            }
+            pushedBeats(gen, ibi: ibi, quality: quality, everyMs: everyMs)
         }
     }
 
@@ -695,7 +729,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
                 return
             }
             acmSeq &+= 1
-            continuation?.yield([0x33, 0x0e, 0x32, acmSeq, 0x10, 0x00, 0x20, 0x00, 0xe8, 0x03, 0x11, 0x00, 0x21, 0x00, 0xe9, 0x03])
+            continuation?.yield([0x33, acmLengthByte, 0x32, acmSeq, 0x10, 0x00, 0x20, 0x00, 0xe8, 0x03, 0x11, 0x00, 0x21, 0x00, 0xe9, 0x03])
             acm(gen)
         }
     }

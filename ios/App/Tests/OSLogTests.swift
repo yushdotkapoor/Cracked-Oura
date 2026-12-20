@@ -1746,9 +1746,14 @@ final class OSLogTests: XCTestCase {
                 (full.rates, full.acmFrames, full.acmSamples, full.seqJumps) = ([50, 51], 7499, 14998, 12)
                 (full.beats, full.validBeats) = (350, 349)
                 full.startStatus = "00"
+                // LIVE-2: the subscription's statuses, the tag buckets, the 2f28 share and the source.
+                (full.subscribeStatus, full.unsubscribeStatus) = ("00", "00")
+                full.tags = ["2f23": 1, "2f27": 2, "80": 45, "2f28": 120, "33": 3, "partial": 1]
+                (full.words28, full.plausible28, full.beatSources) = (120, 7, ["80", "2f28"])
                 var unanswered = full
                 (full.offAcked, full.restoreStatus) = (true, "00")
                 (unanswered.offAcked, unanswered.restoreStatus, unanswered.startStatus) = (false, "no reply", "ff")
+                (unanswered.subscribeStatus, unanswered.unsubscribeStatus, unanswered.beatSources) = ("no reply", "not sent", ["80"])
                 var cleanup = full, cleanupUnanswered = unanswered
                 (cleanup.cleanup, cleanupUnanswered.cleanup) = (true, true)
                 return [LiveSummary(kind: kind, end: end).line(), full.line(), unanswered.line(), cleanup.line(), cleanupUnanswered.line()]

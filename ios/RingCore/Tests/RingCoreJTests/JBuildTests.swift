@@ -116,6 +116,7 @@ final class JCommandSetTests: XCTestCase {
             fromHex("2f020301"),                                                // set bundling on
             fromHex("1a00"),                                                    // factory reset (never in any table)
             fromHex("060720000000010000"), fromHex("060400000000"), fromHex("2f03220203"),   // LIVE-1: ACM, OFF, live HR
+            fromHex("2f03260202"), fromHex("2f03260200"),   // LIVE-2: the subscription and its 0
         ]
         for bytes in liveOnly {
             for context in Self.contexts {
