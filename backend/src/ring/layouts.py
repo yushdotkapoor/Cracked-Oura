@@ -21,10 +21,9 @@ tag's layout. It raises nothing else for any `bytes` body.
 - 0x61 -> Battery only when body[0] == 0x24, len >= 4 and some byte is neither 0x00 nor in 0x20-0x7e:
   percent = body[1], voltage_mv = u16 LE at [2:4]. Otherwise None, never an error.
 
-0x72 -> SleepAcm is a decode_record tag since version 3 (derive's ring-motion-2 reads it); `decode_sleep_acm` is
-the same function. 0x60 is read only by `decode_ibi_amplitude`, not by decode_record (so the pipeline stores it raw
-and neither loads nor counts it), for the owner's counts-only check (devtools/own_scores_count.py). Both raise
-LayoutError for a body that does not fit.
+0x72 -> SleepAcm is a decode_record tag since version 3 (derive's ring-motion-2 reads it) and 0x60 -> IbiAmplitude
+since version 4 (derive's night heart rate reads it); `decode_sleep_acm` and `decode_ibi_amplitude` are the same
+functions, which devtools/own_scores_count.py also calls. Both raise LayoutError for a body that does not fit.
 
 - 0x72 -> SleepAcm: six statistics, len >= 12 (bytes past 12 are ignored). v0-v2 = body[2k+1] + body[2k]/255;
   v3-v5 = (lo | (hi & 0x0f) << 8)/4095 + (hi >> 4) with (lo, hi) = body[6+2j], body[7+2j]. Units and axes unknown
@@ -80,7 +79,8 @@ __all__ = [
 # Any change to this file that can change decoded output bumps this (design F1, "Versioning").
 # 2: ring_activity_5min is derived, so every chunk since the cutover re-derives.
 # 3: 0x72 decodes and derive's sleep sessions read it (ring-motion-2); the algorithm version has no trigger of its own.
-DECODER_VERSION = 3
+# 4: 0x60 decodes and derive's 5-minute heart rate and session hr_data/hrv_data read it where 0x5d has no pair.
+DECODER_VERSION = 4
 
 TAG_TIME_SYNC = 0x42
 TAG_RTC_BEACON = 0x85
@@ -219,7 +219,7 @@ class IbiAmplitude:
 
 
 Decoded = Union[TimeAnchor, Temperatures, SleepTemperatures, HrvWindows, Beats, Motion, BedtimeWindow, Battery,
-                SleepAcm]
+                SleepAcm, IbiAmplitude]
 
 
 def _u16(body: bytes, offset: int) -> int:
@@ -353,9 +353,10 @@ _DECODERS: dict[int, Callable[[bytes], Optional[Decoded]]] = {
     TAG_BEDTIME: _decode_bedtime,
     TAG_DEBUG_DATA: _decode_debug_data,
     TAG_SLEEP_ACM: decode_sleep_acm,
+    TAG_IBI_AMPLITUDE: decode_ibi_amplitude,
 }
 
-# The tags decode_record reads. Every other tag (0x41, 0x45, 0x53, 0x50, 0x60, 0x69, 0x7e, 0x7f, 0x8b, ...)
+# The tags decode_record reads. Every other tag (0x41, 0x45, 0x53, 0x50, 0x69, 0x7e, 0x7f, 0x8b, ...)
 # is stored raw and decodes to None.
 DECODED_TAGS: frozenset[int] = frozenset(_DECODERS)
 

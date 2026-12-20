@@ -72,11 +72,20 @@ def planted(tmp_path):
     # A reboot: boot B, ring_ms restarting near 0, uploaded the next day.
     _batch(conn, 3, DAY2_MS, [(400, 0x41, b"\x02")] + _every(0x46, 10_000, 60_000, 40, True)
            + _every(0x47, 10_000, 30_000, 80, True))
-    sessions = [("r1", "ring-motion-1", "long_sleep", 25_000), ("r2", "ring-motion-1", "long_sleep", None),
-                ("r3", "ring-motion-1", "long_sleep", 24_000), ("r4", "ring-motion-1", "short_sleep", None),
-                ("o1", None, "long_sleep", None)]
-    conn.executemany("INSERT INTO sleep_session (id, day, sleep_algorithm_version, type, total_sleep_duration) "
-                     "VALUES (?, '2025-12-06', ?, ?, ?)", sessions)
+
+    def hr(*values):
+        return json.dumps([{"timestamp": f"2025-12-06T0{i}:00:00", "value": v} for i, v in enumerate(values)])
+
+    # Statement 3's RHR/HRV columns: r1 has 5 non-zero values (a 0 and a null are not values): both null. r3 has 6
+    # but no average_hrv: only HRV null. r5 has both. r2 has no series.
+    sessions = [("r1", "ring-motion-1", "long_sleep", 25_000, hr(60, 61, 62, 63, 64, 0, None), 50, 40),
+                ("r2", "ring-motion-1", "long_sleep", None, None, None, None),
+                ("r3", "ring-motion-1", "long_sleep", 24_000, hr(60, 61, 62, 63, 64, 65), 48, None),
+                ("r4", "ring-motion-1", "short_sleep", None, None, None, None),
+                ("r5", "ring-motion-2", "long_sleep", 26_000, hr(60, 61, 62, 63, 64, 65), 47, 41),
+                ("o1", None, "long_sleep", None, None, None, None)]
+    conn.executemany("INSERT INTO sleep_session (id, day, sleep_algorithm_version, type, total_sleep_duration, "
+                     "hr_data, lowest_heart_rate, average_hrv) VALUES (?, '2025-12-06', ?, ?, ?, ?, ?, ?)", sessions)
     conn.commit()
     conn.close()
     return data
@@ -122,7 +131,7 @@ def test_hand_counted_output_and_unchanged_file(planted):
         ("0x47", "30", "377"), ("0x47", "<=0", "1"), ("0x47", ">600", "1"),
         ("0x6c", ">600", "2"),
     ]
-    assert nights == [("ring_nights", "null_tst_nights"), ("3", "1")]
+    assert nights == [("ring_nights", "null_tst_nights", "null_rhr_nights", "null_hrv_nights"), ("4", "1", "2", "3")]
     # 199 exact pairs in part 1; 99 + 79 pairs that alternate 30 s +-600 ms in the jittered parts.
     assert jitter == [("tag", "jitter_ms", "pairs"), ("0x47", "0", "199"), ("0x47", "1-10", "0"),
                       ("0x47", "11-100", "0"), ("0x47", "101-300", "0"), ("0x47", "301-1000", "178"),
@@ -134,6 +143,7 @@ def test_output_holds_only_counts_bins_tags_and_days(planted):
     assert "SNH" not in out and "PLANTED" not in out
     cell = re.compile(r"0x[0-9a-f]{2}|decoded|decoded \(0x24 only\)|stored only|[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]+"
                       r"|<=0|>600|other|tag|status|upload_day|records|interval_s|pairs|ring_nights|null_tst_nights"
+                      r"|null_rhr_nights|null_hrv_nights"
                       r"|jitter_ms|1-10|11-100|101-300|301-1000|1001-5000|place|in a night|outside|undated|nights_with")
     for line in out.splitlines():
         for value in filter(None, line.split("\t")):

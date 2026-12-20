@@ -48,11 +48,21 @@ FROM ranked
 GROUP BY tag, 2
 ORDER BY tag, pairs DESC, interval_s;
 
--- Statement 3: ring nights whose TST is null (motion coverage below 80 %, ring/derive.py _sleep_estimate).
+-- Statement 3: ring nights whose TST is null (motion coverage below 80 %, ring/derive.py _sleep_estimate), and
+-- whose resting HR or HRV the score reads as null (scores/night.py features: fewer than 6 non-zero hr_data values,
+-- or lowest_heart_rate null; for HRV average_hrv null or <= 0).
 -- After WP-OS5a, use the winning candidate's name (ring/derive.py SLEEP_ALGORITHM_VERSION).
-SELECT COUNT(*) AS ring_nights, COALESCE(SUM(total_sleep_duration IS NULL), 0) AS null_tst_nights
-FROM sleep_session
-WHERE sleep_algorithm_version LIKE 'ring-motion-%' AND type = 'long_sleep';
+SELECT COUNT(*) AS ring_nights, COALESCE(SUM(total_sleep_duration IS NULL), 0) AS null_tst_nights,
+       COALESCE(SUM(hr_values < 6 OR lowest_heart_rate IS NULL), 0) AS null_rhr_nights,
+       COALESCE(SUM(hr_values < 6 OR NOT COALESCE(average_hrv > 0, 0)), 0) AS null_hrv_nights
+FROM (
+  SELECT total_sleep_duration, lowest_heart_rate, average_hrv,
+         (SELECT COUNT(*) FROM json_each(COALESCE(hr_data, '[]'))
+          WHERE json_extract(value, '$.timestamp') IS NOT NULL
+            AND COALESCE(json_extract(value, '$.value'), 0) != 0) AS hr_values
+  FROM sleep_session
+  WHERE sleep_algorithm_version LIKE 'ring-motion-%' AND type = 'long_sleep'
+);
 
 -- Statement 4: 0x47 per-record timing jitter. Pairs as in statement 2 whose interval is 25000..35000 ms,
 -- counted by |interval - 30000 ms|. Every bin prints, zero counts too.

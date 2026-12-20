@@ -95,10 +95,11 @@ RESULT_TYPES = {
     0x76: BedtimeWindow,
     0x61: Battery,
     0x72: SleepAcm,
+    0x60: IbiAmplitude,
 }
 TEMPERATURE_TAGS = [(0x46, Temperatures), (0x75, SleepTemperatures)]
 # Design F1, "Not decoded (stored raw)".
-NOT_DECODED_TAGS = [0x41, 0x45, 0x53, 0x60, 0x69, 0x7e, 0x7f, 0x8b, 0x50]  # 0x60: decode_ibi_amplitude only
+NOT_DECODED_TAGS = [0x41, 0x45, 0x53, 0x69, 0x7e, 0x7f, 0x8b, 0x50]
 
 
 @pytest.fixture(autouse=True)
@@ -113,7 +114,7 @@ def _ring_env(request):
         pass
 
 
-_OWN_FUNCTIONS = {0x60: decode_ibi_amplitude}  # not part of decode_record
+_OWN_FUNCTIONS: dict = {}  # tags read only outside decode_record: none since 0x60 joined it (version 4)
 
 
 def _raises_layout(tag: int, body: bytes) -> LayoutError:
@@ -126,11 +127,12 @@ def _raises_layout(tag: int, body: bytes) -> LayoutError:
 # Module contract
 
 
-def test_decoder_version_is_3():
-    assert DECODER_VERSION == 3  # 2: ring_activity_5min (own-scores 3.8); 3: 0x72 for ring-motion-2
+def test_decoder_version_is_4():
+    # 2: ring_activity_5min (own-scores 3.8); 3: 0x72 for ring-motion-2; 4: 0x60 for night heart rate (WP-E)
+    assert DECODER_VERSION == 4
 
 
-def test_decoded_tags_are_the_nine_of_f1_and_0x72():
+def test_decoded_tags_are_the_nine_of_f1_0x72_and_0x60():
     assert DECODED_TAGS == frozenset(RESULT_TYPES)
 
 
@@ -578,6 +580,9 @@ def _assert_well_formed(result) -> None:
         assert type(result.values) is tuple and len(result.values) == 6
         assert all(type(v) is float and 0 <= v <= 256 for v in result.values[:3])
         assert all(type(v) is float and 0 <= v <= 16 for v in result.values[3:])
+    elif isinstance(result, IbiAmplitude):
+        assert type(result.beats) is tuple and len(result.beats) == 6
+        assert all(0 <= ibi <= 0x7ff and amplitude >= 0 for ibi, amplitude in result.beats)
     elif isinstance(result, Battery):
         assert 0 <= result.percent <= 255 and 0 <= result.voltage_mv <= 0xffff
     else:
@@ -628,13 +633,14 @@ def test_decode_record_is_deterministic():
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# 0x72 sleep accelerometer statistics and 0x60 IBI/amplitude: read by decode_sleep_acm and decode_ibi_amplitude only
+# 0x72 sleep accelerometer statistics and 0x60 IBI/amplitude: decode_record calls decode_sleep_acm and
+# decode_ibi_amplitude
 
 
-def test_0x60_is_not_a_decode_record_tag_and_0x72_is_decode_sleep_acm():
-    assert 0x60 not in DECODED_TAGS
-    assert decode_record(0x60, H("b1004601f0001e003e000200")) is None
-    assert decode_record(0x60, bytes(14)) is None
+def test_0x60_is_decode_ibi_amplitude_and_0x72_is_decode_sleep_acm():
+    assert decode_record(0x60, bytes(14)) == decode_ibi_amplitude(bytes(14))
+    with pytest.raises(LayoutError):
+        decode_record(0x60, bytes(13))
     body = H("b1004601f0001e003e000200")
     assert decode_record(0x72, body) == decode_sleep_acm(body)
     with pytest.raises(LayoutError):

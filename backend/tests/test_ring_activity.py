@@ -160,10 +160,10 @@ def test_the_version_bump_re_derives_sessions_as_ring_motion_2(env, monkeypatch)
     """A ring decoded as version 2 (no 0x72 decoder, sessions ring-motion-1), then version 3: every chunk re-derives,
     so the sessions say ring-motion-2. The synthetic ring writes a 0x47 in every slot, so its random 0x72 bodies fill
     nothing: every row, activity included, is otherwise byte-identical."""
-    assert layouts.DECODER_VERSION == 3 and derive.SLEEP_ALGORITHM_VERSION == "ring-motion-2"
+    assert layouts.DECODER_VERSION == 4 and derive.SLEEP_ALGORITHM_VERSION == "ring-motion-2"
     syn = synthetic("plain", 2)
     ring = synthetic_ring("plain")
-    v3 = layouts._DECODERS
+    v3 = {t: f for t, f in layouts._DECODERS.items() if t != layouts.TAG_IBI_AMPLITUDE}
     v2 = {t: f for t, f in v3.items() if t != layouts.TAG_SLEEP_ACM}
     monkeypatch.setattr(layouts, "_DECODERS", v2)
     monkeypatch.setattr(layouts, "DECODER_VERSION", 2)
@@ -191,6 +191,28 @@ def test_the_version_bump_re_derives_sessions_as_ring_motion_2(env, monkeypatch)
     assert {k: v for k, v in after.items() if k not in ("versions", "sleep_session")} == {
         k: v for k, v in before.items() if k not in ("versions", "sleep_session")}
     assert rows("SELECT COUNT(*) FROM ring_record WHERE tag = 114 AND ring_id = ?", (ring.id,))[0][0]
+
+
+def test_the_version_4_bump_re_derives_every_row_byte_identical_without_night_beats(env, monkeypatch):
+    """Version 3 (no 0x60 decoder), then version 4 (WP-E): every chunk re-derives, and a ring without night beats
+    (the synthetic ring writes none that decode) gets every row, activity included, byte-identical."""
+    syn = synthetic("plain", 2)
+    ring = synthetic_ring("plain")
+    v4 = layouts._DECODERS
+    monkeypatch.setattr(layouts, "_DECODERS", {t: f for t, f in v4.items() if t != layouts.TAG_IBI_AMPLITUDE})
+    monkeypatch.setattr(layouts, "DECODER_VERSION", 3)
+    replay(syn, ring, planned(syn, "plan", 2), check=False)
+
+    def dump():
+        return {**_dump(ring), "activity": rows("SELECT * FROM ring_activity_5min WHERE ring_id = ? ORDER BY "
+                                                "timestamp", (ring.id,))}
+
+    before = dump()
+    assert before["activity"] and before["sleep_session"] and before["heart_rate"]
+    monkeypatch.setattr(layouts, "_DECODERS", v4)
+    monkeypatch.setattr(layouts, "DECODER_VERSION", 4)
+    assert ring.run().full
+    assert dump() == before
 
 
 def test_the_chunk_delete_removes_only_this_rings_activity_rows(env, monkeypatch):

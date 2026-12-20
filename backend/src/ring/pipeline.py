@@ -45,7 +45,7 @@ The steps of one run, as built here:
 Readings of the text where it leaves room, and the choice made here (each is one function or constant):
 
 - "Dated records" and the record counters cover the tags `layouts.decode_record` reads (`layouts.DECODED_TAGS`),
-  0x72 left out of the counters (UNCOUNTED_TAGS); other tags are stored raw and never loaded.
+  0x72 and 0x60 left out of the counters (UNCOUNTED_TAGS); other tags are stored raw and never loaded.
   `approx_dated_records` and `ambiguous_records` count every dated record, inside the interval or not;
   `undated_windows` and `far_windows` count only 0x76 records that are dated inside the interval and decode
   (a10 F-4, X P-2).
@@ -158,7 +158,7 @@ _BATCHED = {layouts.HrvWindows: (lambda d: d.pairs, derive.HRV_SAMPLE_INTERVAL_M
 # 0x72 (WP-C) is decoded for the sleep slots but counted in none of the six record counters: about a thousand a
 # night would swell the counts `cli ring status` warns about or prints (cli.py:1202-1212, :1254). A malformed
 # 0x72 still becomes a ring_decode_error row (failed_records).
-UNCOUNTED_TAGS = frozenset({layouts.TAG_SLEEP_ACM})
+UNCOUNTED_TAGS = frozenset({layouts.TAG_SLEEP_ACM, layouts.TAG_IBI_AMPLITUDE})  # 0x60 (WP-E): ~2000 a night
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _COUNTERS = ("undated_records", "outside_interval_records", "approx_dated_records", "ambiguous_records",
