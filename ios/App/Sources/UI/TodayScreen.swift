@@ -17,14 +17,19 @@ public final class TodayScreen: @unchecked Sendable {
     private let status: StatusModel
     private let state: StateStore
     private let clock: RingClock
+    private let progress: SyncProgressBoard
     private let lock = NSLock()
     // Guarded by `lock`.
     private var isUp = false
     private var isActive = false
     /// It came up and has not loaded since; only ever true while `isUp`.
     private var isDue = false
+    /// The strip the toolbar last read (`stripNow`), when, and whether a sync ran then.
+    private var lastStrip: (strip: SyncStrip, atMs: UInt64, active: Bool)?
 
-    init(dashboard: DashboardModel, status: StatusModel, state: StateStore, clock: RingClock) {
+    init(dashboard: DashboardModel, status: StatusModel, state: StateStore, clock: RingClock,
+         progress: SyncProgressBoard = SyncProgressBoard()) {
+        self.progress = progress
         self.dashboard = dashboard
         self.status = status
         self.state = state
@@ -81,15 +86,40 @@ public final class TodayScreen: @unchecked Sendable {
 
     /// Reads the state file, as the Ring tab's status lines do.
     public var strip: SyncStrip {
-        SyncStrip.make(state: try? state.read(), lines: status.lines, time: SyncStrip.phoneTime(nowMs: clock.nowMs()))
+        let now = clock.nowMs()
+        return SyncStrip.make(state: try? state.read(), lines: status.lines, progress: progress.current, nowMs: now,
+                              time: SyncStrip.phoneTime(nowMs: now))
     }
 
-    public func syncNow() { status.perform(.syncNow) }
+    static let idleStripMs: UInt64 = 30_000, syncingStripMs: UInt64 = 1_000
+
+    /// The strip as the toolbar reads it each second: each time only the board, and the state file (`strip`) at most once a
+    /// second while a sync or its upload runs, every 30 s otherwise, and at once when a sync starts or ends. The drain
+    /// holds the store's lock across its commits, so an idle Today keeps off it.
+    public func stripNow() -> SyncStrip {
+        let active = progress.current?.active == true, now = clock.nowMs()
+        if let last = lock.withLock({ lastStrip }), last.active == active, now >= last.atMs,
+           now - last.atMs < (active ? Self.syncingStripMs : Self.idleStripMs) { return last.strip }
+        let made = strip
+        lock.withLock { lastStrip = (made, now, active) }
+        return made
+    }
+
+    /// The next `stripNow` reads the state file again: after a tap or a refresh.
+    private func stripChanged() { lock.withLock { lastStrip = nil } }
+
+    public func syncNow() {
+        status.perform(.syncNow)
+        stripChanged()
+    }
 
     /// Asks the server for its status, as the Ring tab's status page does when it appears: Today is the tab the app
     /// starts on, and the answer also gives each ring its cutover. Not a child of the caller's task: a call that SwiftUI cancels
     /// would read as a server that cannot be reached.
-    public func refreshStatus() async { await Task { await status.refresh() }.value }
+    public func refreshStatus() async {
+        await Task { await status.refresh() }.value
+        stripChanged()
+    }
 
     /// Pulled down, or Retry.
     public func reload() async {

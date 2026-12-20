@@ -1519,6 +1519,9 @@ final class OSLogTests: XCTestCase {
             "DashboardClient.swift: response.body.count": ["0", "59", "24047", "524289"],
             "DashboardClient.swift: endpoint": ["today", "night", "metric", "week", "metrics"],
             "ScriptedParts.swift: kind": ["sync_latch", "upload_pause", "drain_pause"],
+            // LIVE-1: the restore's reply status after each drain's authentication, and a live session's line.
+            "DrainEngine.swift: status": bytes + ["none"],
+            "LiveSession.swift: line": Self.liveLines(),
         ]
         var missing: [String] = []
         func fill(_ template: [Piece], at place: String) -> [String] {
@@ -1734,10 +1737,31 @@ final class OSLogTests: XCTestCase {
 
     /// The calls that log one variable and nothing else, each with every function that builds the line (amendment 31
     /// §10, App 13). Whoever reviews an entry checks that no function is missing from it.
+    /// LIVE-1: a live session's line for every end, both kinds, empty and with counts, OFF answered or not.
+    static func liveLines() -> [String] {
+        [LiveKind.motion, .heartRate].flatMap { kind in
+            LiveEnd.allCases.flatMap { end -> [String] in
+                var full = LiveSummary(kind: kind, end: end)
+                full.durationMs = 300_000
+                (full.rates, full.acmFrames, full.acmSamples, full.seqJumps) = ([50, 51], 7499, 14998, 12)
+                (full.beats, full.validBeats) = (350, 349)
+                full.startStatus = "00"
+                var unanswered = full
+                (full.offAcked, full.restoreStatus) = (true, "00")
+                (unanswered.offAcked, unanswered.restoreStatus, unanswered.startStatus) = (false, "no reply", "ff")
+                var cleanup = full, cleanupUnanswered = unanswered
+                (cleanup.cleanup, cleanupUnanswered.cleanup) = (true, true)
+                return [LiveSummary(kind: kind, end: end).line(), full.line(), unanswered.line(), cleanup.line(), cleanupUnanswered.line()]
+            }
+        }
+    }
+
     private static let passedWhole = [
         // Read by hand in PKG-7a's independent review (34435d6): these three put only seconds and fixed words into their
         // lines, and no other function builds them.
         PassedWhole(file: "DrainEngine.swift", expression: "line", builtBy: ["epochStep", "aboveTheCounter", "aheadOfTheCounter"]),
+        // LIVE-1: counts, status bytes and fixed words (LiveSummary.line).
+        PassedWhole(file: "LiveSession.swift", expression: "line", builtBy: ["line"]),
     ]
 
     /// The scrubber does not stop a host name, a serial, a passphrase or a health value: only the callers' rule keeps

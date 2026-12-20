@@ -28,10 +28,13 @@ public struct DrainDependencies: Sendable {
     public var appInfo: (app: String, os: String, model: String)
     /// Shared with the app's `PairingFlow` (amendment 14 G-5).
     public var gate: SessionGate
+    /// SYNC-PROGRESS: where the session's phase is published for the Today strip; nil publishes nothing.
+    public var progress: SyncProgressBoard?
 
     public init(transport: RingTransport, cipher: BlockCipher, digest: RingDigest, clock: RingClock,
                 zone: TimeZoneProvider, ids: IDSource, state: StateStore, keys: KeyStore, sink: BatchSink,
-                notifier: Notifier, log: Log, appInfo: (app: String, os: String, model: String), gate: SessionGate) {
+                notifier: Notifier, log: Log, appInfo: (app: String, os: String, model: String), gate: SessionGate,
+                progress: SyncProgressBoard? = nil) {
         self.transport = transport
         self.cipher = cipher
         self.digest = digest
@@ -45,6 +48,7 @@ public struct DrainDependencies: Sendable {
         self.log = log
         self.appInfo = appInfo
         self.gate = gate
+        self.progress = progress
     }
 }
 
@@ -426,12 +430,25 @@ public final class DrainEngine: @unchecked Sendable {
     /// The session; `okEnd` is how FINAL ended it, read when the outcome is `ok`.
     private func run(serial: String, fromPairing: Bool, resetRead: ResetRead?, finishSoon: @escaping @Sendable () -> Bool,
                      okEnd: inout SessionEnd) async -> SessionOutcome {
+        // LIVE-1 (audit A): a live session that did not write OFF and the restore is cleaned up first, in its own connection
+        // (authentication, OFF, restore). Nothing when no cleanup is pending; the gate decides as for any session. A cleanup
+        // that failed at its connect or authentication ends this wake as this session would have failed there (audit
+        // 5ac69fe3, N1): one wake adds to auth_fail_streak once, and waits for one connect.
+        if !fromPairing, let failure = await LiveSession(serial: serial, deps: deps).cleanUp()?.failure {
+            return end(serial: serial, failure, battery: nil, okEnd: .error)
+        }
         // START, first step (amendment 17 G-5 rule 1): the gate decides in one locked step. When it refuses,
         // the session is skipped with no transport call, no state change and no START row tried.
-        let decision = deps.gate.beginSession(serial: serial, fromPairing: fromPairing)
+        var decision = deps.gate.beginSession(serial: serial, fromPairing: fromPairing)
+        if decision == .liveRunning {
+            // LIVE-1: a live session gives way. It sends its OFF and restore and drops its link before this goes on.
+            deps.log.note("drain", "a live session holds the ring: stopping it first")
+            await deps.gate.stopLive(serial: serial)
+            decision = deps.gate.beginSession(serial: serial, fromPairing: fromPairing)
+        }
         if let hook = afterGateDecision { await hook() }
         switch decision {
-        case .alreadyRunning:
+        case .alreadyRunning, .liveRunning:   // live again: one started in between; this session is skipped
             deps.log.note("drain", "skipped: a session of this ring is running")
             return .skipped(.alreadyRunning)
         case .gateHeld:
@@ -494,6 +511,7 @@ public final class DrainEngine: @unchecked Sendable {
             let session = Session(serial: serial, key: key, id: deps.ids.uuid(), ring: ring, fromPairing: fromPairing,
                                   finishSoon: finishSoon)
             session.resetReadAsked = resetRead?.id
+            deps.progress?.set(.connecting)
             let opened = await RingLink.withConnection(transport: deps.transport, clock: deps.clock,
                                                        connectTimeoutMs: Self.connectTimeoutMs, sender: sender) { link in
                 await self.drain(session, link)
@@ -511,13 +529,18 @@ public final class DrainEngine: @unchecked Sendable {
             outcome = .error(reason: "state commit failed")
         }
 
+        if case .ok = outcome { deps.progress?.set(.done) } else { deps.progress?.set(.failed) }
         // A28 §7.10: R16's session ended by a cancel of the wizard's run is no outcome of the ring's: nothing
         // of it is saved (gap-g3-1).
         if fromPairing && Task.isCancelled {
             deps.log.note("drain", "session cancelled: \(Self.describe(outcome)), not saved")
             return outcome
         }
-        // END: the disconnect happened in withConnection; now Schedule.afterSession, once.
+        return end(serial: serial, outcome, battery: battery, okEnd: okEnd)
+    }
+
+    /// END: the disconnect happened in withConnection; now Schedule.afterSession, once, and the END line.
+    private func end(serial: String, _ outcome: SessionOutcome, battery: BatchHeader.Battery?, okEnd: SessionEnd) -> SessionOutcome {
         let now = deps.clock.nowMs()
         do {
             try deps.state.update { state in
@@ -561,6 +584,8 @@ public final class DrainEngine: @unchecked Sendable {
         var passes = 0
         /// Frames no row names: ignored, and counted in the log at the end of the session.
         var ignored = 0
+        /// LIVE-1: the status byte of the restore's reply (`2f .. 23`), as hex; nil while none was read.
+        var restoreStatus: String?
         var sentClockS: UInt64 = 0
         /// PKG-7 (S11): the monotonic reading taken with `sentClockS`.
         var sentMono: MonoReading?
@@ -618,6 +643,9 @@ public final class DrainEngine: @unchecked Sendable {
         var confirmation = "none"
         /// PKG-7: the ring_ms of the own 0x42 `ownClockKept` stands for (taken back with it).
         var ownClockKeptMs: UInt64?
+        /// SYNC-PROGRESS: the cursor at PREP and the ring's counter then, estimated from the clock epoch; display only.
+        var progressFrom: UInt64 = 0
+        var progressTop: UInt64?
 
         init(serial: String, key: [UInt8], id: String, ring: RingState, fromPairing: Bool,
              finishSoon: @escaping @Sendable () -> Bool) {
@@ -697,6 +725,7 @@ public final class DrainEngine: @unchecked Sendable {
     }
 
     private func drain(_ s: Session, _ link: RingLink) async -> SessionOutcome {
+        deps.progress?.set(.unlocking)
         var next = await auth(s, link)
         while true {
             switch next {
@@ -707,6 +736,7 @@ public final class DrainEngine: @unchecked Sendable {
             case .final(let entered): next = final(s, entered: entered)
             case .end(let outcome):
                 if s.ignored > 0 { deps.log.note("drain", "\(s.ignored) frames ignored") }
+                if let status = s.restoreStatus { deps.log.note("drain", "daytime heart rate automatic: status \(status)") }
                 // [M 9] and WP-D2 ruling 3: counts only, no record bytes; whether the flush hands over the tail.
                 if s.flushes > 0 {
                     deps.log.note("drain", "flush: \(s.flushes) sent, \(s.releasedCount) released, \(s.releasedFetched) also fetched")
@@ -806,6 +836,9 @@ public final class DrainEngine: @unchecked Sendable {
                 }
                 link.disarm(resultTimer)
                 if let end = persist(s, { $0.authFailStreak = 0 }) { return end }
+                // LIVE-1: daytime heart rate back to AUTOMATIC first, so that a live session the app could not end (killed)
+                // leaves CONNECTED_LIVE on until this sync at most. Its reply (0x23) is read in PREP's waits.
+                if let end = await send(.daytimeHeartRateAuto, s) { return end }
                 return .prep
             case .timeout(let id) where id == resultTimer: return authFailed(s, weight: Self.authSilenceWeight)
             case .lost: return authFailed(s, weight: Self.authLostWeight)
@@ -840,6 +873,7 @@ public final class DrainEngine: @unchecked Sendable {
     private func prep(_ s: Session, _ link: RingLink) async -> Next {
         // PREP's row leads to FLUSH: asked before it, no clock and no battery command is sent.
         if let yield = yieldPoint(s) { return yield }
+        if deps.progress != nil { startProgress(s) }
         let now = deps.clock.nowMs()
         s.sentClockS = now / 1000
         s.sentMono = deps.clock.monotonic()
@@ -851,7 +885,7 @@ public final class DrainEngine: @unchecked Sendable {
             case .notification(let bytes):
                 let frames = Self.replyFrames(bytes)
                 if let end = refusal(s, in: frames) { return end }
-                s.ignored += max(frames.count, 1)
+                s.ignored += ignoredCount(s, frames)
             case .timeout(let id) where id == settle: break settling
             case .lost: return .end(.error(reason: "link lost"))
             default: continue
@@ -871,7 +905,7 @@ public final class DrainEngine: @unchecked Sendable {
                         return yieldPoint(s) ?? .flush
                     }
                 }
-                s.ignored += max(frames.count, 1)
+                s.ignored += ignoredCount(s, frames)
             case .timeout(let id) where id == wait: return yieldPoint(s) ?? .flush   // battery null
             case .lost: return .end(.error(reason: "link lost"))
             default: continue
@@ -923,6 +957,7 @@ public final class DrainEngine: @unchecked Sendable {
             ?? (s.ring.marker != nil ? (s.ring.cursorMs > s.fetchBackMs ? s.ring.cursorMs - s.fetchBackMs : 0) : s.ring.cursorMs)
         let back = s.confirming != nil ? "again" : s.ring.marker != nil ? String(s.fetchBackMs) : "none"
         if s.firstFetchStart == nil { s.firstFetchStart = start }
+        if let board = deps.progress, board.current?.phase != .reading { board.set(.reading) }
         // drain-6: the 180-day reference from the marker's record on, except in the confirmation's re-read, whose
         // records are searched for a marker only EVAL knows.
         var parser = EnvelopeParser(referenceFrom: s.confirming == nil ? s.ring.marker.map { ($0.tag, $0.ringMs) } : nil)
@@ -1409,6 +1444,9 @@ public final class DrainEngine: @unchecked Sendable {
         s.lastAccepted = !s.contradicts && !skipped && summary.bytesLeft == 0 && (new.count > 1 || new.last != fetched.first)
             ? (new.last!.ringMs, summaryAtMs) : nil
         for entry in entries { deps.sink.sealed(batchId: entry.batchId) }
+        if let top = s.progressTop {
+            deps.progress?.read(SyncProgress.fraction(start: s.progressFrom, cursor: s.ring.cursorMs, top: top))
+        }
         s.passes += 1
         if s.passes >= Self.maxPasses { return .final(.passLimit) }
         return yieldPoint(s) ?? .flush   // the records are sealed first
@@ -1678,6 +1716,27 @@ public final class DrainEngine: @unchecked Sendable {
 
     // MARK: Helpers
 
+    /// SYNC-PROGRESS, at PREP, only with a board: the ring's counter now, as `aheadOfTheCounter` counts it from the chain's
+    /// reference (the monotonic clock's time since it when it links, else the phone's). No epoch yet: no top, no fraction.
+    private func startProgress(_ s: Session) {
+        deps.progress?.set(.preparing)
+        s.progressFrom = s.ring.cursorMs
+        guard let e = s.ring.clockEpoch else { return }
+        s.progressTop = Self.counterEstimate(e, nowMs: deps.clock.nowMs(), mono: deps.clock.monotonic())
+    }
+
+    /// The ring's counter now from the chain's reference; nil when it is not above 0 or any step overflows (a damaged
+    /// state.json must never trap a sync over a display value).
+    static func counterEstimate(_ e: ClockEpoch, nowMs: UInt64, mono: MonoReading?) -> UInt64? {
+        var since = nowMs > e.atMs ? nowMs - e.atMs : 0
+        if let a = e.mono, let elapsed = mono?.elapsedMs(since: a) { since = elapsed }
+        let (a, o1) = Int64(clamping: e.atMs).subtractingReportingOverflow(e.offsetMs)
+        let (b, o2) = a.subtractingReportingOverflow(e.epochMs)
+        let (c, o3) = b.addingReportingOverflow(Int64(clamping: since))
+        guard !o1, !o2, !o3, e.atMs <= UInt64(Int64.max), c > 0 else { return nil }
+        return UInt64(c)
+    }
+
     /// Sends one command. A guard refusal latches; a write that throws is a lost link.
     private func send(_ command: Command, _ s: Session) async -> Next? {
         do {
@@ -1688,6 +1747,16 @@ public final class DrainEngine: @unchecked Sendable {
         } catch {
             return .end(.error(reason: "link lost"))
         }
+    }
+
+    /// LIVE-1: frames of a notification that no row names, the restore's reply (`2f .. 23`) apart: that one is noted.
+    private func ignoredCount(_ s: Session, _ frames: [Frame]) -> Int {
+        let others = frames.filter { frame in
+            guard frame.tag == 0x2f, frame.payload.first == 0x23 else { return true }
+            s.restoreStatus = frame.payload.count > 2 ? Self.hexByte(frame.payload[2]) : "none"
+            return false
+        }
+        return frames.isEmpty ? 1 : others.count
     }
 
     /// `2f 02 2f xx` with xx not 00 is a latch cause in every state that reads the ring: AUTH_NONCE,

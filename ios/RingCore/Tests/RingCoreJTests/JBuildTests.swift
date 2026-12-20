@@ -72,6 +72,7 @@ final class JCommandSetTests: XCTestCase {
         SendContext(inPairing: false, wizard: nil),
         SendContext(inPairing: true, wizard: readyWizard(.sent)),
         SendContext(inPairing: true, wizard: readyWizard(.acked)),
+        SendContext(inPairing: false, wizard: nil, live: true),
     ]
 
     private func allowed(_ bytes: [UInt8], _ context: SendContext) -> Bool {
@@ -114,6 +115,7 @@ final class JCommandSetTests: XCTestCase {
             fromHex("2f0c4100") + [UInt8](repeating: 0x44, count: 8) + fromHex("0010"),   // fetch
             fromHex("2f020301"),                                                // set bundling on
             fromHex("1a00"),                                                    // factory reset (never in any table)
+            fromHex("060720000000010000"), fromHex("060400000000"), fromHex("2f03220203"),   // LIVE-1: ACM, OFF, live HR
         ]
         for bytes in liveOnly {
             for context in Self.contexts {

@@ -893,6 +893,8 @@ public final class AppServices: @unchecked Sendable {
     public let parts: Parts
     public let state: StateStore
     public let gate = SessionGate()
+    /// SYNC-PROGRESS: the running sync's phase, set by the engines and the upload after a session; the Today strip reads it.
+    public let progress = SyncProgressBoard()
     public let credentials: CredentialStore
     public let uploader: Uploader
     public let links: BLERingLinks
@@ -928,7 +930,11 @@ public final class AppServices: @unchecked Sendable {
             state: state, gate: gate, links: links, clock: parts.clock, log: parts.log,
             sessions: { [weak self] serial in self?.engine(serial: serial) }, runTime: parts.runTime,
             retryPending: { [weak self] serial in await self?.retryPending(serial) },
-            upload: { [weak self] in _ = await self?.uploader.uploadPass() })
+            upload: { [weak self, progress] in
+                progress.beginUpload()
+                _ = await self?.uploader.uploadPass()
+                progress.endUpload()
+            })
         links.report(to: coordinator)
     }
 
@@ -951,7 +957,7 @@ public final class AppServices: @unchecked Sendable {
             let engine = DrainEngine(DrainDependencies(
                 transport: transport, cipher: parts.cipher, digest: parts.digest, clock: parts.clock, zone: parts.zone,
                 ids: parts.ids, state: state, keys: parts.keychain, sink: uploader, notifier: parts.notifier,
-                log: parts.log, appInfo: parts.appInfo, gate: gate))
+                log: parts.log, appInfo: parts.appInfo, gate: gate, progress: progress))
             engines[serial] = (transport, engine)
             return engine
         }

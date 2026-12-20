@@ -14,7 +14,7 @@ public enum Allowlist {
     ///
     /// Contexts: a sync sends with `inPairing` false and `wizard` nil. `PairingFlow` sends with `inPairing`
     /// true and the wizard state. A context with only one of the two set is read as "in the wizard", so the
-    /// stricter rule applies.
+    /// stricter rule applies. A live session sends with `live` true as well (LIVE-1): a sync otherwise.
     public static func check(_ bytes: [UInt8], context: SendContext, digest: RingDigest) throws {
         guard allows(bytes, context: context, digest: digest) else { throw GuardError.notAllowed }
     }
@@ -48,9 +48,18 @@ public enum Allowlist {
         [0x2f, 0x02, 0x01, 0x00], [0x2f, 0x02, 0x01, 0x01],   // read capabilities
     ]
 
+    /// LIVE-1: allowed only in a live session's context (`SendContext.live`, outside the wizard); a sync and the wizard
+    /// are refused them. These three only: no other mask, duration or mode.
+    static let liveOnly: [[UInt8]] = [
+        [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00],   // accelerometer stream, 1 minute
+        [0x06, 0x04, 0x00, 0x00, 0x00, 0x00],                     // every real-time stream off
+        [0x2f, 0x03, 0x22, 0x02, 0x03],                           // daytime heart rate mode CONNECTED_LIVE
+    ]
+
     private static func allows(_ bytes: [UInt8], context: SendContext, digest: RingDigest) -> Bool {
         if unconditional.contains(bytes) { return true }
         let inWizard = context.inPairing || context.wizard != nil
+        if liveOnly.contains(bytes) { return context.live && !inWizard }
         switch bytes.count {
         case 19 where bytes.starts(with: [0x2f, 0x11, 0x2d]):
             // Authenticate. In a sync always. In the wizard only when install_state is "acked" (a1 G3-1); in a

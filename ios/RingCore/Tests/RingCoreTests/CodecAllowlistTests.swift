@@ -26,7 +26,7 @@
 //   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 //   SOFTWARE.
 
-import RingCore
+@testable import RingCore
 import XCTest
 
 final class CodecAllowlistTests: XCTestCase {
@@ -121,7 +121,8 @@ final class CodecAllowlistTests: XCTestCase {
         let bytes = (0 ... 255).map { UInt8($0) }
         func values(like command: Command) -> [Command] {
             switch command {
-            case .firmware, .serial, .hardwareId, .battery, .nonce, .flush, .daytimeHeartRateAuto, .setBundlingOn:
+            case .firmware, .serial, .hardwareId, .battery, .nonce, .flush, .daytimeHeartRateAuto, .setBundlingOn,
+                 .liveMotionStart, .liveOff, .liveHeartRateStart:
                 return [command]
             case .featureStatus: return bytes.map { .featureStatus(feature: $0) }
             case .capabilities: return bytes.map { .capabilities(page: $0) }
@@ -133,7 +134,7 @@ final class CodecAllowlistTests: XCTestCase {
             }
         }
         let one: [Command] = [.firmware, .serial, .hardwareId, .battery, .nonce, .flush, .daytimeHeartRateAuto, .setBundlingOn,
-                              .featureStatus(feature: 0), .capabilities(page: 0), .authenticate(block: []), .installKey([]),
+                              .liveMotionStart, .liveOff, .liveHeartRateStart, .featureStatus(feature: 0), .capabilities(page: 0), .authenticate(block: []), .installKey([]),
                               .setClock(unixSeconds: 0, tzByte: 0), .fetch(startMs: 0)]
         let every = one.flatMap(values(like:))
         let always = ["0803000000", "1803080010", "1803180010", "0c00", "2f012b", "2f03220201", "280100", "2f022005",
@@ -145,9 +146,44 @@ final class CodecAllowlistTests: XCTestCase {
             (Self.sync, Set(always + [authenticate])),
             (Self.pairing(), Set(always + [install, "2f020301"])),
             (Self.pairing(acked), Set(always + [authenticate, install, "2f020301"])),
+            (Self.live, Set(always + [authenticate] + Self.liveFrames)),
         ]
         for (context, frames) in expected {
             XCTAssertEqual(Set(every.map { $0.encoded() }.filter { allowed($0, context) }.map(hexString)), frames)
+        }
+    }
+
+    /// LIVE-1: the only frames the live session added, in its own context only.
+    static let liveFrames = ["060720000000010000", "060400000000", "2f03220203"]
+    static let live = SendContext(inPairing: false, wizard: nil, live: true)
+
+    /// LIVE-1: the unconditional table is the one before LIVE-1, unchanged; the live table holds exactly the three
+    /// frames, allowed in a live session's context and refused in a sync and in the wizard (audit A, nit 9).
+    func testLiveAddedExactlyThreeFrames() {
+        let before = ["0803000000", "1803080010", "1803180010", "0c00", "2f012b", "2f03220201", "280100", "2f022005",
+                      "2f022002", "2f020100", "2f020101"]
+        XCTAssertEqual(Allowlist.unconditional.map(hexString), before)
+        XCTAssertEqual(Allowlist.liveOnly.map(hexString), Self.liveFrames)
+        var acked = Self.readyWizard()
+        acked.installState = .acked
+        for frame in Self.liveFrames {
+            XCTAssertTrue(allowed(hex(frame), Self.live), frame)
+            assertRefused(hex(frame))
+            assertRefused(hex(frame), Self.pairing())
+            assertRefused(hex(frame), Self.pairing(acked))
+            assertRefused(hex(frame), SendContext(inPairing: true, wizard: acked, live: true))   // the wizard wins
+        }
+        XCTAssertEqual(Command.liveMotionStart.encoded(), hex("060720000000010000"))
+        XCTAssertEqual(Command.liveOff.encoded(), hex("060400000000"))
+        XCTAssertEqual(Command.liveHeartRateStart.encoded(), hex("2f03220203"))
+        // Near misses: another mask (ON_DEMAND 0x200, TWO_HERTZ 0x400, ACM with them), another duration, another
+        // delay, another mode, a shorter OFF; and nothing with tag 0x03 (RData).
+        for near in ["060700020000010000", "060700040000010000", "060720020000010000", "060720000000020000",
+                     "060720000000000000", "060720000000010001", "06072000000001000000", "0604000000", "0604010000",
+                     "2f03220202", "2f03220200", "2f03220303", "0301", "030100"] {
+            assertRefused(hex(near))
+            assertRefused(hex(near), Self.pairing())
+            assertRefused(hex(near), Self.live)
         }
     }
 

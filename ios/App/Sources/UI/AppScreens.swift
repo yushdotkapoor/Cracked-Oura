@@ -32,6 +32,8 @@ public final class AppScreens: @unchecked Sendable {
     public let syncLog: SyncLogSender
     /// The Today tab, over the process's one dashboard.
     public let today: TodayScreen
+    /// LIVE-1: the Ring tab's "Live heart rate" and "Motion" (its ⋯ menu).
+    public let live: LiveModel
     private let importer: BundleImporter
     private let holding: BundleHolding?
     /// Deletes a dashboard token kept for another connection than the one in force.
@@ -43,7 +45,7 @@ public final class AppScreens: @unchecked Sendable {
     /// the wizard says (`WizardModel.keepsScreenOn`). `dashboard` is made from the same services.
     public init(services: AppServices, dashboard: DashboardModel, pkcs12: PKCS12Importing, holding: BundleHolding?, cleaner: BundleFileCleaner,
                 server scripted: ServerAPI? = nil, askPermissions: @escaping @Sendable () -> Void = {},
-                keepScreenOn: @escaping @Sendable (Bool) -> Void = { _ in }) {
+                keepScreenOn: @escaping @Sendable (Bool) -> Void = { _ in }, haptic: @escaping @Sendable () -> Void = {}) {
         let parts = services.parts
         self.services = services
         self.holding = holding
@@ -90,7 +92,9 @@ public final class AppScreens: @unchecked Sendable {
                                   confirmed: deleteOldToken)
         self.server = ServerModel(importer: importer, holding: holding, hosts: hosts, imported: { await dashboard.refresh() })
         syncLog = SyncLogSender(file: parts.syncLog, credentials: credentials, connections: parts.connections, log: parts.log)
-        today = TodayScreen(dashboard: dashboard, status: status, state: services.state, clock: parts.clock)
+        today = TodayScreen(dashboard: dashboard, status: status, state: services.state, clock: parts.clock,
+                            progress: services.progress)
+        live = LiveModel(make: { services.liveStream() }, store: GestureStore(files: parts.files), onDetect: haptic)
         let wizard = wizard
         services.setRetryPending { serial in await wizard.retryPending(serial: serial) }
     }

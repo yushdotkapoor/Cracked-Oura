@@ -36,8 +36,8 @@ public enum DashboardLink: Hashable, Sendable {
 
 public struct AppNavigation: Equatable, Sendable {
     public enum Pane: Hashable, Sendable { case today, sleep, trends, ring }
-    /// What the Ring tab pushes over its status page: the Server screen and the pairing wizard.
-    public enum RingPage: Hashable, Sendable { case server, setup }
+    /// What the Ring tab pushes over its status page: the Server screen, the pairing wizard and the live screens (LIVE-1).
+    public enum RingPage: Hashable, Sendable { case server, setup, liveHeartRate, motion }
 
     public var pane = Pane.today
     public var ringPath: [RingPage] = []

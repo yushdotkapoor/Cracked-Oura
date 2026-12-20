@@ -139,6 +139,10 @@ public struct RingState: Codable, Equatable, Sendable {
     /// again. Display only: it gates nothing. Absent from a state.json written before it (and `read_again_mark_ms`,
     /// its predecessor on this branch, is ignored).
     public var readAgainStartedMs: UInt64?
+    /// LIVE-1 (audit A): the live stream (`LiveKind`'s raw value) a live session started and has not yet seen stopped:
+    /// set before its start is sent, cleared once real-time OFF and the restore were both written, whatever their replies. While it is set, the
+    /// next drain first runs a cleanup-only live session (`DrainEngine.run`). Absent from a state.json written before it.
+    public var liveCleanup: String?
 
     public init(peripheralId: String, hardwareId: String?, firmware: String?, bootloader: String?, api: String?,
                 cursorMs: UInt64, marker: Marker?, fetchBackMs: UInt64, ffAtTop: Bool,
@@ -150,7 +154,7 @@ public struct RingState: Codable, Equatable, Sendable {
                 offlineCopyConfirmed: Bool? = nil, clockEpoch: ClockEpoch? = nil, cleanBeforeMs: UInt64? = nil,
                 restartSeenMs: UInt64? = nil, restart: RestartNote? = nil, cleanFrame: PhoneReading? = nil,
                 frozenSinceMs: UInt64? = nil, resetReadId: String? = nil, resetReadDone: String? = nil,
-                readAgainAskedMs: UInt64? = nil, readAgainStartedMs: UInt64? = nil) {
+                readAgainAskedMs: UInt64? = nil, readAgainStartedMs: UInt64? = nil, liveCleanup: String? = nil) {
         self.peripheralId = peripheralId
         self.hardwareId = hardwareId
         self.firmware = firmware
@@ -187,6 +191,7 @@ public struct RingState: Codable, Equatable, Sendable {
         self.resetReadDone = resetReadDone
         self.readAgainAskedMs = readAgainAskedMs
         self.readAgainStartedMs = readAgainStartedMs
+        self.liveCleanup = liveCleanup
     }
 
     enum CodingKeys: String, CodingKey {
@@ -204,6 +209,7 @@ public struct RingState: Codable, Equatable, Sendable {
         case cleanFrame = "clean_frame", frozenSinceMs = "frozen_since_ms"
         case resetReadId = "reset_read_id", resetReadDone = "reset_read_done"
         case readAgainAskedMs = "read_again_asked_ms", readAgainStartedMs = "read_again_started_ms"
+        case liveCleanup = "live_cleanup"
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -244,6 +250,7 @@ public struct RingState: Codable, Equatable, Sendable {
         try c.encode(resetReadDone, forKey: .resetReadDone)
         try c.encode(readAgainAskedMs, forKey: .readAgainAskedMs)
         try c.encode(readAgainStartedMs, forKey: .readAgainStartedMs)
+        try c.encode(liveCleanup, forKey: .liveCleanup)
     }
 }
 

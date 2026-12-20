@@ -1,0 +1,451 @@
+// LIVE-1: the gesture recogniser on synthetic motions (Gestures.swift), the live screens' model (UI/LiveModel.swift) with
+// a fake session, and the session's sync-log line through the scrubber.
+
+import Foundation
+import RingCore
+import XCTest
+@testable import OuraRing
+
+/// A FileStore in memory, for the taught gestures.
+final class LiveMemoryFiles: FileStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var files: [String: [UInt8]] = [:]
+    var failWrites = false
+    func read(_ path: String) throws -> [UInt8]? {
+        struct Unreadable: Error {}
+        if failReads { throw Unreadable() }
+        return lock.withLock { files[path] }
+    }
+    func writeDurably(_ path: String, _ data: [UInt8]) throws {
+        struct Refused: Error {}
+        if failWrites { throw Refused() }
+        lock.withLock { files[path] = data }
+    }
+    var failReads = false
+    var failRenames = false
+    func rename(_ from: String, _ to: String) throws {
+        struct Refused: Error {}
+        if failRenames { throw Refused() }
+        lock.withLock {
+            files[to] = files[from]
+            files[from] = nil
+        }
+    }
+    func remove(_ path: String) throws { lock.withLock { files[path] = nil } }
+    func list(_ directory: String) throws -> [String] {
+        lock.withLock { files.keys.filter { $0.hasPrefix(directory + "/") }.map { String($0.dropFirst(directory.count + 1)) } }
+    }
+    var failSyncs = false
+    private(set) var syncs: [String] = []
+    func syncDirectory(_ directory: String) throws {
+        struct Refused: Error {}
+        if failSyncs { throw Refused() }
+        lock.withLock { syncs.append(directory) }
+    }
+    func size(_ path: String) throws -> Int { lock.withLock { files[path]?.count ?? 0 } }
+}
+
+/// Values a callback collects from any task.
+final class LiveCollected<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _items: [T] = []
+    var items: [T] { lock.withLock { _items } }
+    func add(_ item: T) { lock.withLock { _items.append(item) } }
+}
+
+/// 50 Hz samples, gravity on z: a second still, the motion (acceleration in g added to gravity), a second still.
+func liveSamples(seconds: Double, _ motion: (Double) -> Vec3) -> [AcmSample] {
+    func sample(_ g: Vec3) -> AcmSample {
+        AcmSample(x: Int16((g.x * 1000).rounded()), y: Int16((g.y * 1000).rounded()), z: Int16((g.z * 1000).rounded()))
+    }
+    let still = [AcmSample](repeating: sample(Vec3(0, 0, 1)), count: 50)
+    let count = Int(seconds * 50)
+    return still + (0 ..< count).map { sample(Vec3(0, 0, 1) + motion(Double($0) / Double(count))) } + still
+}
+
+/// One loop of a circle in x/y, `scale` g, starting and ending at rest.
+func circle(_ scale: Double) -> (Double) -> Vec3 {
+    { t in Vec3(sin(2 * .pi * t), cos(2 * .pi * t) - 1, 0) * scale }
+}
+
+final class GestureTests: XCTestCase {
+    private func run(_ recognizer: inout MotionRecognizer, _ samples: [AcmSample]) -> [MotionRecognizer.Output] {
+        samples.compactMap { recognizer.add($0) }
+    }
+
+    func testDTWRecognisesATaughtTemplateAndRejectsAnother() {
+        var r = MotionRecognizer()
+        r.teach("Circle")
+        var outputs: [MotionRecognizer.Output] = []
+        for (scale, seconds) in [(0.5, 0.9), (0.6, 1.0), (0.7, 1.1)] {
+            outputs += run(&r, liveSamples(seconds: seconds, circle(scale)))
+        }
+        XCTAssertEqual(outputs.count, 3, "\(outputs)")
+        XCTAssertEqual(outputs.prefix(2), [.recorded(1), .recorded(2)])
+        guard case .taught(let template)? = outputs.last else { return XCTFail("\(outputs)") }
+        XCTAssertEqual(template.name, "Circle")
+        XCTAssertEqual(template.recordings.count, 3)
+        XCTAssertNil(r.teaching)
+        // The same shape, bigger and slower: recognised, with a confidence.
+        let again = run(&r, liveSamples(seconds: 1.2, circle(0.8)))
+        guard case .detected(let found)? = again.first else { return XCTFail("\(again)") }
+        XCTAssertEqual(found.name, "Circle")
+        XCTAssertGreaterThan(found.confidence ?? 0, 0.5)
+        // Another shape: a line along z, and a circle drawn the other way round.
+        for other in [{ (t: Double) in Vec3(0, 0, sin(2 * .pi * t) * 0.6) }, { t in Vec3(-sin(2 * .pi * t), cos(2 * .pi * t) - 1, 0) * 0.6 }] {
+            let seen = run(&r, liveSamples(seconds: 1.0, other))
+            XCTAssertFalse(seen.contains { if case .detected(let d) = $0 { return d.name == "Circle" } else { return false } }, "\(seen)")
+        }
+    }
+
+    func testTheBuiltInGestures() {
+        let spike = Vec3(0, 0, 2.5)
+        func taps(_ gapSamples: Int, count: Int) -> [AcmSample] {
+            var motion = [Vec3](repeating: .zero, count: 2 * gapSamples)
+            for k in 0 ..< count { motion[k * gapSamples] = spike }
+            return liveSamples(seconds: Double(motion.count) / 50) { t in motion[min(Int((t * Double(motion.count)).rounded(.down)), motion.count - 1)] }
+        }
+        var r = MotionRecognizer()
+        XCTAssertEqual(run(&r, taps(10, count: 2)), [.detected(GestureDetection(name: Gestures.doubleTap, confidence: nil))])
+        XCTAssertEqual(run(&r, taps(10, count: 1)), [.detected(GestureDetection(name: Gestures.flick, confidence: nil))])
+        let wave = run(&r, liveSamples(seconds: 1.5) { t in Vec3(sin(2 * .pi * 3 * t) * 0.8, 0, 0) })
+        XCTAssertEqual(wave, [.detected(GestureDetection(name: Gestures.wave, confidence: nil))])
+        XCTAssertEqual(run(&r, liveSamples(seconds: 3) { _ in .zero }), [], "stillness is nothing")
+    }
+
+    func testTemplatesRoundTripThroughTheStore() throws {
+        let files = LiveMemoryFiles()
+        let store = GestureStore(files: files)
+        XCTAssertEqual(store.load(), GestureStore.Loaded(templates: [], problem: nil, canSave: true))
+        let template = Gestures.template(name: "Snap", recordings: [[Vec3(0, 0, 1), Vec3(0, 1, 1)], [Vec3(0, 0, 1), Vec3(0, 1.2, 1)]])
+        try store.save([template])
+        XCTAssertEqual(store.load().templates, [template])
+        XCTAssertNotNil(try files.read("Gestures/templates.json"), "in the app's own storage")
+    }
+}
+
+/// A live session that plays `events`, then ends with `end` at once or, with `waitsForStop`, when stopped.
+final class FakeLive: LiveStreaming, @unchecked Sendable {
+    private let lock = NSLock()
+    let events: [LiveEvent]
+    let end: LiveEnd
+    let waitsForStop: Bool
+    private var stopped = false
+    private var waiting: CheckedContinuation<Void, Never>?
+    private(set) var runs: [LiveKind] = []
+    private var playedAll = false
+    /// True once `run` has handed over every event: the page shows them.
+    var played: Bool { lock.withLock { playedAll } }
+    private var onEvent: (@Sendable (LiveEvent) -> Void)?
+
+    func push(_ event: LiveEvent) { lock.withLock { onEvent }?(event) }
+
+    /// Two samples a frame, as the ring sends them, to the running session's model.
+    func send(_ samples: [AcmSample]) {
+        let push = lock.withLock { onEvent }
+        for start in stride(from: 0, to: samples.count, by: 2) { push?(.motion(Array(samples[start ..< min(start + 2, samples.count)]))) }
+    }
+    var stops: Int { lock.withLock { stopCount } }
+    private var stopCount = 0
+
+    init(events: [LiveEvent] = [], end: LiveEnd = .stopped, waitsForStop: Bool = false) {
+        (self.events, self.end, self.waitsForStop) = (events, end, waitsForStop)
+    }
+
+    func run(_ kind: LiveKind, onEvent: @escaping @Sendable (LiveEvent) -> Void) async -> LiveSummary {
+        lock.withLock {
+            runs.append(kind)
+            self.onEvent = onEvent
+        }
+        for event in events { onEvent(event) }
+        lock.withLock { playedAll = true }
+        if waitsForStop {
+            await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+                let now: Bool = lock.withLock {
+                    if stopped { return true }
+                    waiting = c
+                    return false
+                }
+                if now { c.resume() }
+            }
+        }
+        return LiveSummary(kind: kind, end: waitsForStop ? .stopped : end)
+    }
+
+    func stop() {
+        let c: CheckedContinuation<Void, Never>? = lock.withLock {
+            stopCount += 1
+            stopped = true
+            defer { waiting = nil }
+            return waiting
+        }
+        c?.resume()
+    }
+}
+
+final class LiveModelTests: XCTestCase {
+    /// Audit 5ac69fe3, N5: the background task's expiry during a live session stops it, and OFF and the restore follow
+    /// before the task ends.
+    func testTheBackgroundTasksExpiryStopsTheLiveSession() async throws {
+        final class Expiry: @unchecked Sendable {
+            private let lock = NSLock()
+            private var body: (@Sendable () -> Void)?
+            func set(_ body: @escaping @Sendable () -> Void) { lock.withLock { self.body = body } }
+            func fire() { lock.withLock { body }?() }
+        }
+        let expiry = Expiry(), order = CallList()
+        let w = try UIAppScreensTests.World(runTime: { onExpiry in
+            expiry.set(onExpiry)
+            order.add("begin")
+            return { order.add("end") }
+        })
+        try w.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+        let live = try XCTUnwrap(w.services.liveStream())
+        let ended = LiveCollected<LiveSummary>()
+        let run = Task { ended.add(await live.run(.motion) { _ in }) }
+        await waitUntil("the live session connects") { w.driver.starts.count == 1 }
+        w.driver.emit(.ready(peripheralId: BackgroundLinksTests.ringB))
+        func answer(_ n: Int, _ values: [[UInt8]]) async -> [UInt8] {
+            await waitUntil("write \(n)") { w.driver.writes.count >= n }
+            w.driver.emit(.wrote(nil))
+            for value in values { w.driver.emit(.value(value)) }
+            let writes = w.driver.writes
+            return writes.count >= n ? writes[n - 1].bytes : []   // no crash when the wait timed out
+        }
+        let nonce = await answer(1, [[0x2f, 0x10, 0x2c] + [UInt8](repeating: 7, count: 15)])
+        XCTAssertEqual(nonce, [0x2f, 0x01, 0x2b])
+        _ = await answer(2, [[0x2f, 0x02, 0x2e, 0x00]])
+        let start = await answer(3, [[0x07, 0x01, 0x00]])
+        XCTAssertEqual(start, [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00])
+        XCTAssertEqual(order.all, ["begin"])
+        expiry.fire()
+        let off = await answer(4, [[0x07, 0x01, 0x00]])
+        XCTAssertEqual(off, [0x06, 0x04, 0x00, 0x00, 0x00, 0x00], "the expiry's stop sends OFF")
+        let restore = await answer(5, [[0x2f, 0x03, 0x23, 0x02, 0x00]])
+        XCTAssertEqual(restore, [0x2f, 0x03, 0x22, 0x02, 0x01], "then the restore")
+        await waitUntil("the live session ended") { !ended.items.isEmpty }
+        guard let summary = ended.items.first else { return }   // failed above; `run` is left waiting, not awaited
+        await run.value
+        XCTAssertEqual(summary.end, .stopped)
+        XCTAssertEqual([summary.offAcked, summary.restoreWritten], [true, true])
+        XCTAssertEqual(order.all, ["begin", "end"], "the task ended after OFF and the restore")
+        XCTAssertNil(try w.services.state.read().rings["RINGB"]?.liveCleanup)
+    }
+
+    /// Audit A, item 4: the app's live session runs inside a background task, begun before the connect and ended after
+    /// the session (its OFF and restore included).
+    func testTheLiveSessionRunsInsideABackgroundTask() async throws {
+        let order = CallList()
+        let w = try UIAppScreensTests.World(runTime: { _ in order.add("begin"); return { order.add("end") } })
+        try w.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+        let live = try XCTUnwrap(w.services.liveStream())
+        let run = Task { await live.run(.motion) { _ in } }
+        await waitUntil("the live session connects") { w.driver.starts.count == 1 }
+        XCTAssertEqual(order.all, ["begin"])
+        w.driver.emit(.failed(.bluetoothUnavailable))
+        let summary = await run.value
+        XCTAssertEqual(summary.end, .connectFailed)
+        XCTAssertEqual(order.all, ["begin", "end"])
+    }
+
+    private func beat(_ ms: Int, _ valid: Bool = true) -> LiveEvent { .beat(LiveBeat(ibiMs: ms, valid: valid)) }
+
+    func testHeartRateIsSmoothedAndSaysWhenBeatsAreInvalid() async {
+        let fake = FakeLive(events: [beat(800), beat(1000), beat(1200), beat(1000), beat(1000), beat(900, false)], waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let run = Task { await model.start(.heartRate) }
+        while !fake.played { await Task.yield() }
+        let page = model.heartRate
+        XCTAssertEqual(page.bpm, 60_000 * 5 / 5000, "the last five at the last valid beat; an invalid one leaves it")
+        XCTAssertEqual(page.pulses, 5)
+        XCTAssertTrue(page.running)
+        model.stop()
+        await run.value
+        XCTAssertNil(model.heartRate.bpm, "no reading stays on the page after the session (nor in the app switcher)")
+        XCTAssertFalse(model.heartRate.running)
+        XCTAssertEqual(model.heartRate.message, "Stopped.")
+        let invalid = FakeLive(events: [beat(800)] + (0 ..< 5).map { _ in beat(900, false) }, end: .noBeats)
+        let messages = LiveCollected<String?>()
+        let watched = LiveModel(make: { invalid }, store: GestureStore(files: LiveMemoryFiles()))
+        watched.onChange { messages.add(watched.heartRate.message) }
+        await watched.start(.heartRate)
+        XCTAssertEqual(messages.items, ["Hold still…", nil, "Hold still…", "Hold still…", "Hold still…", "Hold still…", "No reading",
+                                  LiveModel.notAvailable])
+        XCTAssertEqual(watched.heartRate.message, "Live heart rate isn't available from this ring.")
+    }
+
+    /// Beats that stop after valid ones (RingCore's `.beatsStopped`, 5 s after the last): the rate is hidden and the page
+    /// says so while the session goes on; the next valid beat shows a rate of the new beats only.
+    func testBeatsThatStopHideTheRate() async {
+        let fake = FakeLive(events: [beat(1000), beat(1000), .beatsStopped], waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let run = Task { await model.start(.heartRate) }
+        while !fake.played { await Task.yield() }
+        XCTAssertNil(model.heartRate.bpm)
+        XCTAssertEqual(model.heartRate.message, "No reading")
+        XCTAssertTrue(model.isRunning)
+        fake.push(beat(500))
+        XCTAssertEqual(model.heartRate.bpm, 120, "the old beats are not averaged in")
+        model.stop()
+        await run.value
+    }
+
+    /// Foreground only: the app going to the background stops the session; so does leaving the screen (the views'
+    /// `.onDisappear { model.stop() }`, which is `stop`), and the Stop button.
+    func testBackgroundAndExitStopTheSession() async {
+        for path in ["background", "exit"] {
+            let fake = FakeLive(waitsForStop: true)
+            let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+            let run = Task { await model.start(.motion) }
+            while !fake.played { await Task.yield() }
+            XCTAssertTrue(model.isRunning)
+            model.phaseChanged(background: false)
+            XCTAssertEqual(fake.stops, 0, "an active or inactive scene does not stop it")
+            if path == "background" { model.phaseChanged(background: true) } else { model.stop() }
+            await run.value
+            XCTAssertEqual(fake.stops, 1, path)
+            XCTAssertFalse(model.isRunning, path)
+            XCTAssertEqual(model.motionPage.message, "Stopped.", path)
+            XCTAssertEqual(model.motionPage.trace, [], "\(path): no trace stays on the page")
+        }
+    }
+
+    func testOneSessionAtATimeAndNoRing() async {
+        let none = LiveModel(make: { nil }, store: GestureStore(files: LiveMemoryFiles()))
+        await none.start(.motion)
+        XCTAssertEqual(none.motionPage.message, "Pair a ring first.")
+        let fake = FakeLive(waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let run = Task { await model.start(.heartRate) }
+        while !fake.played { await Task.yield() }
+        await model.start(.motion)   // returns at once: one runs
+        XCTAssertEqual(fake.runs, [.heartRate])
+        model.stop()
+        await run.value
+    }
+
+    func testTeachingThroughTheModelSavesOnThePhoneAndDetects() async {
+        let files = LiveMemoryFiles()
+        var samples: [AcmSample] = []
+        for scale in [0.5, 0.6, 0.7] { samples += liveSamples(seconds: 1, circle(scale)) }
+        let teachRun = FakeLive(events: [.motion([])], waitsForStop: true)
+        let haptics = LiveCollected<Int>()
+        let model = LiveModel(make: { teachRun }, store: GestureStore(files: files), onDetect: { haptics.add(1) })
+        XCTAssertEqual(model.motionPage.gestures.map(\.name), ["Wave", "Flick", "Double tap"])
+        let run = Task { await model.start(.motion) }
+        while !teachRun.played { await Task.yield() }
+        model.teach("  Circle ")
+        XCTAssertEqual(model.motionPage.teaching, "Do “Circle”, then hold still: 0 of 3")
+        // The fake's stream: feed the model as the session would.
+        teachRun.send(samples)
+        XCTAssertNil(model.motionPage.teaching)
+        XCTAssertEqual(model.motionPage.gestures.map(\.name), ["Wave", "Flick", "Double tap", "Circle"])
+        XCTAssertEqual(GestureStore(files: files).load().templates.map(\.name), ["Circle"], "saved on the phone")
+        XCTAssertEqual(model.motionPage.trace.count, LiveModel.traceLength)
+        teachRun.send(liveSamples(seconds: 1.1, circle(0.65)))
+        XCTAssertEqual(model.motionPage.flash?.name, "Circle")
+        XCTAssertEqual(model.motionPage.gestures.last?.seen, 1)
+        XCTAssertNotNil(model.motionPage.gestures.last?.lastConfidence)
+        XCTAssertEqual(haptics.items.count, 1)
+        model.stop()
+        await run.value
+        // A new model (the next launch) has it; forgetting removes it from the phone.
+        let next = LiveModel(make: { nil }, store: GestureStore(files: files))
+        XCTAssertEqual(next.motionPage.gestures.map(\.name).last, "Circle")
+        next.forget("Circle")
+        XCTAssertEqual(GestureStore(files: files).load().templates, [])
+    }
+
+    /// A name a gesture has, built-in or taught, in any case, is refused with a message, and nothing is taught.
+    func testATakenNameIsRefused() async {
+        let files = LiveMemoryFiles()
+        try! GestureStore(files: files).save([Gestures.template(name: "Circle", recordings: [[Vec3(0, 0, 1), Vec3(0, 1, 1)]])])
+        let model = LiveModel(make: { nil }, store: GestureStore(files: files))
+        for name in ["wave", " FLICK ", "Double Tap", "circle"] {
+            model.teach(name)
+            XCTAssertNil(model.motionPage.teaching, name)
+            XCTAssertEqual(model.motionPage.message, "A gesture is already called “\(name.trimmingCharacters(in: .whitespaces))”. Choose another name.")
+        }
+        model.teach("Square")
+        XCTAssertEqual(model.motionPage.teaching, "Do “Square”, then hold still: 0 of 3")
+        XCTAssertEqual(Set(model.motionPage.gestures.map { $0.name.lowercased() }).count, model.motionPage.gestures.count, "ids unique")
+    }
+
+    /// A templates file that does not decode is moved aside before anything is saved, and the owner is told; one that
+    /// cannot be read (or moved) blocks saving, so it is never overwritten.
+    func testAnUnreadableStoreIsNeverOverwritten() async {
+        let garbage = Array("not json".utf8)
+        let files = LiveMemoryFiles()
+        try! files.writeDurably("Gestures/templates.json", garbage)
+        let model = LiveModel(make: { nil }, store: GestureStore(files: files))
+        XCTAssertEqual(model.motionPage.message, "Your taught gestures could not be read. Their file is kept aside on this phone; teach them again.")
+        XCTAssertEqual(try files.read("Gestures/templates.unreadable-1.json"), garbage)
+        XCTAssertNil(try files.read("Gestures/templates.json"))
+        XCTAssertEqual(files.syncs, ["Gestures"], "the move is synced")
+        // Audit 5ac69fe3, N6: a second unreadable file goes to the next free name; the first is kept.
+        let other = Array("also not json".utf8)
+        try! files.writeDurably("Gestures/templates.json", other)
+        _ = GestureStore(files: files).load()
+        XCTAssertEqual(try files.read("Gestures/templates.unreadable-1.json"), garbage)
+        XCTAssertEqual(try files.read("Gestures/templates.unreadable-2.json"), other)
+        for failure in ["read", "rename", "sync"] {
+            let blocked = LiveMemoryFiles()
+            try! blocked.writeDurably("Gestures/templates.json", garbage)
+            switch failure {
+            case "read": blocked.failReads = true
+            case "rename": blocked.failRenames = true
+            default: blocked.failSyncs = true
+            }
+            let store = GestureStore(files: blocked)
+            let loaded = store.load()
+            XCTAssertFalse(loaded.canSave, failure)
+            if failure == "sync" {   // moved, not known to be durable: nothing is saved in this run
+                XCTAssertEqual(loaded.problem, "Your taught gestures could not be read. Their file was moved aside and kept; new ones are not saved until the app is opened again.")
+                XCTAssertEqual(try blocked.read("Gestures/templates.unreadable-1.json"), garbage)
+                continue
+            }
+            let model = LiveModel(make: { nil }, store: store)
+            XCTAssertNotNil(model.motionPage.message, failure)
+            blocked.failReads = false
+            model.forget("anything")   // a save attempt
+            XCTAssertEqual(try blocked.read("Gestures/templates.json"), garbage, "\(failure): not overwritten")
+            XCTAssertEqual(model.motionPage.message, "The gesture is not saved on this phone: it lasts until the app is closed.")
+        }
+    }
+
+    /// Both live screens are hidden unless the app is in front, as the dashboard's are; the app's phase reaches the
+    /// tested `phaseChanged(background:)`.
+    func testTheScreensAreHiddenInTheAppSwitcher() throws {
+        let ui = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/UI")
+        func source(_ name: String) throws -> String {
+            guard let text = try? String(contentsOf: ui.appendingPathComponent(name), encoding: .utf8) else { throw XCTSkip("\(name) is not readable here") }
+            return text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        }
+        let views = try source("LiveViews.swift")
+        XCTAssertEqual(views.components(separatedBy: "@Environment(\\.scenePhase) private var scenePhase").count - 1, 2)
+        XCTAssertEqual(views.components(separatedBy: ".padding(Theme.Space.page) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0) }").count - 1, 2,
+                       "each screen's whole content")
+        XCTAssertTrue(try source("OuraRingApp.swift").contains("screens.live.phaseChanged(background: phase == .background)"))
+    }
+
+    /// The session's line reaches the sync log as written: the scrubber keeps it whole, under "ble".
+    func testTheEvidenceLinePassesTheScrubber() {
+        var summary = LiveSummary(kind: .motion, end: .timeLimit)
+        summary.durationMs = 120_000
+        summary.rates = [50]
+        summary.acmFrames = 2999
+        summary.acmSamples = 5998
+        summary.offAcked = true
+        summary.restoreStatus = "00"
+        var heart = LiveSummary(kind: .heartRate, end: .noBeats)
+        heart.durationMs = 20_000
+        heart.startStatus = "00"
+        heart.beats = 23
+        heart.offAcked = false
+        heart.restoreStatus = "no reply"
+        for line in [summary.line(), heart.line(), LiveSummary(kind: .motion, end: .busy).line()] {
+            XCTAssertEqual(LogScrubber.scrub(line), line)
+        }
+        XCTAssertEqual(LogScrubber.category("ble"), "ble")
+    }
+}

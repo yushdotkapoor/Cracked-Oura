@@ -1,0 +1,320 @@
+// LIVE-1: the "Live heart rate" and "Motion" screens of the Ring tab's menu. Platform independent; LiveViews.swift draws
+// them. One live session at a time, foreground only: leaving the screen, the app going to the background and the Stop
+// button all stop it (`stop`), and RingCore's LiveSession ends it at its own time limit. Nothing of the stream is kept
+// beyond the screen: the beats and samples live in memory, the session's counts go to the sync log (LiveSummary.line).
+
+import Foundation
+import RingCore
+
+/// One live session of the paired ring (`AppServices.liveStream`); a test's fake.
+public protocol LiveStreaming: Sendable {
+    func run(_ kind: LiveKind, onEvent: @escaping @Sendable (LiveEvent) -> Void) async -> LiveSummary
+    func stop()
+}
+
+public final class LiveModel: @unchecked Sendable {
+    public struct HeartRatePage: Equatable, Sendable {
+        /// From the last few valid beats; nil before the first.
+        public var bpm: Int?
+        /// Moves on with every valid beat, for the pulse.
+        public var pulses = 0
+        public var message: String?
+        public var running = false
+    }
+
+    public struct GestureRow: Equatable, Sendable {
+        public var name: String
+        public var builtIn: Bool
+        /// The confidence of the last time it was seen ("built-in" has none).
+        public var lastConfidence: Double?
+        public var seen = 0
+    }
+
+    public struct MotionPage: Equatable, Sendable {
+        /// The last two seconds, in g.
+        public var trace: [Vec3] = []
+        public var gestures: [GestureRow] = []
+        /// The last gesture seen, and a count that moves on each time, for the flash.
+        public var flash: GestureDetection?
+        public var flashes = 0
+        /// "Wave like this: 1 of 3"
+        public var teaching: String?
+        public var message: String?
+        public var running = false
+    }
+
+    static let traceLength = 100
+    /// Beats averaged for the shown rate.
+    static let smoothing = 5
+
+    private let make: @Sendable () -> LiveStreaming?
+    private let store: GestureStore
+    private let onDetect: @Sendable () -> Void
+    private let lock = NSLock()
+    /// Taken before `lock`, never inside it: one save at a time, each of the templates as they are when it writes.
+    private let saveLock = NSLock()
+    private var canSave: Bool
+    private var current: LiveStreaming?
+    private var running: LiveKind?
+    private var heart = HeartRatePage()
+    private var motion = MotionPage()
+    private var recognizer: MotionRecognizer
+    private var recentBeats: [LiveBeat] = []
+    private var changed: @Sendable () -> Void = {}
+    private var framesSinceRedraw = 0
+
+    /// `make`: nil while no ring is paired. `onDetect`: the haptic.
+    public init(make: @escaping @Sendable () -> LiveStreaming?, store: GestureStore, onDetect: @escaping @Sendable () -> Void = {}) {
+        self.make = make
+        self.store = store
+        self.onDetect = onDetect
+        let loaded = store.load()
+        recognizer = MotionRecognizer(templates: loaded.templates)
+        canSave = loaded.canSave
+        motion.message = loaded.problem
+        motion.gestures = rows()
+    }
+
+    public func onChange(_ body: @escaping @Sendable () -> Void) { lock.withLock { changed = body } }
+    private func notify() { lock.withLock { changed }() }
+
+    public var heartRate: HeartRatePage { lock.withLock { heart } }
+    public var motionPage: MotionPage { lock.withLock { motion } }
+    public var isRunning: Bool { lock.withLock { running != nil } }
+
+    /// Starts a session of `kind` unless one runs. Returns once it has ended.
+    public func start(_ kind: LiveKind) async {
+        let session: LiveStreaming? = lock.withLock {
+            guard running == nil else { return nil }
+            guard let made = make() else {
+                setMessage(kind, "Pair a ring first.")
+                return nil
+            }
+            running = kind
+            current = made
+            recentBeats = []
+            switch kind {
+            case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
+            case .motion: (motion.running, motion.message, motion.trace) = (true, nil, [])
+            }
+            return made
+        }
+        notify()
+        guard let session else { return }
+        let summary = await session.run(kind) { [weak self] event in self?.handle(event) }
+        lock.withLock {
+            running = nil
+            current = nil
+            recentBeats = []
+            let text = Self.text(summary.end, kind)
+            // Nothing measured stays on the page once the session ended (the app switcher's snapshot too).
+            switch kind {
+            case .heartRate: (heart.running, heart.message, heart.bpm) = (false, text, nil)
+            case .motion:
+                (motion.running, motion.message, motion.trace) = (false, text, [])
+                if recognizer.teaching != nil {
+                    recognizer.cancelTeaching()
+                    motion.teaching = nil
+                }
+            }
+        }
+        notify()
+    }
+
+    /// The Stop button, leaving the screen, the app going to the background.
+    public func stop() {
+        lock.withLock { current }?.stop()
+    }
+
+    /// The scene's phase (OuraRingApp): the background stops the session (foreground only).
+    public func phaseChanged(background: Bool) {
+        if background { stop() }
+    }
+
+    /// The next three motions become the gesture `name`. Needs the Motion session running. A name a built-in or a
+    /// taught gesture has, in any case, is refused.
+    public func teach(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        lock.withLock {
+            let taken = (Gestures.builtIn + recognizer.templates.map(\.name)).contains { $0.lowercased() == trimmed.lowercased() }
+            if taken {
+                motion.message = "A gesture is already called “\(trimmed)”. Choose another name."
+                return
+            }
+            recognizer.teach(trimmed)
+            motion.teaching = Self.teachingText(trimmed, 0)
+        }
+        notify()
+    }
+
+    public func cancelTeaching() {
+        lock.withLock {
+            recognizer.cancelTeaching()
+            motion.teaching = nil
+        }
+        notify()
+    }
+
+    public func forget(_ name: String) {
+        lock.withLock {
+            recognizer.forget(name)
+            motion.gestures = rows()
+        }
+        save()
+        notify()
+    }
+
+    // MARK: Events
+
+    private func handle(_ event: LiveEvent) {
+        var redraw = false
+        var detected = false
+        var taught = false
+        lock.withLock {
+            switch event {
+            case .beatsStopped:
+                redraw = true
+                (heart.bpm, heart.message, recentBeats) = (nil, "No reading", [])
+            case .beat(let beat):
+                redraw = true
+                recentBeats = Array((recentBeats + [beat]).suffix(Self.smoothing))
+                let valid = recentBeats.filter(\.valid)
+                if beat.valid {
+                    heart.bpm = 60_000 * valid.count / valid.map(\.ibiMs).reduce(0, +)
+                    heart.pulses += 1
+                    heart.message = nil
+                } else {
+                    heart.message = valid.isEmpty && recentBeats.count >= Self.smoothing ? "No reading" : "Hold still…"
+                }
+            case .motion(let samples):
+                for sample in samples {
+                    motion.trace.append(Vec3(Double(sample.x), Double(sample.y), Double(sample.z)) / 1000)
+                    switch recognizer.add(sample) {
+                    case .detected(let found)?:
+                        motion.flash = found
+                        motion.flashes += 1
+                        if let i = motion.gestures.firstIndex(where: { $0.name == found.name }) {
+                            motion.gestures[i].seen += 1
+                            motion.gestures[i].lastConfidence = found.confidence
+                        }
+                        detected = true
+                    case .recorded(let count)?:
+                        motion.teaching = Self.teachingText(recognizer.teaching?.name ?? "", count)
+                        redraw = true
+                    case .taught?:
+                        motion.teaching = nil
+                        motion.gestures = rows()
+                        taught = true
+                        redraw = true
+                    case nil:
+                        break
+                    }
+                }
+                if motion.trace.count > Self.traceLength { motion.trace.removeFirst(motion.trace.count - Self.traceLength) }
+                framesSinceRedraw += 1
+                if framesSinceRedraw >= 3 {   // two samples a frame at 50 Hz: ~8 redraws a second
+                    framesSinceRedraw = 0
+                    redraw = true
+                }
+            }
+        }
+        if taught { save() }
+        if detected { onDetect() }
+        if redraw || detected { notify() }
+    }
+
+    /// Under the lock.
+    private func rows() -> [GestureRow] {
+        Gestures.builtIn.map { GestureRow(name: $0, builtIn: true) }
+            + recognizer.templates.map { GestureRow(name: $0.name, builtIn: false) }
+    }
+
+    /// Outside the lock (the write syncs to disk). A template that cannot be saved stays for this run; the screen says so.
+    private func save() {
+        let failed: Bool = saveLock.withLock {
+            let (templates, allowed) = lock.withLock { (recognizer.templates, canSave) }
+            guard allowed else { return true }
+            do {
+                try store.save(templates)
+                return false
+            } catch {
+                return true
+            }
+        }
+        guard failed else { return }
+        lock.withLock { motion.message = "The gesture is not saved on this phone: it lasts until the app is closed." }
+        notify()
+    }
+
+    /// Under the lock.
+    private func setMessage(_ kind: LiveKind, _ text: String) {
+        switch kind {
+        case .heartRate: heart.message = text
+        case .motion: motion.message = text
+        }
+    }
+
+    static func teachingText(_ name: String, _ count: Int) -> String {
+        "Do “\(name)”, then hold still: \(count) of \(Gestures.recordings)"
+    }
+
+    static let notAvailable = "Live heart rate isn't available from this ring."
+
+    static func text(_ end: LiveEnd, _ kind: LiveKind) -> String {
+        switch end {
+        case .stopped: return "Stopped."
+        case .timeLimit: return kind == .motion ? "Stopped after 2 minutes." : "Stopped after 5 minutes."
+        case .noBeats: return notAvailable
+        case .refused: return kind == .heartRate ? notAvailable : "The ring refused live motion."
+        case .sync: return "Stopped: a sync needed the ring."
+        case .wizard: return "Stopped: ring setup needed the ring."
+        case .linkLost: return "The link to the ring was lost."
+        case .busy: return "The ring is busy syncing. Try again in a minute."
+        case .noRing: return "Pair a ring first."
+        case .latched: return "Ring sync is stopped; the Ring tab says why."
+        case .connectFailed: return "The ring could not be reached. Keep it near the phone and try again."
+        case .authFailed: return "The ring did not accept this phone's key."
+        case .guardRefused: return "The app refused to send a command to the ring."
+        case .stateFailed: return "The app could not save its state, so nothing was started."
+        }
+    }
+}
+
+/// The paired ring's live session in the app: the ring's pending connect is cancelled once the session holds the
+/// ring's slot (a pending connect would keep the link busy), and the arming is re-checked after it. The session runs
+/// inside a background task (audit A, item 4), so that a stop on the way to the background still sends OFF and the
+/// restore before iOS suspends the app; begun before the session, as a begin at the stop could come after the suspend.
+/// Its expiry stops the session.
+struct RingLive: LiveStreaming {
+    let session: LiveSession
+    let serial: String
+    let services: AppServices
+
+    func run(_ kind: LiveKind, onEvent: @escaping @Sendable (LiveEvent) -> Void) async -> LiveSummary {
+        let links = services.links
+        let serial = serial
+        let session = session
+        let endRunTime = await services.parts.runTime { session.stop() }
+        let summary = await session.run(kind, prepare: { links.cancel(serial: serial) }, onEvent: onEvent)
+        await endRunTime()
+        services.coordinator.recheckArming()
+        return summary
+    }
+
+    func stop() { session.stop() }
+}
+
+extension AppServices {
+    /// LIVE-1: a live session of the paired ring (the first by serial), on its one transport; nil while none is paired.
+    public func liveStream() -> LiveStreaming? {
+        guard let serial = (try? state.read())?.rings.keys.sorted().first,
+              let peripheralId = (try? state.read())?.rings[serial]?.peripheralId else { return nil }
+        let p = parts
+        let deps = DrainDependencies(
+            transport: links.transport(serial: serial, peripheralId: peripheralId), cipher: p.cipher, digest: p.digest,
+            clock: p.clock, zone: p.zone, ids: p.ids, state: state, keys: p.keychain, sink: uploader, notifier: p.notifier,
+            log: p.log, appInfo: p.appInfo, gate: gate)
+        return RingLive(session: LiveSession(serial: serial, deps: deps), serial: serial, services: self)
+    }
+}

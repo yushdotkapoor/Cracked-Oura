@@ -107,7 +107,9 @@ public final class StateStore: @unchecked Sendable {
     ///   nothing is rebased, as when that rejection completes;
     /// - an `.orb` file with no entry gets one (the serial from its header, `fetched_at_ms` = now,
     ///   `own_clock_records` 0, `tz_at_ms` empty) and is uploaded; a file whose header or name cannot be read
-    ///   is moved to `Outbox/rejected/`.
+    ///   is moved to `Outbox/rejected/`;
+    /// - LIVE-1 (audit A): a ring whose `live_cleanup` is set (a live session the app could not end) is due now, so its
+    ///   next drain, which runs the cleanup first, is armed at this launch. Once per launch: no retry loop.
     @discardableResult
     public func recoverAtLaunch(nowMs: UInt64) throws -> AppState {
         try lock.withLock {
@@ -157,6 +159,9 @@ public final class StateStore: @unchecked Sendable {
                 try files.syncDirectory(rejectedDirectory)
                 try files.syncDirectory(outboxDirectory)
             }
+            for (serial, ring) in state.rings where ring.liveCleanup != nil && ring.nextAttemptMs > nowMs {
+                state.rings[serial]?.nextAttemptMs = nowMs
+            }
             if state != before { try commit(state, before: before) }
             return state
         }
@@ -170,13 +175,15 @@ public final class StateStore: @unchecked Sendable {
     /// backwards (m-D8), and counts as come. No answer sets more: back-off and showBug (507 included) end at
     /// 6 hours, a Retry-After is clamped to 1 hour (testEveryWaitAnAnswerSetsIsWithinTheBound).
     public func uploadable(nowMs: UInt64) throws -> [OutboxEntry] {
-        try lock.withLock {
-            let state = try load()
-            guard state.uploadPause == nil else { return [] }
-            return state.outbox.filter { entry in
-                if let ring = state.rings[entry.serial], ring.registrationPending { return false }
-                return entry.nextTryMs <= nowMs || entry.nextTryMs - nowMs > Self.uploadBackoffLastMs
-            }
+        try lock.withLock { Self.uploadable(try load(), nowMs: nowMs) }
+    }
+
+    /// `uploadable(nowMs:)` of a state already read (the Today strip's count).
+    public static func uploadable(_ state: AppState, nowMs: UInt64) -> [OutboxEntry] {
+        guard state.uploadPause == nil else { return [] }
+        return state.outbox.filter { entry in
+            if let ring = state.rings[entry.serial], ring.registrationPending { return false }
+            return entry.nextTryMs <= nowMs || entry.nextTryMs - nowMs > uploadBackoffLastMs
         }
     }
 
