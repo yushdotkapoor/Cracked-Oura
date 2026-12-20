@@ -1302,10 +1302,10 @@ def test_the_statistic_index_is_the_constant(monkeypatch):
 
 
 def test_the_ring_acm_values_are_set_from_the_owners_data():
-    """Fails while the three constants are the provisional placeholders: WP-C must not land before they are set."""
+    """Fails if the three constants go back to the values they held before the owner's statement 6."""
     assert derive_mod.RING_ACM_CALIBRATION in ("overlap-kappa", "quantile-match")
     assert derive_mod.RING_ACM_STAT in range(6)   # 0 may be the real choice, so only the range is checked
-    assert derive_mod.RING_ACM_T != 1.0           # the placeholder: a measured threshold is not exactly 1.0
+    assert derive_mod.RING_ACM_T != 1.0           # statement 6 option B gave 4.4684, never exactly 1.0
 
 
 # The rows of mixed_samples() (0x47 only, no 0x72), sleep_algorithm_version left out, as derived at ff826df (before

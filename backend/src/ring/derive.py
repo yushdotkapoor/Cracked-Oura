@@ -151,9 +151,11 @@ MOVEMENT_LOW_MAX_S = 5
 MOVEMENT_MID_MAX_S = 15
 
 # --- 0x72 in the empty slots (WP-C). The three values come from the owner's own_scores_count statement 6. ---
-RING_ACM_STAT = 0                         # PROVISIONAL: which of SleepAcm.values (0-5)
-RING_ACM_T = 1.0                          # PROVISIONAL: values[RING_ACM_STAT] > this is moving
-RING_ACM_CALIBRATION = "provisional"      # "overlap-kappa" or "quantile-match" once set; a test fails until then
+# Source of all three: owner's statement 6, option B: Oura-era moving share 0.110 → v1's in-night 0.89 quantile;
+# option A failed (best kappa 0.343 < 0.4).
+RING_ACM_STAT = 1                         # v1 of SleepAcm.values: it drops most in a night against outside
+RING_ACM_T = 4.4684                       # values[RING_ACM_STAT] > this is moving
+RING_ACM_CALIBRATION = "quantile-match"   # option B of statement 6
 RING_ACM_MOVING_S = MOVEMENT_LOW_MAX_S    # the top of item 2: >= 20 s per epoch is 4 of 10 slots moving
 
 # --- Our sleep/wake estimate ---
