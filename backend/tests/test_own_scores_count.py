@@ -442,6 +442,7 @@ def _decoded_ring(overlap: int, extra: list = (), invert: bool = False) -> list:
     assert [s[2] for s in ring.sessions()] == [NIGHT_MS // 1000] * 2
     lines = own_scores_count.run(Path(own_scores_count.paths.get_user_data_dir()) / "oura_database.db")
     at = lines.index("tag\tlength\trecords")
+    lines = _without7(lines)   # statement 7 has its own tests
     tables = [[tuple(line.split("\t")) for line in block.split("\n")]
               for block in "\n".join(lines[at:]).strip("\n").split("\n\n")]
     out = "\n".join(lines[at:])
@@ -608,3 +609,163 @@ def test_kappa_and_quantile():
     assert own_scores_count._quantile([], 0.5) is None
     assert own_scores_count._quantile([4, 1, 3, 2], 0.5) == 2.5
     assert own_scores_count._quantile([1, 2, 3], 1.0) == 3
+
+
+# --- Statement 7: the sleep-stage input check (the sleep-stage design, S0) ---
+
+NIGHT7_MS = 340 * 60_000          # 5 h 40 min: a 5 h 10 min window after the first 30 min, 62 HR bins
+
+
+def _stage_ring(nights: int, beats: bool = True, acm: bool = True, nap: bool = False, gap_min: int = 0) -> Path:
+    """
+    `nights` long nights from 04:00 UTC on consecutive days through the real pipeline, and the database path.
+    Each night: a 0x60 record every 6 s (six beats at 60 + 4 sin(2 pi t / 90 min) bpm, +-10 ms alternating), except
+    a gap of `gap_min` x k minutes on night k; 0x47 every 30 s in the first 40 min; 0x72 every 30 s after them, v1 =
+    0.05 + (slot % 40) / 100 (no ties). `nap`: a 2-hour nap after night 0 with the same 0x60.
+    """
+    import math
+
+    origin = ms(2025, 12, 1)
+    ring = Ring(origin, tz="America/New_York")
+    starts = [ms(2025, 12, 3 + k, 4) for k in range(nights)]
+    records = anchors_every(origin, ms(2025, 12, 3), ms(2025, 12, 3 + nights, 12), step_ms=HOUR)
+    windows = [(s, s + NIGHT7_MS) for s in starts] + ([(starts[0] + 8 * HOUR, starts[0] + 10 * HOUR)] if nap else [])
+    for k, (s, e) in enumerate(windows):
+        records.append(bedtime(origin, e + 60_000, s, e))
+        if beats:
+            for i in range((e - s) // 6000):
+                if 60 * 60_000 <= i * 6000 < (60 + gap_min * k) * 60_000:
+                    continue
+                hr = 60 + 4 * math.sin(2 * math.pi * i * 6000 / (90 * 60_000))
+                base = round(60_000 / hr)
+                body = layouts.encode_ibi_amplitude([(base + (10 if j % 2 else -10), 8) for j in range(6)])
+                records.append(wrec(s + i * 6000 + 500 - origin, 0x60, body))
+        for slot in range((e - s) // 30_000):
+            if slot < 80:
+                records.append(wrec(s + slot * 30_000 + 2000 - origin, 0x47, layouts.encode_motion(0)))
+            elif acm:
+                v1 = 0.05 + (slot % 40) / 100
+                records.append(wrec(s + slot * 30_000 + 1000 - origin, 0x72,
+                                    layouts.encode_sleep_acm([0.2, v1, 0.2, 0.0, 0.0, 0.0])))
+    records.sort(key=lambda r: r.ring_ms)
+    for n, at in enumerate(range(0, len(records), 8000)):   # wire.MAX_RECORDS per batch
+        ring.upload(records[at:at + 8000], received_ms=ms(2025, 12, 3 + nights, 13) + n * 1000)
+    ring.run()
+    return Path(own_scores_count.paths.get_user_data_dir()) / "oura_database.db"
+
+
+def _block7(lines: list) -> list:
+    at = next(i for i, line in enumerate(lines) if line.startswith("statement7"))
+    return lines[at:]
+
+
+def _without7(lines: list) -> list:
+    """Statements 1-6: every line before statement 7's block."""
+    return lines[:next(i for i, line in enumerate(lines) if line.startswith("statement7"))]
+
+
+EMPTY7 = ["statement7\tnights_in_scope\texcluded_short\texcluded_coverage", "metric\tp10\tp50\tp90",
+          "kept_beat_share\t-\t-\t-", "epoch_coverage\t-\t-\t-", "v1_clamp_block\t-\t-\t-",
+          "only_0x47_epochs\t-\t-\t-", "cycle_in_band\t0\t0\t-", "verdict\tFAIL\tnights,kept,coverage",
+          "motion\tDROP", ""]
+
+
+def _empty7(counts: str) -> list:
+    return EMPTY7[:1] + [f"statement7\t{counts}"] + EMPTY7[1:]
+
+
+def test_statement_7_exact_output(pipeline_env):  # noqa: F811
+    # Ten nights with a gap of 3k minutes in night k's beats (kept share and coverage fall with k), and a nap after
+    # night 0 that is counted nowhere. only_0x47_epochs: 20 of the window's 620 epochs (the 0x47-only first 40 min
+    # less the 30 min before the window) over all 620 window epochs = 0.0323. v1 has no ties: clamp block 0.75.
+    assert _block7(own_scores_count.run(_stage_ring(10, nap=True, gap_min=3))) == [
+        "statement7\tnights_in_scope\texcluded_short\texcluded_coverage",
+        "statement7\t10\t0\t0",
+        "metric\tp10\tp50\tp90",
+        "kept_beat_share\t0.9190\t0.9556\t0.9933",
+        "epoch_coverage\t0.9345\t0.9694\t1.0000",
+        "v1_clamp_block\t0.7500\t0.7500\t0.7500",
+        "only_0x47_epochs\t0.0323\t0.0323\t0.0323",
+        "cycle_in_band\t10\t10\t1.0000",
+        "verdict\tPASS\tnone",
+        "motion\tKEEP",
+        "",
+    ]
+
+
+def test_statement_7_counts_a_nap_nowhere(pipeline_env):  # noqa: F811
+    # The 2-hour nap would be excluded_short if it were counted.
+    assert _block7(own_scores_count.run(_stage_ring(1, nap=True)))[1] == "statement7\t1\t0\t0"
+
+
+def test_statement_7_without_0x72_drops_motion(pipeline_env):  # noqa: F811
+    block = _block7(own_scores_count.run(_stage_ring(5, acm=False)))
+    assert block[1] == "statement7\t5\t0\t0"
+    assert re.fullmatch(r"kept_beat_share(\t[0-9]\.[0-9]{4}){3}", block[3]) and block[5] == "v1_clamp_block\t-\t-\t-"
+    assert block[9] == "motion\tDROP"
+
+
+def test_statement_7_under_5_nights_prints_no_quantile(pipeline_env):  # noqa: F811
+    # cycle_in_band is a count of nights, not a quantile: it still prints.
+    expected = _empty7("4\t0\t0")
+    expected[expected.index("cycle_in_band\t0\t0\t-")] = "cycle_in_band\t4\t4\t1.0000"
+    assert _block7(own_scores_count.run(_stage_ring(4))) == expected
+
+
+def test_statement_7_cycle_in_band_never_moves_the_verdict(pipeline_env, monkeypatch):  # noqa: F811
+    from backend.src.ring import stage_features
+
+    db = _stage_ring(10)
+    blocks = []
+    for period in (90.0, 300.0, None):
+        monkeypatch.setattr(stage_features, "cycle_peak_minutes", lambda bins, p=period: p)
+        blocks.append(_block7(own_scores_count.run(db)))
+    assert [b[7] for b in blocks] == ["cycle_in_band\t10\t10\t1.0000", "cycle_in_band\t0\t10\t0.0000",
+                                      "cycle_in_band\t0\t10\t0.0000"]
+    assert {b[8] for b in blocks} == {"verdict\tPASS\tnone"}
+    assert [b[:7] + b[8:] for b in blocks[1:]] == [blocks[0][:7] + blocks[0][8:]] * 2
+
+
+def _empty_db(tmp_path) -> Path:
+    db = tmp_path / "oura_database.db"
+    engine = create_engine(f"sqlite:///{db}")
+    Base.metadata.create_all(engine)
+    engine.dispose()
+    return db
+
+
+def test_statement_7_on_an_empty_database(tmp_path, monkeypatch):
+    db = _empty_db(tmp_path)
+    lines = own_scores_count.run(db)
+    assert _block7(lines) == _empty7("0\t0\t0")
+    monkeypatch.setattr(own_scores_count, "statement7_lines", lambda conn: [])
+    assert own_scores_count.run(db) == _without7(lines) + [""]
+
+
+def test_statement_7_without_0x60_leaves_statements_1_to_6(pipeline_env, monkeypatch):  # noqa: F811
+    db = _stage_ring(3, beats=False)
+    lines = own_scores_count.run(db)
+    assert _block7(lines) == _empty7("0\t0\t3")   # no HR bin is defined: excluded_coverage
+    monkeypatch.setattr(own_scores_count, "statement7_lines", lambda conn: [])
+    assert own_scores_count.run(db) == _without7(lines) + [""]
+
+
+@pytest.mark.parametrize("fault, error", [
+    (lambda conn: (_ for _ in ()).throw(RuntimeError("2025-12-06 PLANTED")), "RuntimeError"),
+    (lambda conn: [("statement7", "1"), ("kept_beat_share", "2025-12-06", "-", "-")], "ValueError"),
+    (lambda conn: [("metric", "0.91904")], "ValueError"),   # a value with more than 4 decimals
+])
+def test_a_statement_7_fault_is_one_line_and_statements_1_to_6_still_print(planted, monkeypatch, capsys, fault,
+                                                                           error):
+    from backend.src import paths
+
+    db = planted / "oura_database.db"
+    good = own_scores_count.run(db)
+    monkeypatch.setattr(own_scores_count, "statement7_lines", fault)
+    assert own_scores_count.run(db) == _without7(good) + [f"statement7\terror\t{error}", ""]
+    monkeypatch.setattr(paths, "READ_ONLY", paths.READ_ONLY)
+    monkeypatch.setattr(paths, "get_user_data_dir", lambda: planted)
+    assert own_scores_count.main() == 0
+    out = capsys.readouterr().out
+    assert out == "\n".join(_without7(good) + [f"statement7\terror\t{error}", ""]) + "\n"
+    assert "PLANTED" not in out and "2025-12-06 " not in out   # the exception's text never prints

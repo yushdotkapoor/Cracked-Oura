@@ -28,6 +28,13 @@ and always the in-night value T of each statistic whose upper share matches the 
 (score_agreement V3's moving_share, median over the last 60 Oura nights) with the same kappa at that T. Then one row
 per long ring night, numbered 1..N by start and not dated, and a PASS/FAIL line per criterion. No body, time,
 serial or date is printed.
+
+Statement 7 (the sleep-stage design, S0) checks the ring's night inputs for staging: per long ring night, the window
+from 30 min after the session start to its end, its 5-min HR bins from kept 0x60 beats, the kept-beat share, the
+30-s epoch coverage, the 0x72 v1 clamp block, the share of 0x47-only epochs and the HR cycle period. It prints
+counts, p10/p50/p90 over the nights in scope ("-" under 5 nights), a verdict and a motion line, never a night's own
+value. It runs in its own try: any exception there becomes the one line "statement7, error, <class>" and
+statements 1-6 still print.
 """
 
 from __future__ import annotations
@@ -42,7 +49,7 @@ from pathlib import Path
 
 from backend.src import paths
 from backend.src.devtools.score_agreement import guarded, main_nights
-from backend.src.ring import db, layouts, pipeline
+from backend.src.ring import db, derive, layouts, pipeline, stage_features
 
 SQL_PATH = Path(__file__).with_name("own_scores_count.sql")
 _COUNT = re.compile(r"[0-9]+")
@@ -340,6 +347,107 @@ def decoded_tables(conn: sqlite3.Connection) -> list[list[tuple]]:
     return tables
 
 
+S7_SKIP_MS = 30 * 60_000          # the window starts 30 min after the session start (S2 fits the real onset)
+S7_MIN_BINS = 60                  # a window under 5 h is excluded_short
+S7_BINS_DEFINED = 0.8             # ... and one with under 80 % of its HR bins defined excluded_coverage
+S7_NIGHTS_MIN, S7_KEPT_MIN, S7_COVERAGE_MIN = 10, 0.70, 0.80   # the S0 stop bars (verdict)
+S7_MOTION_MAX = 0.80              # motion KEEP when v1_clamp_block p50 <= this
+S7_CLAMP_Q = 0.75
+S7_CYCLE_BAND = (70, 120)         # minutes; report-only, never in the verdict
+S7_QUANTILE_NIGHTS = 5            # fewer nights in scope print "-" for p10/p50/p90
+_S7_TAGS = (layouts.TAG_IBI_AMPLITUDE, layouts.TAG_SLEEP_ACM, layouts.TAG_MOTION)
+_S7_LABELS = frozenset({
+    "statement7", "nights_in_scope", "excluded_short", "excluded_coverage", "metric", "p10", "p50", "p90",
+    "kept_beat_share", "epoch_coverage", "v1_clamp_block", "only_0x47_epochs", "cycle_in_band", "verdict", "PASS",
+    "FAIL", "motion", "KEEP", "DROP",
+})
+_S7_CELL = re.compile(r"[0-9]+|[0-9]+\.[0-9]{4}|-|none|(?:nights|kept|coverage)(?:,(?:nights|kept|coverage))*")
+
+
+def _cell7_ok(cell: str) -> bool:
+    return cell in _S7_LABELS or bool(_S7_CELL.fullmatch(cell))
+
+
+def _f4(value) -> str:
+    return "-" if value is None or value != value else f"{value:.4f}"
+
+
+def _q3(values: list) -> tuple:
+    """p10, p50, p90 of the defined values, or three None under S7_QUANTILE_NIGHTS values."""
+    values = [v for v in values if v is not None]
+    return tuple(_quantile(values, q) if len(values) >= S7_QUANTILE_NIGHTS else None for q in (0.1, 0.5, 0.9))
+
+
+def statement7_lines(conn: sqlite3.Connection) -> list[tuple[str, ...]]:
+    """Statement 7's rows (module docstring)."""
+    # Dates the records again (statement 6 did too): about twice the dating time, accepted for a one-off run.
+    dated = _dated(conn, _S7_TAGS)
+    samples: dict = {}
+    for record_id, tag, body in conn.execute(
+            f"SELECT id, tag, body FROM ring_record WHERE tag IN ({', '.join('?' * len(_S7_TAGS))})", _S7_TAGS):
+        if record_id not in dated:
+            continue
+        try:
+            decoded = layouts.decode_record(tag, body)
+        except layouts.LayoutError:
+            continue
+        ring_id, unix_ms, _ = dated[record_id]
+        samples.setdefault(ring_id, []).append(derive.Sample(unix_ms, record_id, decoded))
+    beats = {ring: stage_features.kept_beats(sorted(rows, key=lambda r: (r.unix_ms, r.record_id)))
+             for ring, rows in samples.items()}
+
+    short = poor = 0
+    metrics: dict = {"kept_beat_share": [], "epoch_coverage": [], "v1_clamp_block": [], "only_0x47_epochs": []}
+    cycles = []
+    for ring_id, session_id, time_in_bed in conn.execute(
+            "SELECT d.id, s.id, s.time_in_bed FROM sleep_session AS s "
+            "JOIN ring_device AS d ON substr(s.id, 1, length(d.serial) + 6) = 'ring-' || d.serial || '-' "
+            "WHERE s.sleep_algorithm_version LIKE 'ring-motion-%' AND s.type = 'long_sleep' "
+            "AND s.time_in_bed IS NOT NULL ORDER BY s.id").fetchall():
+        start_ms = int(session_id.rsplit("-", 1)[1]) * 1000   # derive's id: ring-<serial>-<start_ms // 1000>
+        end_ms = start_ms + int(time_in_bed) * 1000
+        window = start_ms + S7_SKIP_MS
+        kept = beats.get(ring_id, [])
+        bins = stage_features.hr_bins(kept, window, end_ms)
+        if len(bins) < S7_MIN_BINS:
+            short += 1
+            continue
+        if sum(v is not None for v in bins) < S7_BINS_DEFINED * len(bins):
+            poor += 1
+            continue
+        epochs = (end_ms - window) // stage_features.EPOCH_MS
+        v1: dict = {}
+        has_0x47 = set()
+        for sample in samples.get(ring_id, []):
+            epoch = (sample.unix_ms - window) // stage_features.EPOCH_MS
+            if not 0 <= epoch < epochs:
+                continue
+            if isinstance(sample.decoded, layouts.SleepAcm):   # two in one epoch: the larger v1
+                v1[epoch] = max(v1.get(epoch, sample.decoded.values[1]), sample.decoded.values[1])
+            elif isinstance(sample.decoded, layouts.Motion):
+                has_0x47.add(epoch)
+        metrics["kept_beat_share"].append(stage_features.kept_share(kept, bins, window))
+        metrics["epoch_coverage"].append(stage_features.epoch_coverage(kept, window, end_ms))
+        metrics["v1_clamp_block"].append(stage_features.clamp_block(list(v1.values()), S7_CLAMP_Q))
+        metrics["only_0x47_epochs"].append(len(has_0x47 - v1.keys()) / epochs)   # denominator: every window epoch
+        cycles.append(stage_features.cycle_peak_minutes(bins))
+
+    n = len(cycles)
+    q = {name: _q3(values) for name, values in metrics.items()}
+    fails = [name for name, ok in (("nights", n >= S7_NIGHTS_MIN),
+                                   ("kept", (q["kept_beat_share"][1] or 0) >= S7_KEPT_MIN),
+                                   ("coverage", (q["epoch_coverage"][1] or 0) >= S7_COVERAGE_MIN)) if not ok]
+    in_band = sum(c is not None and S7_CYCLE_BAND[0] <= c <= S7_CYCLE_BAND[1] for c in cycles)
+    clamp = q["v1_clamp_block"][1]
+    return [("statement7", "nights_in_scope", "excluded_short", "excluded_coverage"),
+            ("statement7", str(n), str(short), str(poor)),
+            ("metric", "p10", "p50", "p90"),
+            *((name, *(_f4(v) for v in values)) for name, values in q.items()),
+            ("cycle_in_band", str(in_band), str(n), _f4(in_band / n if n else None)),
+            ("verdict", "FAIL" if fails else "PASS", ",".join(fails) or "none"),
+            ("motion", "KEEP" if clamp is not None and clamp <= S7_MOTION_MAX else "DROP")]
+
+
 def run(db_path: Path) -> list[str]:
     conn = connect(db_path)
     try:
@@ -361,6 +469,15 @@ def run(db_path: Path) -> list[str]:
                     raise ValueError  # no cell text in the message
                 lines.append("\t".join(row))
             lines.append("")
+        try:   # a statement-7 fault must never lose statements 1-6: it becomes one line
+            block = []
+            for row in statement7_lines(conn):
+                if not all(_cell7_ok(cell) for cell in row):
+                    raise ValueError  # no cell text in the message
+                block.append("\t".join(row))
+        except Exception as exc:
+            block = [f"statement7\terror\t{type(exc).__name__}"]
+        lines += block + [""]
         return lines
     finally:
         conn.close()
