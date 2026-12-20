@@ -122,7 +122,7 @@ final class CodecAllowlistTests: XCTestCase {
         func values(like command: Command) -> [Command] {
             switch command {
             case .firmware, .serial, .hardwareId, .battery, .nonce, .flush, .daytimeHeartRateAuto, .setBundlingOn,
-                 .liveMotionStart, .liveOff, .liveHeartRateStart:
+                 .liveMotionStart, .liveOff, .liveHeartRateStart, .liveHeartRateSubscribe, .liveHeartRateUnsubscribe:
                 return [command]
             case .featureStatus: return bytes.map { .featureStatus(feature: $0) }
             case .capabilities: return bytes.map { .capabilities(page: $0) }
@@ -134,7 +134,7 @@ final class CodecAllowlistTests: XCTestCase {
             }
         }
         let one: [Command] = [.firmware, .serial, .hardwareId, .battery, .nonce, .flush, .daytimeHeartRateAuto, .setBundlingOn,
-                              .liveMotionStart, .liveOff, .liveHeartRateStart, .featureStatus(feature: 0), .capabilities(page: 0), .authenticate(block: []), .installKey([]),
+                              .liveMotionStart, .liveOff, .liveHeartRateStart, .liveHeartRateSubscribe, .liveHeartRateUnsubscribe, .featureStatus(feature: 0), .capabilities(page: 0), .authenticate(block: []), .installKey([]),
                               .setClock(unixSeconds: 0, tzByte: 0), .fetch(startMs: 0)]
         let every = one.flatMap(values(like:))
         let always = ["0803000000", "1803080010", "1803180010", "0c00", "2f012b", "2f03220201", "280100", "2f022005",
@@ -154,12 +154,12 @@ final class CodecAllowlistTests: XCTestCase {
     }
 
     /// LIVE-1: the only frames the live session added, in its own context only.
-    static let liveFrames = ["060720000000010000", "060400000000", "2f03220203"]
+    static let liveFrames = ["060720000000010000", "060400000000", "2f03220203", "2f03260202", "2f03260200"]
     static let live = SendContext(inPairing: false, wizard: nil, live: true)
 
-    /// LIVE-1: the unconditional table is the one before LIVE-1, unchanged; the live table holds exactly the three
+    /// LIVE-1, LIVE-2: the unconditional table is the one before LIVE-1, unchanged; the live table holds exactly the five
     /// frames, allowed in a live session's context and refused in a sync and in the wizard (audit A, nit 9).
-    func testLiveAddedExactlyThreeFrames() {
+    func testLiveAddedExactlyFiveFrames() {
         let before = ["0803000000", "1803080010", "1803180010", "0c00", "2f012b", "2f03220201", "280100", "2f022005",
                       "2f022002", "2f020100", "2f020101"]
         XCTAssertEqual(Allowlist.unconditional.map(hexString), before)
@@ -176,6 +176,23 @@ final class CodecAllowlistTests: XCTestCase {
         XCTAssertEqual(Command.liveMotionStart.encoded(), hex("060720000000010000"))
         XCTAssertEqual(Command.liveOff.encoded(), hex("060400000000"))
         XCTAssertEqual(Command.liveHeartRateStart.encoded(), hex("2f03220203"))
+        XCTAssertEqual(Command.liveHeartRateSubscribe.encoded(), hex("2f03260202"))
+        XCTAssertEqual(Command.liveHeartRateUnsubscribe.encoded(), hex("2f03260200"))
+        // LIVE-2: no other `2f 03 26 ..` passes anywhere (open_oura also calls 2f 03 26 a generic parameter write), nor
+        // another length.
+        var acked2 = Self.readyWizard()
+        acked2.installState = .acked
+        for a in 0 ... 255 {
+            for b in 0 ... 255 where !(a == 0x02 && (b == 0x02 || b == 0x00)) {
+                let frame: [UInt8] = [0x2f, 0x03, 0x26, UInt8(a), UInt8(b)]
+                for context in [Self.sync, Self.pairing(), Self.pairing(acked2), Self.live] where allowed(frame, context) {
+                    XCTFail("\(hexString(frame)) passed")
+                }
+            }
+        }
+        for near in ["2f032602", "2f0326020200", "2f0426020200", "2f02260202", "2f03270202"] {
+            for context in [Self.sync, Self.pairing(), Self.live] { assertRefused(hex(near), context) }
+        }
         // Near misses: another mask (ON_DEMAND 0x200, TWO_HERTZ 0x400, ACM with them), another duration, another
         // delay, another mode, a shorter OFF; and nothing with tag 0x03 (RData).
         for near in ["060700020000010000", "060700040000010000", "060720020000010000", "060720000000020000",

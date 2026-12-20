@@ -44,6 +44,8 @@ private let restore: [UInt8] = [0x2f, 0x03, 0x22, 0x02, 0x01]
 private let off: [UInt8] = [0x06, 0x04, 0x00, 0x00, 0x00, 0x00]
 private let acmStart: [UInt8] = [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]
 private let hrStart: [UInt8] = [0x2f, 0x03, 0x22, 0x02, 0x03]
+private let subscribe: [UInt8] = [0x2f, 0x03, 0x26, 0x02, 0x02]
+private let unsubscribe: [UInt8] = [0x2f, 0x03, 0x26, 0x02, 0x00]
 
 final class LiveParseTests: XCTestCase {
     func testTheAccelerometerVectorSynthetic() {
@@ -100,13 +102,81 @@ final class LiveParseTests: XCTestCase {
         XCTAssertEqual(summary.line(), "live motion: 120 s, ended: stopped; rate byte 50, 8 frames, 8 samples, 3 seq jumps; "
                        + "off acked, restore status 00")
         var heart = LiveSummary(kind: .heartRate, end: .busy)
-        XCTAssertEqual(heart.line(), "live heart rate: 0 s, ended: a sync or ring setup held the ring; start status none, valid share none")
+        XCTAssertEqual(heart.line(), "live heart rate: 0 s, ended: a sync or ring setup held the ring; start status none, valid share none"
+                       + ", subscription status none, tags none, 2f28 ring 5 valid share none, beats from none")
         heart.count(LiveBeat(ibiMs: 857, valid: true))
         heart.count(LiveBeat(ibiMs: 857, valid: false))
         XCTAssertEqual([heart.beats, heart.validBeats], [2, 1])
         heart.count(LiveBeat(ibiMs: 857, valid: false))
-        XCTAssertTrue(heart.line().hasSuffix("valid share 0.3"), "1 of 3, one decimal, no counts: \(heart.line())")
-        XCTAssertFalse(heart.line().contains(" of ") || heart.line().contains("beats"), "no counts: \(heart.line())")
+        XCTAssertTrue(heart.line().contains("valid share 0.3,"), "1 of 3, one decimal, no counts: \(heart.line())")
+        XCTAssertEqual(heart.line(), "live heart rate: 0 s, ended: a sync or ring setup held the ring; start status none, valid share 0.3"
+                       + ", subscription status none, tags none, 2f28 ring 5 valid share none, beats from none", "no counts")
+    }
+}
+
+/// LIVE-2: Ring 5's frames, read frame by frame.
+final class LiveRing5ParseTests: XCTestCase {
+    func testPushedBeatsDecodeAsTheBackend() {
+        // ibi 857 = 107 << 3 | 1; quality 1: b1 = 1 | 1 << 3.
+        XCTAssertEqual(LiveParse.pushedBeats([1, 2, 3, 4, 107, 0x09]), [LiveBeat(ibiMs: 857, valid: true)])
+        XCTAssertEqual(LiveParse.pushedBeats([1, 2, 3, 4, 107, 0x01]), [LiveBeat(ibiMs: 857, valid: false)], "quality 0")
+        XCTAssertEqual(LiveParse.pushedBeats([1, 2, 3, 4, 107, 0x11]), [LiveBeat(ibiMs: 857, valid: false)], "quality 2")
+        XCTAssertEqual(LiveParse.pushedBeats([0, 0, 0, 0, 37, 0x0c, 250, 0x08, 255, 0xff]),
+                       [LiveBeat(ibiMs: 300, valid: true), LiveBeat(ibiMs: 2000, valid: true), LiveBeat(ibiMs: 2047, valid: false)],
+                       "300 and 2000 ms in, 2047 out; the flag bits above quality ignored")
+        XCTAssertEqual(LiveParse.pushedBeats([0, 0, 0, 0, 37, 0x0b]), [LiveBeat(ibiMs: 299, valid: false)], "299 ms, quality 1: out")
+        XCTAssertEqual(LiveParse.pushedBeats([0, 0, 0, 0, 107, 0x09, 7]).count, 1, "an odd last byte is ignored, as the backend")
+        XCTAssertEqual(LiveParse.pushedBeats([0, 0, 0, 0, 107]), [], "a body under two bytes")
+        XCTAssertEqual(LiveParse.pushedBeats([0, 0, 0]), [])
+    }
+
+    func testANotificationIsReadFrameByFrame() {
+        let packed: [UInt8] = [0x2f, 0x03, 0x23, 0x02, 0x00] + [0x2f, 0x08, 0x28, 0x02, 0x00, 0x02, 0x00, 0x00, 0x59, 0x13]
+            + [0x80, 0x06, 1, 2, 3, 4, 107, 0x09] + [0x2f, 0x05]
+        let (frames, partial) = LiveParse.frames(packed)
+        XCTAssertEqual(frames.map(\.tag), [0x2f, 0x2f, 0x80])
+        XCTAssertTrue(partial, "the cut-short last frame is reported, the whole ones kept")
+        XCTAssertEqual(LiveParse.beat(frames[1]), LiveBeat(ibiMs: 857, valid: true))
+        XCTAssertNil(LiveParse.beat(frames[0]))
+        XCTAssertFalse(LiveParse.frames(packed.dropLast(2).map { $0 }).partial)
+        XCTAssertEqual(LiveParse.frames([]).frames, [])
+        XCTAssertTrue(LiveParse.frames([0x2f]).partial)
+        // The 2f28 word read as a Ring 5 beat: 0x59 0x13 -> ibi (0x59 << 3) | 3 = 715, quality (0x13 >> 3) & 3 = 2: not valid.
+        XCTAssertFalse(LiveParse.ring5Plausible(frames[1]))
+        XCTAssertTrue(LiveParse.ring5Plausible(Frame(tag: 0x2f, payload: [0x28, 0x02, 0, 2, 0, 0, 107, 0x09])))
+    }
+
+    /// The 0x80 decoding against the backend's own (backend/src/ring/layouts.py `_decode_beats`, derive.py
+    /// `_plausible_beat`) for every two-byte beat. Needs the backend's Python, as CodecWireCrossCheckTests.
+    func testPushedBeatsMatchTheBackendForEveryPair() throws {
+        guard let python = CodecWireCrossCheckTests.python() else {
+            throw XCTSkip("set RINGCORE_PYTHON to the backend's Python to run the cross-check")
+        }
+        let body = (0 ..< 65_536).flatMap { [UInt8($0 >> 8), UInt8($0 & 0xff)] }
+        let script = """
+        import sys
+        sys.path.insert(0, sys.argv[1])
+        from backend.src.ring.layouts import _decode_beats
+        from backend.src.ring.derive import _plausible_beat
+        body = bytes.fromhex(sys.stdin.read().strip())
+        print("".join("%d,%d;" % (ibi, 1 if _plausible_beat(ibi, q) else 0) for ibi, q in _decode_beats(body).beats))
+        """
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = ["-I", "-B", "-c", script, CodecWireCrossCheckTests.repo.path]
+        let input = Pipe(), output = Pipe()
+        (process.standardInput, process.standardOutput) = (input, output)
+        try process.run()
+        input.fileHandleForWriting.write(Data(hexString(body).utf8))
+        input.fileHandleForWriting.closeFile()
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        let backend = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        let swift = LiveParse.pushedBeats([0, 0, 0, 0] + body).map { "\($0.ibiMs),\($0.valid ? 1 : 0);" }.joined()
+        XCTAssertEqual(swift.count, backend.count)
+        XCTAssertTrue(swift == backend, "the Swift and backend decodings differ")
+        XCTAssertTrue(backend.contains("857,1;"), "the check is not vacuous")
     }
 }
 
@@ -154,9 +224,12 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(summary.beats, 300_000 / 857)
         XCTAssertEqual(summary.validBeats, summary.beats)
         XCTAssertEqual(events.events.first, .beat(LiveBeat(ibiMs: 857, valid: true)))
-        XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, off, restore])
+        XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, subscribe, unsubscribe, off, restore])
         XCTAssertFalse(w.ring.heartRateLive, "AUTOMATIC again")
-        XCTAssertEqual(w.log.count(containing: "ble: live heart rate: 300 s, ended: time limit; start status 00, valid share 1.0; off acked, restore status 00"), 1,
+        XCTAssertFalse(w.ring.subscribed, "the subscription back to 0")
+        XCTAssertEqual(w.log.count(containing: "ble: live heart rate: 300 s, ended: time limit; start status 00, valid share 1.0, subscription status 00, "
+                                   + "tags 2f23 few, 2f27 few, 2f28 hundreds, 2f28 ring 5 valid share 0.0, beats from 2f28; off acked, restore status 00, "
+                                   + "unsubscribe status 00"), 1,
                        w.log.lines.joined(separator: "\n"))
     }
 
@@ -186,15 +259,15 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(box.value?.end, .stopped)
     }
 
-    func testNoValidBeatFor20SecondsEndsAndRestores() {
+    func testNoValidBeatFor40SecondsEndsAndRestores() {
         let w = DrainWorld()
         w.ring.liveHeartRateMode = .beats(ibiMs: 857, validity: 2, everyMs: 857)
         let summary = w.runLive(w.live(), .heartRate)
         XCTAssertEqual(summary.end, .noBeats)
-        XCTAssertEqual(summary.durationMs, 20_000)
+        XCTAssertEqual(summary.durationMs, 40_000, "LIVE-2: 40 s")
         XCTAssertEqual(summary.validBeats, 0)
-        XCTAssertEqual(summary.beats, 20_000 / 857)
-        XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, off, restore])
+        XCTAssertEqual(summary.beats, 40_000 / 857)
+        XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, subscribe, unsubscribe, off, restore])
         XCTAssertFalse(w.ring.heartRateLive)
     }
 
@@ -204,7 +277,7 @@ final class LiveSessionTests: XCTestCase {
             w.ring.liveHeartRateMode = mode
             let summary = w.runLive(w.live(), .heartRate)
             XCTAssertEqual(summary.end, .refused, "\(mode)")
-            XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, off, restore], "\(mode)")
+            XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, unsubscribe, off, restore], "\(mode): no subscription; its 0 all the same")
             XCTAssertNil(w.state.syncLatch, "a live refusal never latches the sync")
         }
     }
@@ -276,8 +349,9 @@ final class LiveSessionTests: XCTestCase {
             XCTAssertEqual(w.session(), .ok, "\(kind)")
             XCTAssertEqual(box.value?.end, .sync, "\(kind)")
             let writes = w.ring.writes
-            XCTAssertEqual(Array(writes[liveWrites ..< liveWrites + 3]), [off, restore, [0x2f, 0x01, 0x2b]],
-                           "\(kind): OFF and the restore, then the drain's nonce")
+            let stops = kind == .heartRate ? [unsubscribe, off, restore] : [off, restore]
+            XCTAssertEqual(Array(writes[liveWrites ..< liveWrites + stops.count + 1]), stops + [[0x2f, 0x01, 0x2b]],
+                           "\(kind): (the subscription's 0,) OFF and the restore, then the drain's nonce")
             let fetch = writes.indices.first { writes[$0].starts(with: [0x2f, 0x0c, 0x41]) }!
             XCTAssertLessThan(index(restore, in: writes, after: liveWrites)!, fetch)
             let events = w.ring.events
@@ -290,6 +364,139 @@ final class LiveSessionTests: XCTestCase {
             XCTAssertEqual(w.log.count(containing: "drain: a live session holds the ring: stopping it first"), 1)
             XCTAssertEqual(w.log.count(containing: "ended: a sync needed the ring"), 1)
         }
+    }
+
+    /// LIVE-2, the owner's Ring 5 as open_oura saw one: beats come only once subscribed, as 0x80 frames. The subscription
+    /// is written after the start's 00 reply, and set back to 0 before OFF and the restore.
+    func testARing5SendsBeatsOnceSubscribed() {
+        let w = DrainWorld()
+        w.ring.liveHeartRateMode = .ring5(ibiMs: 857, quality: 1, everyMs: 857)
+        let events = LiveEvents()
+        let summary = w.runLive(w.live(), .heartRate, events: events, limitMs: 30_000)
+        XCTAssertEqual(summary.end, .timeLimit)
+        XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, subscribe, unsubscribe, off, restore])
+        XCTAssertGreaterThan(w.ring.writeTimes[3], w.ring.writeTimes[2], "the subscription after the start's reply")
+        XCTAssertEqual(events.events.first, .beat(LiveBeat(ibiMs: 857, valid: true)))
+        XCTAssertGreaterThan(summary.validBeats, 30)
+        XCTAssertEqual(summary.validBeats, summary.beats)
+        XCTAssertEqual(summary.beatSources, ["80"])
+        XCTAssertFalse(w.ring.subscribed)
+        XCTAssertEqual(w.log.count(containing: "ble: live heart rate: 30 s, ended: time limit; start status 00, valid share 1.0, subscription status 00, "
+                                   + "tags 2f23 few, 2f27 few, 80 tens, 2f28 ring 5 valid share none, beats from 80; off acked, restore status 00, "
+                                   + "unsubscribe status 00"), 1, w.log.lines.joined(separator: "\n"))
+        // Without a reply to the subscription the session goes on, and says so.
+        let v = DrainWorld()
+        v.ring.liveHeartRateMode = .ring5(ibiMs: 857, quality: 1, everyMs: 857)
+        v.ring.subscriptionReply = nil
+        let quiet = v.runLive(v.live(), .heartRate, limitMs: 5_000)
+        XCTAssertEqual([quiet.subscribeStatus, quiet.unsubscribeStatus], ["no reply", "no reply"])
+        XCTAssertEqual([quiet.offAcked, quiet.restoreWritten], [true, true], "OFF and the restore follow all the same")
+        XCTAssertTrue(quiet.validBeats > 0, "the sim pushes once subscribed, reply or not")
+    }
+
+    /// LIVE-2: a beat in the same notification as the start's `2f .. 23` reply, after it, is read (it was skipped).
+    func testABeatPackedAfterTheStartReplyIsRead() {
+        let w = DrainWorld()
+        w.ring.liveHeartRateMode = .beats(ibiMs: 857, validity: 1, everyMs: 600_000)   // the packed beat only
+        w.ring.packBeatWithReply = true
+        let events = LiveEvents()
+        let summary = w.runLive(w.live(), .heartRate, events: events, limitMs: 3_000)
+        XCTAssertEqual(summary.startStatus, "00")
+        XCTAssertEqual(events.events, [.beat(LiveBeat(ibiMs: 857, valid: true))])
+        XCTAssertEqual([summary.beats, summary.validBeats, summary.words28, summary.plausible28], [1, 1, 1, 0])
+        XCTAssertEqual(summary.beatSources, ["2f28"])
+        XCTAssertEqual(summary.tags, ["2f23": 1, "2f28": 1, "2f27": 1])
+    }
+
+    /// LIVE-2: motion is read as before, also from notifications whose length byte does not fit their size (open_oura's
+    /// Ring 5 vector: 0x0c for 14 bytes): the same counts and line for both.
+    func testMotionIsUnchangedForRealShapedNotifications() {
+        var lines: [String] = []
+        for length: UInt8 in [0x0e, 0x0c] {
+            let w = DrainWorld()
+            w.ring.acmLengthByte = length
+            let events = LiveEvents()
+            let summary = w.runLive(w.live(), .motion, events: events, limitMs: 10_000)
+            XCTAssertEqual(summary.acmFrames, 10_000 / 40 - 1, "\(length)")
+            XCTAssertEqual(summary.acmSamples, 2 * summary.acmFrames)
+            XCTAssertEqual(events.events.first, .motion([AcmSample(x: 16, y: 32, z: 1000), AcmSample(x: 17, y: 33, z: 1001)]))
+            XCTAssertEqual(Array(w.ring.writes[2...]), [acmStart, off, restore], "no subscription for motion")
+            lines.append(summary.line())
+        }
+        XCTAssertEqual(lines[0], lines[1])
+        XCTAssertEqual(lines[0], "live motion: 10 s, ended: time limit; rate byte 50, 249 frames, 498 samples, 0 seq jumps; off acked, restore status 00")
+    }
+
+    /// Audit 0e01d08d, major 1: a heart rate session that lost its link leaves the subscription on and "heart rate" set.
+    /// A motion session before any drain keeps that flag, and its stop writes the subscription's 0 before OFF and the
+    /// restore; only then is the flag cleared.
+    func testAMotionSessionUndoesALostHeartRateSubscription() {
+        let w = DrainWorld()
+        w.ring.liveHeartRateMode = .ring5(ibiMs: 857, quality: 1, everyMs: 857)
+        let lost = ResultBox<LiveSummary>()
+        w.spawnLive(w.live(), .heartRate, into: lost)
+        w.sim.runUntil(ms: DrainWorld.start + 10_000)
+        w.ring.dropLink()
+        w.sim.runUntil(ms: DrainWorld.start + 15_000)
+        XCTAssertEqual(lost.value?.end, .linkLost)
+        XCTAssertTrue(w.ring.subscribed)
+        XCTAssertEqual(w.ringState.liveCleanup, "heart rate")
+        let before = w.ring.writes.count
+        let live = w.live()
+        let motion = ResultBox<LiveSummary>()
+        w.spawnLive(live, .motion, into: motion)
+        w.sim.runUntil(ms: DrainWorld.start + 20_000)
+        XCTAssertEqual(w.ringState.liveCleanup, "heart rate", "not replaced by motion")
+        live.stop()
+        w.sim.runUntil(ms: DrainWorld.start + 25_000)
+        XCTAssertEqual(motion.value?.end, .stopped)
+        XCTAssertEqual(Array(w.ring.writes[(before + 2)...]), [acmStart, unsubscribe, off, restore])
+        XCTAssertFalse(w.ring.subscribed)
+        XCTAssertNil(w.ringState.liveCleanup, "cleared once the 0 was written")
+        XCTAssertEqual(motion.value?.unsubscribeStatus, "00")
+        XCTAssertEqual(w.ring.refusedWrites.count, 0)
+    }
+
+    /// Audit 0e01d08d, major 1: that motion session's subscription 0 lost to a link error sends nothing more and keeps
+    /// "heart rate".
+    func testAMotionSessionWhoseUnsubscribeFailsKeepsTheHeartRateFlag() {
+        let w = DrainWorld()
+        w.setRing { $0.liveCleanup = "heart rate" }
+        w.ring.failWrite = w.ring.writeCalls + 4   // nonce, AUTH, the accelerometer, then the subscription's 0
+        let live = w.live()
+        let motion = ResultBox<LiveSummary>()
+        w.spawnLive(live, .motion, into: motion)
+        w.sim.runUntil(ms: DrainWorld.start + 5_000)
+        live.stop()
+        w.sim.runUntil(ms: DrainWorld.start + 10_000)
+        XCTAssertEqual(motion.value?.unsubscribeStatus, "not sent")
+        XCTAssertEqual(Array(w.ring.writes.suffix(2)), [acmStart, unsubscribe])
+        XCTAssertEqual(w.ringState.liveCleanup, "heart rate")
+    }
+
+    /// Audit 0e01d08d, nit 2: a `2f .. 27` reply of another id is not taken for the subscription 0's.
+    func testTheUnsubscribeTakesOnlyItsOwnReply() {
+        let w = DrainWorld()
+        w.ring.liveHeartRateMode = .ring5(ibiMs: 857, quality: 1, everyMs: 857)
+        w.ring.subscriptionReplyId = 0x05
+        let summary = w.runLive(w.live(), .heartRate, limitMs: 5_000)
+        XCTAssertEqual(summary.unsubscribeStatus, "no reply")
+        XCTAssertEqual([summary.offAcked, summary.restoreWritten], [true, true])
+    }
+
+    /// Audit 0e01d08d, nit 5: once a valid 0x80 beat came, `2f .. 28` beats are counted but not shown.
+    func testPushedBeatsSilenceThe2f28Beats() {
+        let w = DrainWorld()
+        w.ring.liveHeartRateMode = .ring5(ibiMs: 857, quality: 1, everyMs: 857)
+        w.ring.ring5Also28 = (ibiMs: 500, everyMs: 600)
+        let events = LiveEvents()
+        let summary = w.runLive(w.live(), .heartRate, events: events, limitMs: 10_000)
+        let shown = events.events
+        let first80 = shown.firstIndex(of: .beat(LiveBeat(ibiMs: 857, valid: true)))!
+        XCTAssertGreaterThan(first80, 0, "a 2f28 beat before the first 0x80 one is shown")
+        XCTAssertFalse(shown[first80...].contains(.beat(LiveBeat(ibiMs: 500, valid: true))))
+        XCTAssertGreaterThan(summary.words28, 10, "still counted")
+        XCTAssertEqual(summary.beatSources, ["80", "2f28"])
     }
 
     /// The wizard's `enterPairing()` stops a live session and is entered once it has ended.
@@ -327,12 +534,14 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(w.session(), .ok)
         let writes = Array(w.ring.writes[before...])
         XCTAssertEqual(writes[0], [0x2f, 0x01, 0x2b])
-        XCTAssertEqual(Array(writes[2 ..< 5]), [off, restore, [0x2f, 0x01, 0x2b]], "the cleanup's OFF and restore, then the drain's nonce")
-        XCTAssertFalse(writes.contains(hrStart) || writes.contains(acmStart), "the cleanup starts nothing")
-        XCTAssertEqual(writes[6], restore, "the drain's own restore right after its AUTH")
+        XCTAssertEqual(Array(writes[2 ..< 6]), [unsubscribe, off, restore, [0x2f, 0x01, 0x2b]],
+                       "the cleanup's subscription 0, OFF and restore, then the drain's nonce")
+        XCTAssertFalse(writes.contains(hrStart) || writes.contains(acmStart) || writes.contains(subscribe), "the cleanup starts nothing")
+        XCTAssertEqual(writes[7], restore, "the drain's own restore right after its AUTH")
+        XCTAssertFalse(w.ring.subscribed)
         XCTAssertFalse(w.ring.heartRateLive)
         XCTAssertNil(w.ringState.liveCleanup, "cleared: OFF and the restore both acked")
-        XCTAssertEqual(w.log.count(containing: "ble: live heart rate cleanup: ended: stopped; off acked, restore status 00"), 1,
+        XCTAssertEqual(w.log.count(containing: "ble: live heart rate cleanup: ended: stopped; off acked, restore status 00, unsubscribe status 00"), 1,
                        w.log.lines.joined(separator: "\n"))
         XCTAssertEqual(w.ring.refusedWrites.count, 0)
         for _ in 0 ..< 2 {
@@ -554,7 +763,7 @@ final class LiveSessionTests: XCTestCase {
         w.setRing { $0.liveCleanup = "heart rate" }
         XCTAssertEqual(w.session(), .ok)
         XCTAssertNil(w.ringState.liveCleanup)
-        XCTAssertEqual(w.log.count(containing: "ble: live heart rate cleanup: ended: stopped; off acked, restore status no reply"), 1,
+        XCTAssertEqual(w.log.count(containing: "ble: live heart rate cleanup: ended: stopped; off acked, restore status no reply, unsubscribe status 00"), 1,
                        w.log.lines.joined(separator: "\n"))
     }
 

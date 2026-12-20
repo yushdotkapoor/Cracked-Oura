@@ -49,11 +49,13 @@ public enum Allowlist {
     ]
 
     /// LIVE-1: allowed only in a live session's context (`SendContext.live`, outside the wizard); a sync and the wizard
-    /// are refused them. These three only: no other mask, duration or mode.
+    /// are refused them. These five only: no other mask, duration, mode or subscription value.
     static let liveOnly: [[UInt8]] = [
         [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00],   // accelerometer stream, 1 minute
         [0x06, 0x04, 0x00, 0x00, 0x00, 0x00],                     // every real-time stream off
         [0x2f, 0x03, 0x22, 0x02, 0x03],                           // daytime heart rate mode CONNECTED_LIVE
+        [0x2f, 0x03, 0x26, 0x02, 0x02],                           // LIVE-2: daytime heart rate subscription LATEST
+        [0x2f, 0x03, 0x26, 0x02, 0x00],                           // LIVE-2: and back to 0; no other `2f 03 26`
     ]
 
     private static func allows(_ bytes: [UInt8], context: SendContext, digest: RingDigest) -> Bool {
