@@ -431,6 +431,8 @@ def _session_row(start_ms: int, end_ms: int, serial: str, tz: TimezoneMap, pairs
     start_local = _local(tz, start_ms)
     end_local = _local(tz, end_ms)
 
+    # A bin holding both 0x80 and 0x60 beats shows 0x80 in heart_rate but 0x60 here: acceptable, as 0x80 is rare at
+    # night and a session's series is otherwise only 0x5d and 0x60.
     inside = sorted([*pairs[_in_window(pair_times, start_ms, end_ms)], *ibi[_in_window(ibi_starts, start_ms, end_ms)]],
                     key=lambda p: (p.unix_ms, p.record_id, p.index))
     hr_data = [{"timestamp": _text(_local(tz, p.unix_ms)), "value": p.hr_bpm} for p in inside]
@@ -554,7 +556,7 @@ def _heart_rate_rows(samples: Sequence[Sample], pairs: Sequence[_Pair], sessions
         for bin_index, ibis in _beat_bins(samples, interval).items()
         if len(ibis) >= HR_BIN_MIN_BEATS
     }
-    for pair in ibi:  # 0x60 ranks below 0x80 (its bins already exclude the 0x5d ones)
+    for pair in ibi:  # 0x60 ranks below 0x80 (its bins exclude the 0x5d ones); the session may still use it (:434)
         day.setdefault(pair.unix_ms // HR_BIN_MS - 1, pair.hr_bpm)
     rows = []
     for bin_index in sorted(night.keys() | day.keys()):
