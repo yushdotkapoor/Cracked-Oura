@@ -49,6 +49,15 @@ Readings of F2 that the text leaves open, and the choice made here (each is one 
 - 0x72 (ring-motion-2): a slot with no 0x47 record takes the 0x72 records in it, if any: moving (item 2,
   motion_seconds RING_ACM_MOVING_S) when any has values[RING_ACM_STAT] > RING_ACM_T, else still (item 1, 0 s).
   A 0x47 always wins. Coverage counts slots with either record; a filled slot adds its seconds once to its epoch.
+- 0x60 (WP-E, night beats): a 5-minute bin with no 0x5d pair takes one (hr, rmssd) pair from the 0x60 beats in it
+  (_ibi_pairs), stamped at the bin's end (scores' RING_HR_STAMP "end"). A beat is stamped as a 0x80 beat (record time
+  plus the running sum) and kept when it is in [300, 2000] ms, is not tail noise (one of the record's last two beats,
+  under 600 ms, amplitude 0: open_oura tools/sleep_inputs.py), is within 30 % of the median of the record's beats
+  that pass those two tests and within 30 % of the median of the bin's beats that pass all three. A bin needs 20 kept
+  beats; hr = 60000 / their median, half up; rmssd = the root mean square of the differences of the adjacent beat
+  pairs of one record that are both kept, half up; a bin with no such pair or rmssd 0 gives no pair. hr_data and
+  hrv_data take the pairs of bins starting in [start, end) with the 0x5d pairs. In heart_rate a 0x60 bin ranks below
+  0x5d and 0x80 and its source is decided as a 0x80 bin's.
 - 0x5d pairs always give source `rest`, also outside a session (F2 says so for night bins); the
   `[start, end)` session test decides only the source of 0x80 bins, against the sessions this call returns
   (so a session the interval drops makes no bin `rest`).
@@ -103,6 +112,7 @@ from backend.src.ring.layouts import (
     Beats,
     Decoded,
     HrvWindows,
+    IbiAmplitude,
     Motion,
     SleepAcm,
     SleepTemperatures,
@@ -175,6 +185,8 @@ BEAT_IBI_MIN_MS = 300
 BEAT_IBI_MAX_MS = 2_000
 BEAT_MEDIAN_TOLERANCE = Fraction(3, 10)   # |ibi - m| <= 0.3 x m, inclusive
 HR_BIN_MIN_BEATS = 20
+IBI_TAIL_BEATS = 2                        # 0x60 tail noise: one of the last two beats,
+IBI_TAIL_MAX_MS = 600                     # under 600 ms, with amplitude 0 (open_oura tools/sleep_inputs.py)
 MS_PER_MINUTE = 60_000                    # bpm = 60000 / median ibi
 
 # --- ring_activity_5min (own-scores design 3.8, WP-OS10) ---
@@ -413,12 +425,14 @@ def _sleep_estimate(start_ms: int, end_ms: int, time_in_bed: int, motions: Seque
 def _session_row(start_ms: int, end_ms: int, serial: str, tz: TimezoneMap, pairs: Sequence[_Pair],
                  pair_times: Sequence[int], motions: Sequence[tuple[int, int]],
                  motion_times: Sequence[int], acms: Sequence[tuple[int, bool]] = (),
-                 acm_times: Sequence[int] = ()) -> dict[str, Any]:
+                 acm_times: Sequence[int] = (), ibi: Sequence[_Pair] = (),
+                 ibi_starts: Sequence[int] = ()) -> dict[str, Any]:
     time_in_bed = _time_in_bed_s(start_ms, end_ms)
     start_local = _local(tz, start_ms)
     end_local = _local(tz, end_ms)
 
-    inside = pairs[_in_window(pair_times, start_ms, end_ms)]
+    inside = sorted([*pairs[_in_window(pair_times, start_ms, end_ms)], *ibi[_in_window(ibi_starts, start_ms, end_ms)]],
+                    key=lambda p: (p.unix_ms, p.record_id, p.index))
     hr_data = [{"timestamp": _text(_local(tz, p.unix_ms)), "value": p.hr_bpm} for p in inside]
     hrv_data = [{"timestamp": _text(_local(tz, p.unix_ms)), "value": p.rmssd_ms} for p in inside]
     if inside:
@@ -495,8 +509,43 @@ def _plausible_beat(ibi_ms: int, quality: int) -> bool:
     return quality == BEAT_QUALITY_OK and BEAT_IBI_MIN_MS <= ibi_ms <= BEAT_IBI_MAX_MS
 
 
+def _ibi_pairs(samples: Sequence[Sample], interval: Optional[IntervalBounds], taken: set[int]) -> list[_Pair]:
+    """One (hr, rmssd) pair per 5-minute bin not in `taken`, from its 0x60 beats (module docstring), in UTC order."""
+    bins: dict[int, list[tuple[int, int, int]]] = {}  # bin -> (record_id, position, ibi) past the record's tests
+    for sample in samples:
+        if not isinstance(sample.decoded, IbiAmplitude):
+            continue
+        beats = sample.decoded.beats
+        ok = [BEAT_IBI_MIN_MS <= ibi <= BEAT_IBI_MAX_MS
+              and not (k >= len(beats) - IBI_TAIL_BEATS and ibi < IBI_TAIL_MAX_MS and amplitude == 0)
+              for k, (ibi, amplitude) in enumerate(beats)]
+        plausible = [ibi for (ibi, _), keep in zip(beats, ok) if keep]
+        if not plausible:
+            continue
+        median = _median(plausible)
+        at = sample.unix_ms
+        for position, ((ibi, _), keep) in enumerate(zip(beats, ok)):
+            at += ibi  # every beat of the record counts in the running sum, kept or not
+            if (keep and abs(ibi - median) <= BEAT_MEDIAN_TOLERANCE * median and at // HR_BIN_MS not in taken
+                    and _admits(interval, at)):
+                bins.setdefault(at // HR_BIN_MS, []).append((sample.record_id, position, ibi))
+    out = []
+    for bin_index, found in sorted(bins.items()):
+        median = _median([ibi for _, _, ibi in found])
+        kept = {(rid, pos): ibi for rid, pos, ibi in found if abs(ibi - median) <= BEAT_MEDIAN_TOLERANCE * median}
+        squares = [(kept[rid, pos + 1] - ibi) ** 2 for (rid, pos), ibi in kept.items() if (rid, pos + 1) in kept]
+        if len(kept) < HR_BIN_MIN_BEATS or not squares:
+            continue
+        rmssd = (math.isqrt(4 * sum(squares) // len(squares)) + 1) // 2  # sqrt(mean), half up, exactly
+        if rmssd:
+            out.append(_Pair((bin_index + 1) * HR_BIN_MS, found[0][0], 0,
+                             half_up(MS_PER_MINUTE / _median(list(kept.values()))), rmssd))
+    return out
+
+
 def _heart_rate_rows(samples: Sequence[Sample], pairs: Sequence[_Pair], sessions: Sequence[tuple[int, int]],
-                     tz: TimezoneMap, interval: Optional[IntervalBounds]) -> list[tuple[datetime, int, str]]:
+                     tz: TimezoneMap, interval: Optional[IntervalBounds],
+                     ibi: Sequence[_Pair] = ()) -> list[tuple[datetime, int, str]]:
     night: dict[int, int] = {}
     for pair in pairs:  # UTC order, ties by record id: the last one written to a bin is the later sample
         night[pair.unix_ms // HR_BIN_MS] = pair.hr_bpm
@@ -505,6 +554,8 @@ def _heart_rate_rows(samples: Sequence[Sample], pairs: Sequence[_Pair], sessions
         for bin_index, ibis in _beat_bins(samples, interval).items()
         if len(ibis) >= HR_BIN_MIN_BEATS
     }
+    for pair in ibi:  # 0x60 ranks below 0x80 (its bins already exclude the 0x5d ones)
+        day.setdefault(pair.unix_ms // HR_BIN_MS - 1, pair.hr_bpm)
     rows = []
     for bin_index in sorted(night.keys() | day.keys()):
         bin_ms = bin_index * HR_BIN_MS
@@ -645,12 +696,15 @@ def derive(samples: Sequence[Sample], tz: TimezoneMap, serial: str,
     acms = sorted((s.unix_ms, s.decoded.values[RING_ACM_STAT] > RING_ACM_T) for s in ordered
                   if isinstance(s.decoded, SleepAcm))
     acm_times = [at for at, _ in acms]
+    ibi = _ibi_pairs(ordered, interval, {p.unix_ms // HR_BIN_MS for p in pairs})
+    ibi_starts = [p.unix_ms - HR_BIN_MS for p in ibi]
     sessions = [
-        _session_row(start_ms, end_ms, serial, tz, pairs, pair_times, motions, motion_times, acms, acm_times)
+        _session_row(start_ms, end_ms, serial, tz, pairs, pair_times, motions, motion_times, acms, acm_times,
+                     ibi, ibi_starts)
         for start_ms, end_ms in windows
     ]
     return ChunkRows(
-        heart_rate=_heart_rate_rows(ordered, pairs, windows, tz, interval),
+        heart_rate=_heart_rate_rows(ordered, pairs, windows, tz, interval, ibi),
         temperature=_temperature_rows(ordered, tz, interval),
         ring_battery=_battery_rows(ordered, tz, interval),
         sessions=sessions,

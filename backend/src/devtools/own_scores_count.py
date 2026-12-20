@@ -55,6 +55,7 @@ _ALLOWED = {
     "place": re.compile(r"in a night|outside|undated"),
     "nights_with": _COUNT,
     "records": _COUNT, "pairs": _COUNT, "ring_nights": _COUNT, "null_tst_nights": _COUNT,
+    "null_rhr_nights": _COUNT, "null_hrv_nights": _COUNT,
 }
 CHECK_LABELS = (
     "0x72 decode errors = 0", "0x72 accepted lengths = 1", "0x72 best statistic p50 in a night < outside",

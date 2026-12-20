@@ -31,6 +31,7 @@ from backend.src.ring.layouts import (
     BedtimeWindow,
     Beats,
     HrvWindows,
+    IbiAmplitude,
     Motion,
     SleepAcm,
     SleepTemperatures,
@@ -1323,3 +1324,124 @@ def test_a_night_without_0x72_derives_as_before(acm_rule):
     samples = mixed_samples()
     assert not any(isinstance(s.decoded, SleepAcm) for s in samples)
     assert _rows_digest(run(samples)) == NO_0X72_ROWS_SHA256
+
+
+# --- 0x60 night beats in the 5-minute bins 0x5d leaves empty (WP-E) ---
+
+NIGHT_END = W0 + 40 * MIN
+
+
+def ibi(at_ms: int, record_id: int, ibis, amplitude: int = 100) -> Sample:
+    """A 0x60 record; an item of `ibis` is an interval (amplitude `amplitude`) or an (interval, amplitude) pair."""
+    return Sample(at_ms, record_id, IbiAmplitude(tuple(b if isinstance(b, tuple) else (b, amplitude) for b in ibis)))
+
+
+def alt(n: int, low: int = 990, high: int = 1010) -> list[int]:
+    """n beats alternating low, high: the RMSSD of a run is high - low."""
+    return [(low, high)[k % 2] for k in range(n)]
+
+
+def night(*records, extra=()) -> tuple[list, dict]:
+    """heart_rate and the one session of a 40-minute window from W0, the 0x60 `records` (lists of beats) 30 s apart
+    from W0 (all in its first bin)."""
+    samples = [window_sample(W0, NIGHT_END)] + [ibi(W0 + 30 * SEC * k, 7000 + k, r) for k, r in enumerate(records)]
+    rows = run(samples + list(extra))
+    return rows.heart_rate, only_session(rows)
+
+
+def test_a_bin_without_a_0x5d_pair_takes_its_0x60_beats():
+    heart_rate, session = night(alt(12), alt(12))
+    # 24 beats, median 1000: 60 bpm; every adjacent pair differs by 20 ms: RMSSD 20. Stamped at the bin's end.
+    assert heart_rate == [(L(2026, 6, 1, 22, 0), 60, "rest")]
+    assert session["hr_data"] == [{"timestamp": "2026-06-01T22:05:00", "value": 60}]
+    assert session["hrv_data"] == [{"timestamp": "2026-06-01T22:05:00", "value": 20}]
+    assert (session["average_heart_rate"], session["lowest_heart_rate"], session["average_hrv"]) == (60.0, 60, 20)
+
+
+def test_a_bin_with_a_0x5d_pair_ignores_its_0x60_beats():
+    heart_rate, session = night(alt(12), alt(12), extra=[Sample(W0 + 2 * MIN, 1, HrvWindows(((55, 40),)))])
+    assert heart_rate == [(L(2026, 6, 1, 22, 0), 55, "rest")]
+    assert [v["value"] for v in session["hr_data"]] == [55]
+    assert [v["value"] for v in session["hrv_data"]] == [40]
+
+
+def test_0x60_fills_the_next_bin_beside_a_0x5d_pair_and_both_are_in_the_session():
+    records = [ibi(W0 + 5 * MIN + 30 * SEC * k, 7000 + k, alt(12)) for k in range(2)]
+    rows = run([window_sample(W0, NIGHT_END), Sample(W0 + 2 * MIN, 1, HrvWindows(((55, 40),)))] + records)
+    assert rows.heart_rate == [(L(2026, 6, 1, 22, 0), 55, "rest"), (L(2026, 6, 1, 22, 5), 60, "rest")]
+    assert [v["value"] for v in only_session(rows)["hr_data"]] == [55, 60]
+
+
+def test_a_0x80_bin_wins_over_0x60_and_0x60_alone_is_labelled_as_0x80_would_be():
+    samples = [ibi(BIN + 30 * SEC * k, 7000 + k, alt(12, 790, 810)) for k in range(2)]   # 75 bpm
+    assert day_rows(samples) == [(L(2026, 6, 1, 14, 0), 75, "awake")]
+    assert day_rows(samples + [beats_record(BIN + 2 * MIN, 1, 20)]) == [(L(2026, 6, 1, 14, 0), 60, "awake")]
+
+
+def test_a_bin_needs_twenty_kept_0x60_beats():
+    assert night(alt(20))[0] == [(L(2026, 6, 1, 22, 0), 60, "rest")]
+    heart_rate, session = night(alt(19))
+    assert heart_rate == [] and session["hr_data"] == [] and session["hrv_data"] == []
+
+
+def candidate_kept(beats) -> bool:
+    """One record of 19 other beats and the candidate: the bin has a row exactly when the candidate is kept."""
+    return night(beats)[0] != []
+
+
+@pytest.mark.parametrize("ibi_ms, kept", [(1300, True), (1301, False)])
+def test_0x60_thirty_percent_of_the_record_median(ibi_ms, kept):
+    # [c] + alt(19): ten 990 and nine 1010 with c above them: median (990 + 1010) / 2 = 1000.
+    assert candidate_kept([ibi_ms] + alt(19)) is kept
+
+
+@pytest.mark.parametrize("ibi_ms, kept", [(2000, True), (2001, False)])
+def test_0x60_intervals_above_2000_are_dropped(ibi_ms, kept):
+    # Median 1600: 2000 and 2001 are both within 30 %; only the range drops 2001.
+    assert candidate_kept([ibi_ms] + alt(19, 1590, 1610)) is kept
+
+
+@pytest.mark.parametrize("position, amplitude, ibi_ms, kept", [
+    (19, 0, 550, False),     # the last beat, under 600 ms, amplitude 0: tail noise
+    (18, 0, 550, False),     # the second-to-last too
+    (17, 0, 550, True),      # the third-to-last is not in the tail
+    (19, 5, 550, True),      # amplitude above 0
+    (19, 0, 600, True),      # 600 ms is not under 600
+])
+def test_0x60_tail_noise(position, amplitude, ibi_ms, kept):
+    # Base 560/580 (median 570): 550 and 600 are within 30 % of every median here.
+    beats = alt(19, 560, 580)
+    beats.insert(position, (ibi_ms, amplitude))
+    assert candidate_kept(beats) is kept
+
+
+def test_0x60_the_record_median_drops_a_beat_the_bin_would_keep():
+    # Record B's own median is 600, so its 1000-ms beat is dropped (|1000 - 600| > 180), though it is the bin's
+    # median: 19 kept beats, no row. Its 600-ms beats are more than 30 % from the bin's median 1000.
+    assert night(alt(19), [600, 600, 600, 600, 600, 1000])[0] == []
+
+
+@pytest.mark.parametrize("other, kept", [(1300, True), (1400, False)])
+def test_0x60_beats_more_than_30_percent_from_the_bin_median_are_dropped(other, kept):
+    # Record B's beats pass its own median; the bin's 25 beats have median 1010 (thirteenth of ten 990, nine 1010
+    # and six of B): 1300 is within 303 ms of it, 1400 is not, leaving 19 beats.
+    assert (night(alt(19), [other] * 6)[0] != []) is kept
+
+
+def test_0x60_rmssd_takes_only_adjacent_kept_pairs_of_one_record():
+    # Record 1: 1000/1040 x 6: 11 pairs of 40. Record 2: 1200, a dropped 2500, then 1000/1040 x 5: 9 pairs of 40.
+    # Bridging the dropped beat (1200 -> 1000) or the records (1040 -> 1200) would add a 200 or 160 difference.
+    _, session = night(alt(12, 1000, 1040), [1200, 2500] + alt(10, 1000, 1040))
+    assert session["hrv_data"] == [{"timestamp": "2026-06-01T22:05:00", "value": 40}]
+
+
+def test_0x60_rmssd_rounds_half_up_exactly():
+    # Differences 1 and 2 alternate: mean square 2.5, sqrt 1.58 -> 2; 1 and 1: 1. Run 999,1000,1002,1003,1005...
+    beats = list(accumulate([1000] + [1, 2] * 11))[:23]
+    _, session = night(beats)
+    assert session["hrv_data"][0]["value"] == 2
+    assert derive_mod.half_up(Fraction(3, 2)) == 2   # the same rule as a 0x5d average
+
+
+def test_a_0x60_bin_with_rmssd_0_gives_no_pair():
+    assert night([1000] * 24)[0] == []
