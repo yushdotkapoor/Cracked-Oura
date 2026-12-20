@@ -125,6 +125,7 @@ __all__ = [
     "derive",
     "half_up",
     "movement_item",
+    "ibi_keep",
     "SKIN_TEMP_SOURCE",
 ]
 
@@ -511,6 +512,19 @@ def _plausible_beat(ibi_ms: int, quality: int) -> bool:
     return quality == BEAT_QUALITY_OK and BEAT_IBI_MIN_MS <= ibi_ms <= BEAT_IBI_MAX_MS
 
 
+def ibi_keep(beats: Sequence[tuple[int, int]]) -> list[bool]:
+    """The record tests of one 0x60 record's (ibi_ms, amplitude) beats (module docstring): [300, 2000] ms, not tail
+    noise, and within 30 % of the median of the record's beats that pass those two. The bin test is _ibi_pairs'."""
+    ok = [BEAT_IBI_MIN_MS <= ibi <= BEAT_IBI_MAX_MS
+          and not (k >= len(beats) - IBI_TAIL_BEATS and ibi < IBI_TAIL_MAX_MS and amplitude == 0)
+          for k, (ibi, amplitude) in enumerate(beats)]
+    plausible = [ibi for (ibi, _), keep in zip(beats, ok) if keep]
+    if not plausible:
+        return [False] * len(beats)
+    median = _median(plausible)
+    return [keep and abs(ibi - median) <= BEAT_MEDIAN_TOLERANCE * median for (ibi, _), keep in zip(beats, ok)]
+
+
 def _ibi_pairs(samples: Sequence[Sample], interval: Optional[IntervalBounds], taken: set[int]) -> list[_Pair]:
     """One (hr, rmssd) pair per 5-minute bin not in `taken`, from its 0x60 beats (module docstring), in UTC order."""
     bins: dict[int, list[tuple[int, int, int]]] = {}  # bin -> (record_id, position, ibi) past the record's tests
@@ -518,18 +532,10 @@ def _ibi_pairs(samples: Sequence[Sample], interval: Optional[IntervalBounds], ta
         if not isinstance(sample.decoded, IbiAmplitude):
             continue
         beats = sample.decoded.beats
-        ok = [BEAT_IBI_MIN_MS <= ibi <= BEAT_IBI_MAX_MS
-              and not (k >= len(beats) - IBI_TAIL_BEATS and ibi < IBI_TAIL_MAX_MS and amplitude == 0)
-              for k, (ibi, amplitude) in enumerate(beats)]
-        plausible = [ibi for (ibi, _), keep in zip(beats, ok) if keep]
-        if not plausible:
-            continue
-        median = _median(plausible)
         at = sample.unix_ms
-        for position, ((ibi, _), keep) in enumerate(zip(beats, ok)):
+        for position, ((ibi, _), keep) in enumerate(zip(beats, ibi_keep(beats))):
             at += ibi  # every beat of the record counts in the running sum, kept or not
-            if (keep and abs(ibi - median) <= BEAT_MEDIAN_TOLERANCE * median and at // HR_BIN_MS not in taken
-                    and _admits(interval, at)):
+            if keep and at // HR_BIN_MS not in taken and _admits(interval, at):
                 bins.setdefault(at // HR_BIN_MS, []).append((sample.record_id, position, ibi))
     out = []
     for bin_index, found in sorted(bins.items()):
