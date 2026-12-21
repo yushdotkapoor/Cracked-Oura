@@ -1469,6 +1469,32 @@ backend/venv/bin/python -m backend.src.cli ring diag --delete
 The phone keeps its own copy, and its next send brings these lines back. Backups do not contain the sync logs
 ([backup.md](backup.md)).
 
+### 7.8 iPhone, then Server: record gestures to tune them
+
+Only when the gestures need tuning. The app records the ring's motion while you do each gesture on a cue, and sends it
+to your own server. The server must run a version that has `ring export-gestures` first; an older one makes the phone
+say that your server needs an update, and the phone keeps the recording.
+
+On the iPhone, in Cracked Oura: **Ring**, then **Motion** (⋯ menu, top right), then **Record gestures**. Tap **Record**
+for each step and follow the cues; skip what you like. Then **Send**. Once your server has it, the phone deletes its
+copy.
+
+On the server, write the recordings to a new file only you can read. It must lie outside every git repository:
+
+```sh
+cd ~/Oura
+backend/venv/bin/python -m backend.src.cli ring export-gestures ~/gesture-recordings.json
+```
+
+When the gestures are tuned, delete the server's copy (it lists the recordings and asks first), then the file:
+
+```sh
+backend/venv/bin/python -m backend.src.cli ring delete-gestures
+rm ~/gesture-recordings.json
+```
+
+Backups never contain the recordings ([backup.md](backup.md)), so nothing is left after that.
+
 ## 8. Recurring chores
 
 ### 8.1 Server: add a browser device (no longer used)

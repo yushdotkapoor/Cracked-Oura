@@ -1524,6 +1524,9 @@ final class OSLogTests: XCTestCase {
             "LiveSession.swift: line": Self.liveLines(),
             // GEST-0: the Motion session's gesture line (MotionRecognizer.Stats.line).
             "LiveModel.swift: gestures": GestureSegmentationTests.lines(),
+            // GEST-1: a recorded step's counts and the recording's size.
+            "GestureRecorder.swift: finished.count": ["2107", "2940"], "GestureRecorder.swift: finished.gaps": counts,
+            "GestureRecorder.swift: body.count": ["33", "212304", "1048576"],
         ]
         var missing: [String] = []
         func fill(_ template: [Piece], at place: String) -> [String] {

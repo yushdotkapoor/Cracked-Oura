@@ -757,6 +757,14 @@ public struct ServerClient: ServerAPI {
                    timeoutSeconds: Self.uploadTimeoutSeconds, maxAnswerBytes: Self.smallAnswerBytes) { _ in () }
     }
 
+    // MARK: Endpoint 9
+
+    /// `POST /gesture-recordings` (GEST-1): only the owner's tap sends it, and its answer changes nothing about the uploads.
+    public func sendGestureRecording(_ body: [UInt8]) async -> ServerCallResult<Void> {
+        await call("POST", "/gesture-recordings", body: body, expect: 204,
+                   timeoutSeconds: Self.uploadTimeoutSeconds, maxAnswerBytes: Self.smallAnswerBytes) { _ in () }
+    }
+
     // MARK: Plumbing
 
     static let refusedLocally = ServerError(status: nil, code: badArgument, retryAfter: nil)

@@ -210,9 +210,24 @@ final class FakeLive: LiveStreaming, @unchecked Sendable {
         return LiveSummary(kind: kind, end: waitsForStop ? .stopped : end)
     }
 
+    /// GEST-1: called as the stop is asked for, before the session ends.
+    var onStop: (@Sendable () -> Void)? {
+        get { lock.withLock { stopHook } }
+        set { lock.withLock { stopHook = newValue } }
+    }
+    private var stopHook: (@Sendable () -> Void)?
+    /// GEST-1: while true a stop is counted but the session goes on, as one whose OFF is still to be answered.
+    var stopsSlowly: Bool {
+        get { lock.withLock { slow } }
+        set { lock.withLock { slow = newValue } }
+    }
+    private var slow = false
+
     func stop() {
+        onStop?()
         let c: CheckedContinuation<Void, Never>? = lock.withLock {
             stopCount += 1
+            if slow { return nil }
             stopped = true
             defer { waiting = nil }
             return waiting
@@ -791,7 +806,7 @@ final class LiveModelTests: XCTestCase {
         // LIVE-4 review: LiveModel runs the session in its own task, so no caller's cancel reaches RingCore
         // (testACancelledCallerDoesNotCancelTheSession), and a card's observer goes with it (testAGoneCardIsNoLongerTold).
         XCTAssertTrue(try source("LiveModel.swift").contains(
-            "let run = Task { notify() let summary = await made.run(kind) { [weak self] event in self?.handle(event) } finish(kind, summary) } runTask = run"))
+            "let run = Task { notify() if kind == .motion { lock.withLock { recorder }?(.began) } let summary = await made.run(kind) { [weak self] event in self?.handle(event) } finish(kind, summary) } runTask = run"))
         XCTAssertTrue(views.contains("_redraw = StateObject(wrappedValue: Redraw(owned: model.onChange(for:_:)))"))
         // Review F5: the Ring menu's screen shows the card only while the dashboard is unlocked, as the pages do.
         XCTAssertTrue(views.contains("VStack(alignment: .leading, spacing: Theme.Space.l) { if LiveCardFace.unlocked(dashboard.state) { LiveHeartRateCard(model: model) } else { Text(verbatim: LiveCardFace.lockedLine)"), "the Ring menu's screen")

@@ -88,6 +88,11 @@ public final class LiveModel: @unchecked Sendable {
     private var motionHeld = false
     /// LIVE-5: the Motion screen is open: it takes the ring for motion.
     private var motionOpen = false
+    /// GEST-1: "Record gestures" is open: it takes the ring for motion and gets the samples in place of the recognizer,
+    /// so no gesture is detected, taught or run as a Shortcut meanwhile.
+    private var recorder: (@Sendable (MotionTap) -> Void)?
+    /// Under the lock: the kind the open screen wants.
+    private var wanted: LiveKind { motionOpen || recorder != nil ? .motion : .heartRate }
     /// LIVE-5: kinds whose last end cannot clear by itself: not started on their own until the next return to the front.
     private var blocked: Set<LiveKind> = []
     /// LIVE-5: ends in a row that were tried again (the back-off's step), and the number of the latest planned retry:
@@ -181,7 +186,7 @@ public final class LiveModel: @unchecked Sendable {
                 guard let made = make() else {
                     setMessage(kind, "Pair a ring first.")
                     if kind == .heartRate { heart.canTryAgain = true }
-                    return .refused
+                    return .noRing
                 }
                 running = kind
                 current = made
@@ -200,6 +205,7 @@ public final class LiveModel: @unchecked Sendable {
                 // Its end is handled inside, so once it is done the session has fully ended (a waiting start relies on it).
                 let run = Task {
                     notify()
+                    if kind == .motion { lock.withLock { recorder }?(.began) }
                     let summary = await made.run(kind) { [weak self] event in self?.handle(event) }
                     finish(kind, summary)
                 }
@@ -209,14 +215,18 @@ public final class LiveModel: @unchecked Sendable {
             switch next {
             case .wait(let ending): await ending.value   // then every check again
             case .run(let run): return await run.value
+            case .noRing:   // GEST-1: a recorder waiting for a session is told that none comes
+                if kind == .motion { lock.withLock { recorder }?(.ended(.noRing)) }
+                return notify()
             case .refused: return notify()
             }
         }
     }
 
-    private enum Next { case wait(Task<Void, Never>), run(Task<Void, Never>), refused }
+    private enum Next { case wait(Task<Void, Never>), run(Task<Void, Never>), noRing, refused }
 
     private func finish(_ kind: LiveKind, _ summary: LiveSummary) {
+        if kind == .motion { lock.withLock { recorder }?(.ended(summary.end)) }   // before a next session can begin
         let (gestures, retry): (String?, (ms: UInt64, number: Int)?) = lock.withLock {
             running = nil
             current = nil
@@ -237,7 +247,7 @@ public final class LiveModel: @unchecked Sendable {
                     motion.teaching = nil
                 }
             }
-            return (kind == .motion ? recognizer.stats.line() : nil, retry)
+            return (kind == .motion && recorder == nil ? recognizer.stats.line() : nil, retry)
         }
         if let gestures { log?.note("ble", "\(gestures)") }
         notify()
@@ -282,7 +292,7 @@ public final class LiveModel: @unchecked Sendable {
     private func ensure() {
         let wanted: (kind: LiveKind, asked: Int)? = lock.withLock {
             guard inFront, !background else { return nil }
-            let kind: LiveKind = motionOpen ? .motion : .heartRate
+            let kind = self.wanted
             guard !holds(kind), !blocked.contains(kind), running == nil || stopping else { return nil }
             retryNumber += 1   // a retry planned before does nothing
             return (kind, stops)
@@ -329,9 +339,32 @@ public final class LiveModel: @unchecked Sendable {
             motionHeld = false
             sheetOpen = false   // the sheet is this screen's: it goes with it, whatever SwiftUI tells
             failures = 0
-            return true
+            return recorder == nil   // GEST-1: its screen, over this one, keeps the ring
         }
         guard changed else { return }
+        halt()
+        ensure()
+    }
+
+    /// GEST-1: "Record gestures" opened (`tap` gets the motion sessions' samples) or was left (nil: the next session
+    /// starts with a new recognizer, which saw nothing of the recording).
+    func record(_ tap: (@Sendable (MotionTap) -> Void)?) {
+        let restart: Bool = lock.withLock {
+            recorder = tap
+            return tap == nil || running != .motion || stopping   // stopping: what comes after it may be heart rate
+        }
+        guard restart else { return }
+        halt()
+        ensure()
+    }
+
+    /// GEST-1: a motion session from its start, also when Stop held motion or its last end could not clear by itself.
+    func freshMotion() {
+        lock.withLock {
+            motionHeld = false
+            blocked.remove(.motion)
+            failures = 0
+        }
         halt()
         ensure()
     }
@@ -442,6 +475,13 @@ public final class LiveModel: @unchecked Sendable {
     // MARK: Events
 
     private func handle(_ event: LiveEvent) {
+        if let recorder = lock.withLock({ recorder }) {
+            switch event {
+            case .motion(let samples): return recorder(.samples(samples))
+            case .motionGap: return recorder(.gap)
+            case .beat, .beatsStopped: break
+            }
+        }
         var redraw = false
         var detected = false
         var taught = false
@@ -463,6 +503,8 @@ public final class LiveModel: @unchecked Sendable {
                     let none = last.count == Self.invalidRun && !last.contains(where: \.valid)
                     heart.message = none ? "No reading" : heart.bpm == nil ? "Hold still…" : nil
                 }
+            case .motionGap:
+                break
             case .motion(let samples):
                 for sample in samples {
                     motion.trace.append(Vec3(Double(sample.x), Double(sample.y), Double(sample.z)) / 1000)

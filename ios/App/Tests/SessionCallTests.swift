@@ -168,20 +168,21 @@ final class SessionCallTests: XCTestCase {
         }
     }
 
-    /// Which requests have a limit: Today, the dashboard token and the sync log. Never one of the ring's.
+    /// Which requests have a limit: Today, the dashboard token, the sync log and the gesture recording. Never one of the ring's.
     func testOnlyTheDashboardAndTheSyncLogHaveALimit() async throws {
-        let transport = ScriptedTransport(Array(repeating: .failure(.network), count: 9))
+        let transport = ScriptedTransport(Array(repeating: .failure(.network), count: 10))
         let ring = ServerClient(address: testAddress, token: testToken, transport: transport)
         _ = await DashboardClient(address: testAddress, token: testDashboardToken, transport: transport, log: RecordingLog()).today(.latest)
         _ = await ring.dashboardToken(code: try XCTUnwrap(DashboardCode(typed: "ABCD-EFGH")))
         _ = await ring.sendSyncLog([1])
+        _ = await ring.sendGestureRecording([1])
         _ = await ring.upload(batch: [1])
         _ = await ring.statusCall()
         _ = try? await ring.ring(serial: "SYNTHETIC0001")
         _ = try? await ring.escrowKey(serial: "SYNTHETIC0001", keyHex: String(repeating: "a", count: 32))
         _ = try? await ring.markKeyVerified(serial: "SYNTHETIC0001", keySha256: String(repeating: "a", count: 64), offlineCopyConfirmed: false)
         _ = try? await ring.register(serial: "SYNTHETIC0001", hardwareId: nil, firmware: nil, bootloader: nil, api: nil, tz: "UTC", utcOffsetSeconds: 0, phoneNowMs: 0)
-        XCTAssertEqual(transport.requests.map(\.maxAnswerBytes), [524_288, 16_384, 16_384, nil, nil, nil, nil, nil, nil])
+        XCTAssertEqual(transport.requests.map(\.maxAnswerBytes), [524_288, 16_384, 16_384, 16_384, nil, nil, nil, nil, nil, nil])
     }
 
     /// The Apple-only delegate is not compiled here, so its source is read: it hands on exactly what HandingOn does.

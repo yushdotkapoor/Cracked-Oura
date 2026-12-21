@@ -46,6 +46,9 @@ DEVICE_ONLY = [
     # The sync log (amendment 31).
     ("POST", "/api/ring/v1/diagnostics"),
     ("POST", "/api/ring/v1/diagnostics/"),
+    # The gesture recordings (GEST-1).
+    ("POST", "/api/ring/v1/gesture-recordings"),
+    ("POST", "/api/ring/v1/gesture-recordings/"),
 ]
 SHARED = [("GET", "/api/ring/v1/status"), ("GET", "/api/ring/v1/rings/ABC123")]
 NOT_RING = ["/api/ingest/retry", "/api/ingest/zip", "/api/health", "/api/auth/status", "/api/ring/v1",
