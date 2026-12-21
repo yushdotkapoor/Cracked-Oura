@@ -87,7 +87,8 @@ final class BackgroundLinksTests: XCTestCase {
         let more = await soon(within: 0.3) { s.driver.starts.count > 3 }
         XCTAssertFalse(more, "\(s.driver.starts.count) starts")
         XCTAssertEqual(try s.world.ring("RINGA").retryStep, 1)
-        XCTAssertEqual(s.world.timers.count, 3, "the app's timer tries again, if it still runs")
+        // One timer per ring (delta review N2): each failure's timer replaced the one before, all for its next attempt.
+        XCTAssertEqual(s.world.timers.count, 1, "the app's timer tries again, if it still runs")
     }
 
     /// Review F5 (P6): Bluetooth goes off and comes on while the coordinator still counts the old connect as pending, so

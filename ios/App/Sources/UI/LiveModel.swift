@@ -1,7 +1,12 @@
 // LIVE-1: the "Live heart rate" and "Motion" screens of the Ring tab's menu. Platform independent; LiveViews.swift draws
-// them. One live session at a time, foreground only: leaving the screen, the app going to the background and the Stop
-// button all stop it (`stop`), and RingCore's LiveSession ends it at its own time limit. Nothing of the stream is kept
-// beyond the screen: the beats and samples live in memory, the session's counts go to the sync log (LiveSummary.line).
+// them. One live session at a time, foreground only. Nothing of the stream is kept: the beats and samples live in memory,
+// the session's counts go to the sync log (LiveSummary.line).
+//
+// LIVE-5: live runs whenever the app is in front (`phaseChanged`): heart rate, or motion while the Motion screen is open
+// (`motionScreen`). The background stops it; the next return to the front starts it again. An end that can clear by
+// itself is tried again after a back-off while the app is in front (`retries`); one that cannot waits for the next
+// return to the front. Stop holds its kind until then, or until Start (`resume`). A sync that is due always goes first
+// (RingLive), and live comes back at once when the drain ends (`ringFreed`).
 
 import Foundation
 import RingCore
@@ -67,22 +72,33 @@ public final class LiveModel: @unchecked Sendable {
     private var canSave: Bool
     private var current: LiveStreaming?
     private var running: LiveKind?
-    /// LIVE-4: the card that started the running session, so another card leaving does not stop it (`stop(owner:)`).
-    private var owner: UUID?
     /// LIVE-4: the running session, detached from the caller's task; `stopping` once asked to stop, so a start waits.
     private var runTask: Task<Void, Never>?
     private var stopping = false
-    /// LIVE-4 review, N1 and N2: the heart rate cards on screen, the `stop()` calls so far, the app's phase (`start`).
-    private var present: Set<UUID> = []
+    /// LIVE-4 review, N1 and N2: the stops so far (a start asked for before one begins nothing) and the app's phase.
     private var stops = 0
     private var background = false
+    /// LIVE-5: the app is in front (from `.active` until the background; `.inactive` on the way changes nothing).
+    private var inFront = false
+    /// LIVE-5: the kinds whose Stop was tapped: not started on their own until the next return to the front, or their
+    /// Start (review F4).
+    private var held: Set<LiveKind> = []
+    /// LIVE-5: the Motion screen is open: it takes the ring for motion.
+    private var motionOpen = false
+    /// LIVE-5: kinds whose last end cannot clear by itself: not started on their own until the next return to the front.
+    private var blocked: Set<LiveKind> = []
+    /// LIVE-5: ends in a row that were tried again (the back-off's step), and the number of the latest planned retry:
+    /// a start, a stop, the background or a newer retry makes an older one do nothing.
+    private var failures = 0
+    private var retryNumber = 0
+    private let sleep: @Sendable (_ ms: UInt64) async -> Void
     private var heart = HeartRatePage()
     private var motion = MotionPage()
     private var recognizer: MotionRecognizer
     private var actions: GestureActions
     private var trigger = GestureTrigger()
     /// When a Shortcut was last opened: none for `cooldown` after it, across sessions (the app comes back from Shortcuts
-    /// and the session starts again).
+    /// and, the Motion screen still open, the session starts again by itself: LIVE-5's return to the front).
     private var lastAction: TimeInterval?
     /// 5 s: when the app stays in front after an open (Shortcuts missing, the open refused) a gesture done again, or
     /// the next one of a series, does not run it again at once; once back from Shortcuts the new session's 3 s settle
@@ -96,13 +112,18 @@ public final class LiveModel: @unchecked Sendable {
     private struct Weak { weak var object: AnyObject? }
     private var framesSinceRedraw = 0
 
+    /// LIVE-5: the waits between tries of an end that can clear by itself, then the last one again.
+    static let backOffMs: [UInt64] = [2_000, 5_000, 15_000, 30_000]
+
     /// `make`: nil while no ring is paired. `onDetect`: the haptic. `log`: the Motion session's gesture line (GEST-0).
-    /// `openURL`, `now`: GEST-3's Shortcuts.
+    /// `openURL`, `now`: GEST-3's Shortcuts. `sleep`: the back-off's wait (a test's own).
     public init(make: @escaping @Sendable () -> LiveStreaming?, store: GestureStore, onDetect: @escaping @Sendable () -> Void = {},
                 log: Log? = nil, openURL: @escaping @Sendable (URL) -> Void = { _ in },
-                now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+                now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+                sleep: @escaping @Sendable (_ ms: UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0 * 1_000_000) }) {
         self.make = make
         self.log = log
+        self.sleep = sleep
         self.store = store
         self.onDetect = onDetect
         self.openURL = openURL
@@ -143,13 +164,14 @@ public final class LiveModel: @unchecked Sendable {
     /// would end it without its OFF and restore, leaving the ring streaming (LIVE-4 review, F1).
     ///
     /// A start that waited begins only if it is still wanted (LIVE-4 review, N1 and N2). Each is checked under the lock,
-    /// after the wait: the app is in front, `owner`'s card is on screen (`appeared`, `stop(owner:)`), and no `stop()` (the
-    /// Stop button, the Motion screen left) came since the start was asked for.
-    public func start(_ kind: LiveKind, owner: UUID? = nil) async {
-        let asked = lock.withLock { stops }
+    /// after the wait: the app is not in the background, and no stop (Stop, the Motion screen opened or left) came since
+    /// the start was asked for.
+    public func start(_ kind: LiveKind) async { await start(kind, asked: lock.withLock { stops }) }
+
+    private func start(_ kind: LiveKind, asked: Int) async {
         while true {
             let next: Next = lock.withLock {
-                guard !Task.isCancelled, !background, stops == asked, owner.map(present.contains) ?? true else { return .refused }
+                guard !Task.isCancelled, !background, stops == asked else { return .refused }
                 if running != nil { return stopping ? runTask.map(Next.wait) ?? .refused : .refused }
                 guard let made = make() else {
                     setMessage(kind, "Pair a ring first.")
@@ -157,7 +179,6 @@ public final class LiveModel: @unchecked Sendable {
                 }
                 running = kind
                 current = made
-                self.owner = owner
                 recentBeats = []
                 switch kind {
                 case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
@@ -190,14 +211,14 @@ public final class LiveModel: @unchecked Sendable {
     private enum Next { case wait(Task<Void, Never>), run(Task<Void, Never>), refused }
 
     private func finish(_ kind: LiveKind, _ summary: LiveSummary) {
-        let gestures: String? = lock.withLock {
+        let (gestures, retry): (String?, (ms: UInt64, number: Int)?) = lock.withLock {
             running = nil
             current = nil
-            self.owner = nil
             runTask = nil
             stopping = false
             recentBeats = []
-            let text = Self.text(summary.end, kind)
+            let retry = plan(kind, summary)
+            let text = Self.text(summary.end, kind) + (retry == nil ? "" : " " + Self.again)
             // Nothing measured stays on the page once the session ended (the app switcher's snapshot too).
             switch kind {
             case .heartRate: (heart.running, heart.message, heart.bpm) = (false, text, nil)
@@ -208,41 +229,127 @@ public final class LiveModel: @unchecked Sendable {
                     motion.teaching = nil
                 }
             }
-            return kind == .motion ? recognizer.stats.line() : nil
+            return (kind == .motion ? recognizer.stats.line() : nil, retry)
         }
         if let gestures { log?.note("ble", "\(gestures)") }
         notify()
+        if let retry {
+            Task { [weak self, sleep] in
+                await sleep(retry.ms)
+                guard let self, lock.withLock({ self.retryNumber == retry.number }) else { return }
+                ensure()
+            }
+        } else if summary.end == .stopped {
+            ensure()   // a switch between motion and heart rate whose own start was refused, at most
+        }
     }
 
-    /// The Stop button, leaving the Motion screen: the session stops, and a start still waiting for it begins nothing.
+    /// LIVE-5, under the lock, as a session ends: tried again after the back-off while the app is in front and not
+    /// held, if its end can clear by itself (`retries`); else the kind waits for the next return to the front.
+    private func plan(_ kind: LiveKind, _ summary: LiveSummary) -> (ms: UInt64, number: Int)? {
+        guard inFront, !background, !held.contains(kind), summary.end != .stopped else { return nil }
+        guard Self.retries(summary.end) else {
+            blocked.insert(kind)
+            return nil
+        }
+        if summary.durationMs > 0 { failures = 0 }   // it streamed: the back-off starts over
+        let ms = Self.backOffMs[min(failures, Self.backOffMs.count - 1)]
+        failures += 1
+        retryNumber += 1
+        return (ms, retryNumber)
+    }
+
+    /// LIVE-5: the ends that can clear by themselves. Ring setup (`wizard`) too: while it holds the ring a try is
+    /// refused without touching the radio (RingLive), and live comes back by itself once setup is done.
+    static func retries(_ end: LiveEnd) -> Bool {
+        switch end {
+        case .connectFailed, .linkLost, .busy, .sync, .timeLimit, .wizard: return true
+        case .stopped, .noBeats, .refused, .noRing, .latched, .authFailed, .guardRefused, .stateFailed: return false
+        }
+    }
+
+    /// LIVE-5: starts what is wanted now unless it runs: motion while the Motion screen is open, else heart rate. Nothing
+    /// while the app is not in front, after Stop, or for a kind whose last end cannot clear by itself. A session still
+    /// stopping is waited for (`start`).
+    private func ensure() {
+        let wanted: (kind: LiveKind, asked: Int)? = lock.withLock {
+            guard inFront, !background else { return nil }
+            let kind: LiveKind = motionOpen ? .motion : .heartRate
+            guard !held.contains(kind), !blocked.contains(kind), running == nil || stopping else { return nil }
+            retryNumber += 1   // a retry planned before does nothing
+            return (kind, stops)
+        }
+        guard let wanted else { return }
+        Task { await self.start(wanted.kind, asked: wanted.asked) }
+    }
+
+    /// The Stop button (shown while a session runs): the session stops, a start still waiting begins nothing, and its
+    /// kind (else the one wanted now) does not start on its own until the next return to the front or its Start (LIVE-5;
+    /// review F4: per kind, so a Stop of heart rate does not keep the Motion screen from motion, nor the reverse).
     public func stop() {
-        lock.withLock { stops += 1 }
-        stop { _ in true }
+        lock.withLock { _ = held.insert(running ?? (motionOpen ? .motion : .heartRate)) }
+        halt()
     }
 
-    /// LIVE-4: a heart rate card came on screen (`onAppear`); until `stop(owner:)` its starts are accepted.
-    public func appeared(_ owner: UUID) { lock.withLock { _ = present.insert(owner) } }
-
-    /// LIVE-4: a card went away (`onDisappear`). Its session stops, but only if that card started it: on a tab switch
-    /// SwiftUI may show the other tab's card (which starts its own) before the old one goes. A start of its own that has
-    /// not begun yet (waiting, or not yet run) begins nothing.
-    public func stop(owner: UUID) {
-        lock.withLock { _ = present.remove(owner) }
-        stop { $0 == owner }
+    /// LIVE-5, the Start button of `kind`'s screen (the heart rate card, the Motion screen): what is wanted starts
+    /// again, also when its last end could not clear by itself.
+    public func resume(_ kind: LiveKind) {
+        lock.withLock {
+            held.remove(kind)
+            blocked.remove(kind)
+            failures = 0
+        }
+        ensure()
     }
 
-    private func stop(if mine: (UUID?) -> Bool) {
-        lock.withLock { () -> LiveStreaming? in
-            guard let current, mine(owner) else { return nil }
+    /// LIVE-5 review F6: a drain ended (BackgroundCoordinator): the ring is free, so live tries now with its back-off
+    /// started over, instead of after a wait of up to 30 s that the drain's `busy` and `sync` ends stepped it to.
+    public func ringFreed() {
+        lock.withLock { failures = 0 }
+        ensure()
+    }
+
+    /// LIVE-5: the Motion screen opened (it takes the ring for motion) or was left (heart rate comes back, unless held).
+    /// Review F4: a Stop on the Motion screen holds motion while the screen is open; leaving it lets that go.
+    public func motionScreen(open: Bool) {
+        let changed: Bool = lock.withLock {
+            guard motionOpen != open else { return false }
+            motionOpen = open
+            if !open { held.remove(.motion) }
+            failures = 0
+            return true
+        }
+        guard changed else { return }
+        halt()
+        ensure()
+    }
+
+    /// The running session stops; a start asked for before begins nothing; a planned retry does nothing.
+    private func halt() {
+        let session: LiveStreaming? = lock.withLock {
+            stops += 1
+            retryNumber += 1
+            guard let current else { return nil }
             stopping = true
             return current
-        }?.stop()
+        }
+        session?.stop()
     }
 
-    /// The scene's phase (OuraRingApp): the background stops the session and starts none (foreground only).
-    public func phaseChanged(background: Bool) {
-        lock.withLock { self.background = background }
-        if background { stop { _ in true } }
+    /// The scene's phase (OuraRingApp). The background stops the session and starts none (foreground only); becoming
+    /// active after it (a cold start too) starts live again, clears Stop's hold and the kinds that could not clear by
+    /// themselves. `.inactive` on the way (Control Center, the app switcher) changes nothing.
+    public func phaseChanged(active: Bool, background: Bool) {
+        let front: Bool = lock.withLock {
+            self.background = background
+            let front = active && !inFront
+            if active { inFront = true }
+            if background { inFront = false }
+            if front { (held, blocked, failures) = ([], [], 0) }
+            return front
+        }
+        if background { halt() }
+        if front { ensure() }
     }
 
     /// The next three motions become the gesture `name`. Needs the Motion session running. A name a built-in or a
@@ -442,6 +549,8 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     static let notAvailable = "Live heart rate isn't available from this ring."
+    /// LIVE-5: after an end that is tried again.
+    static let again = "Live starts again by itself."
 
     static func text(_ end: LiveEnd, _ kind: LiveKind) -> String {
         switch end {
@@ -452,7 +561,7 @@ public final class LiveModel: @unchecked Sendable {
         case .sync: return "Stopped: a sync needed the ring."
         case .wizard: return "Stopped: ring setup needed the ring."
         case .linkLost: return "The link to the ring was lost."
-        case .busy: return "The ring is busy syncing. Try again in a minute."
+        case .busy: return "The ring is busy syncing."
         case .noRing: return "Pair a ring first."
         case .latched: return "Ring sync is stopped; the Ring tab says why."
         case .connectFailed: return "The ring could not be reached. Keep it near the phone and try again."
@@ -483,10 +592,30 @@ public struct LiveCardFace: Equatable, Sendable {
 
     /// The metric pages that get the card: those drawn as heart rate.
     public static func offered(_ route: MetricRoute) -> Bool { MetricFace.signal(route.id.text) == .heartRate }
+
+    /// LIVE-5: live shows on the dashboard's pages (Today, the heart rate metric pages) only while the dashboard is
+    /// unlocked: never while locked, nor before its access is set up.
+    public static func unlocked(_ state: DashboardState) -> Bool {
+        switch state {
+        case .loading, .loaded, .stale, .noData, .needsUpdate: return true
+        case .noServer, .noPasscode, .noAccess, .enteringCode, .asking, .accessFailed, .locked, .refused: return false
+        }
+    }
+
+    /// LIVE-5 review F5: the Ring menu's live heart rate screen while the dashboard is locked.
+    public static let lockedLine = "Live heart rate shows once the dashboard is unlocked on the Today tab."
+
+    /// LIVE-5: Today's live line, the rate only while one is flowing and the dashboard is unlocked; nil hides the line.
+    public static func today(_ page: LiveModel.HeartRatePage, _ state: DashboardState) -> String? {
+        guard unlocked(state), page.running, let bpm = page.bpm else { return nil }
+        return "\(bpm)"
+    }
 }
 
 /// The paired ring's live session in the app: the ring's pending connect is cancelled once the session holds the
-/// ring's slot (a pending connect would keep the link busy), and the arming is re-checked after it. The session runs
+/// ring's slot (a pending connect would keep the link busy), and the arming is re-checked after it. LIVE-5 review F1:
+/// that cancel takes away the wake at the ring's next attempt, so the coordinator is told (`liveTookRing`): a sync due by
+/// then takes the ring back at once, else a timer does at its time. The session runs
 /// inside a background task (audit A, item 4), so that a stop on the way to the background still sends OFF and the
 /// restore before iOS suspends the app; begun before the session, as a begin at the stop could come after the suspend.
 /// Its expiry stops the session.
@@ -496,11 +625,19 @@ struct RingLive: LiveStreaming {
     let services: AppServices
 
     func run(_ kind: LiveKind, onEvent: @escaping @Sendable (LiveEvent) -> Void) async -> LiveSummary {
+        // LIVE-5: live is always on while the app is in front, so it never takes the ring from a sync: one that is due or
+        // armed for now, a session or ring setup holding the ring, goes first. Nothing is touched and nothing logged; the
+        // model tries again after its back-off.
+        if services.syncGoesFirst(serial: serial) { return LiveSummary(kind: kind, end: .busy) }
         let links = services.links
+        let coordinator = services.coordinator!
         let serial = serial
         let session = session
         let endRunTime = await services.parts.runTime { session.stop() }
-        let summary = await session.run(kind, prepare: { links.cancel(serial: serial) }, onEvent: onEvent)
+        let summary = await session.run(kind, prepare: {
+            links.cancel(serial: serial)
+            coordinator.liveTookRing(serial: serial)
+        }, onEvent: onEvent)
         await endRunTime()
         services.coordinator.recheckArming()
         return summary
@@ -510,6 +647,13 @@ struct RingLive: LiveStreaming {
 }
 
 extension AppServices {
+    /// LIVE-5: whether a sync or ring setup comes before a live session now (`RingLive.run`).
+    func syncGoesFirst(serial: String) -> Bool {
+        if gate.pairingActive || gate.pairingWaits || gate.sessionRunning(serial: serial) || links.pending.contains(serial) { return true }
+        guard let state = try? state.read() else { return false }
+        return Schedule.due(state, serial: serial, nowMs: parts.clock.nowMs())
+    }
+
     /// LIVE-1: a live session of the paired ring (the first by serial), on its one transport; nil while none is paired.
     public func liveStream() -> LiveStreaming? {
         guard let serial = (try? state.read())?.rings.keys.sorted().first,

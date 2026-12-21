@@ -108,7 +108,7 @@ final class DetailViewSourceTests: XCTestCase {
         let app = try source("OuraRingApp.swift"), today = try source("TodayView.swift")
         for expected in [
             "NavigationStack(path: $navigation.todayPath) { TodayView(screen: screens.today,",
-            "go: { navigation.go($0) }) .navigationDestination(for: MetricRoute.self) { metric($0) }",
+            "go: { navigation.go($0) }, live: screens.live) .navigationDestination(for: MetricRoute.self) { metric($0) }",
             "NavigationStack(path: $navigation.sleepPath) { SleepView(dashboard: dashboard, choice: $navigation.night,",
             ".tag(AppNavigation.Pane.sleep)",
             "NavigationStack(path: $navigation.trendsPath) { TrendsView(dashboard: dashboard, weekEnd: $navigation.weekEnd,",

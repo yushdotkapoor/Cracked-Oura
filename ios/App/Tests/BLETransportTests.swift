@@ -705,11 +705,23 @@ final class BLETransportTests: XCTestCase {
         XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 101), .until(110),
                        "asking twice changes nothing")
         // The old connection's callback: it is the driver's own, so nothing is reported for it ...
-        XCTAssertTrue(cancels.disconnectArrived("ring"))
+        XCTAssertTrue(cancels.disconnectArrived("ring", at: 101.4))
         // ... and the waiting attempt goes on.
         XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: true, at: 101.5), .no)
         // From here on a disconnect of that ring is a real one.
-        XCTAssertFalse(cancels.disconnectArrived("ring"))
+        XCTAssertFalse(cancels.disconnectArrived("ring", at: 101.6))
+        XCTAssertEqual(cancels, PendingCancels(limit: 10))
+    }
+
+    /// LIVE-5, the live session's first connect: the app cancels the ring's pending connect (the system then has
+    /// the ring as disconnected at once) and connects straight away; the cancel's callback comes after the new
+    /// attempt has taken the peripheral. It is the cancel's, not the new attempt failing.
+    func testACancelledPendingConnectsLateCallbackIsNotTheNewAttemptFailing() {
+        var cancels = PendingCancels(limit: 10)
+        cancels.cancelled("ring", linkExisted: true, at: 100)   // it was connecting
+        XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: true, at: 100.01), .no, "no wait: the system has it disconnected")
+        XCTAssertTrue(cancels.disconnectArrived("ring", at: 100.4), "the late callback: the cancel's, nothing reported")
+        XCTAssertFalse(cancels.disconnectArrived("ring", at: 101), "a later one is real")
         XCTAssertEqual(cancels, PendingCancels(limit: 10))
     }
 
@@ -717,9 +729,9 @@ final class BLETransportTests: XCTestCase {
         // disconnect() with no connect() after it: the driver's own callback arrives and nothing asks.
         var cancels = PendingCancels(limit: 10)
         cancels.cancelled("ring", linkExisted: true, at: 100)
-        XCTAssertTrue(cancels.disconnectArrived("ring"), "the driver's own callback")
+        XCTAssertTrue(cancels.disconnectArrived("ring", at: 100.2), "the driver's own callback")
         // The next disconnect of that ring is a real one, to be reported ...
-        XCTAssertFalse(cancels.disconnectArrived("ring"), "a second callback is not the driver's own")
+        XCTAssertFalse(cancels.disconnectArrived("ring", at: 100.3), "a second callback is not the driver's own")
         // ... and a new attempt does not wait for a callback that has come.
         XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 100.5), .no)
         XCTAssertEqual(cancels, PendingCancels(limit: 10))
@@ -736,7 +748,7 @@ final class BLETransportTests: XCTestCase {
         XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 52.5), .no)
         XCTAssertEqual(cancels, PendingCancels(limit: 2.5))
         // ... so a callback that comes after all is reported, as an event of the new attempt.
-        XCTAssertFalse(cancels.disconnectArrived("ring"))
+        XCTAssertFalse(cancels.disconnectArrived("ring", at: 52.6))
         // An attempt that first asks after the limit has passed does not wait at all.
         cancels.cancelled("ring", linkExisted: true, at: 60)
         XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 75), .no)
@@ -753,26 +765,26 @@ final class BLETransportTests: XCTestCase {
     func testPendingCancelsAreKeptPerPeripheralAndCannotHoldAnAttemptForEver() {
         var cancels = PendingCancels()
         // Nothing cancelled: a disconnect is a real one, and nothing waits.
-        XCTAssertFalse(cancels.disconnectArrived("ring"))
+        XCTAssertFalse(cancels.disconnectArrived("ring", at: 1))
         XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 1), .no)
         // Cancelling what the system already has as disconnected brings no callback: nothing to wait for.
         cancels.cancelled("ring", linkExisted: false, at: 1)
         XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 1), .no)
-        XCTAssertFalse(cancels.disconnectArrived("ring"))
+        XCTAssertFalse(cancels.disconnectArrived("ring", at: 1))
         // Another ring is not held up by this one's cancel.
         cancels.cancelled("ring", linkExisted: true, at: 2)
         XCTAssertEqual(cancels.mustWait(for: "other", nowDisconnected: false, at: 2), .no)
-        XCTAssertFalse(cancels.disconnectArrived("other"))
-        // A callback that never came: once the system has the ring as disconnected the attempt goes on
-        // before the limit, and a disconnect after that is taken as real.
+        XCTAssertFalse(cancels.disconnectArrived("other", at: 2))
+        // Once the system has the ring as disconnected the attempt goes on before the limit; the record stays
+        // until then (LIVE-5), so a disconnect after the limit is taken as real.
         XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: true, at: 3), .no)
-        XCTAssertFalse(cancels.disconnectArrived("ring"))
+        XCTAssertFalse(cancels.disconnectArrived("ring", at: 12), "after the limit: a real one")
         // Bluetooth switched off: no callbacks are owed.
         cancels.cancelled("ring", linkExisted: true, at: 4)
         cancels.cancelled("other", linkExisted: true, at: 4)
         cancels.forgetAll()
         XCTAssertEqual(cancels.mustWait(for: "ring", nowDisconnected: false, at: 4), .no)
-        XCTAssertFalse(cancels.disconnectArrived("other"))
+        XCTAssertFalse(cancels.disconnectArrived("other", at: 4))
     }
 
     func testConnectFailures() async throws {
@@ -893,6 +905,48 @@ final class BLETransportTests: XCTestCase {
         await transport.disconnect()
         XCTAssertEqual(sink.lines.map(\.category), ["ble", "ble", "ble"])
         XCTAssertEqual(sink.lines.map(\.message), ["ready", "att error 15", "link ended"])
+    }
+
+    /// LIVE-5 review F2 (ii): a late answer to an earlier cancel that comes while a new connect holds the peripheral
+    /// is one line in fixed words, so the phone's sync log shows whether it happens; it ends nothing, and the connect
+    /// goes on. One reported for an attempt that is over is not logged.
+    func testALateCancelAnswerIsLoggedAndEndsNothing() async throws {
+        let driver = FakeDriver()
+        let sink = RecordingSink()
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId, log: SystemLog(sink: sink))
+        let done = Flag()
+        let task = Task {
+            try await transport.connect()
+            done.set()
+        }
+        await waitUntil("start") { driver.starts.count == 1 }
+        driver.emit(.lateCancelAnswer)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(done.isSet, "it ended nothing")
+        driver.emit(.ready(peripheralId: Self.ringId))
+        try await awaitedValue(of: task)
+        transport.handle(attempt: driver.lastAttempt + 7, event: .lateCancelAnswer)
+        XCTAssertEqual(sink.lines.map(\.message), ["a late answer to an earlier cancel: not this connect's end", "ready"])
+        await transport.disconnect()
+    }
+
+    /// Delta review N1: only "disconnected" can be the answer to the driver's own cancel. "Failed to connect" always
+    /// fails the attempt holding the peripheral again: absorbing a real one would leave a connect armed for now pending
+    /// with nothing to end it, and drains and live would stall. The driver is iOS only, so its callbacks are read here.
+    func testALateDisconnectIsTheCancelsAndAFailedConnectIsNot() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/BLETransport.swift")
+        guard let read = try? String(contentsOf: file, encoding: .utf8) else { throw XCTSkip("BLETransport.swift is not readable here") }
+        let text = read.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        XCTAssertTrue(text.contains("didFailToConnect failed: CBPeripheral, error: Error?) { guard failed === peripheral else { return } fail(.connectFailed) }"),
+                      "a failed connect fails the attempt")
+        XCTAssertEqual(text.components(separatedBy: "if ownCancelAnswered(").count - 1, 1, "one callback asks")
+        XCTAssertTrue(text.contains("error: Error?) { if ownCancelAnswered(gone) { return } guard gone === peripheral else { return }"))
+        XCTAssertTrue(text.contains("guard pendingCancels.disconnectArrived(p.identifier.uuidString, at: Self.now()) else { return false } if active, p === peripheral { emit(.lateCancelAnswer) }"))
+        // Bounded as before: an answer after the limit is a real one.
+        var cancels = PendingCancels(limit: 10)
+        cancels.cancelled("ring", linkExisted: true, at: 100)
+        XCTAssertFalse(cancels.disconnectArrived("ring", at: 110), "at the limit: the new attempt's own failure")
     }
 }
 

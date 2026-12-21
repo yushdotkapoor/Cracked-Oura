@@ -20,13 +20,16 @@ struct TodayView: View {
     let connect: () -> Void
     /// To a metric, the night on Sleep or the week on Trends.
     let go: (DashboardLink) -> Void
+    /// LIVE-5: the ring's live heart rate, a line above the page while a rate flows.
+    let live: LiveModel
     @StateObject private var redraw: Redraw
     @State private var tick = 0
     @Environment(\.scenePhase) private var scenePhase
 
     init(screen: TodayScreen, follow: @escaping (SyncStrip.Kind) -> Void, connect: @escaping () -> Void,
-         go: @escaping (DashboardLink) -> Void) {
+         go: @escaping (DashboardLink) -> Void, live: LiveModel) {
         self.screen = screen
+        self.live = live
         self.follow = follow
         self.connect = connect
         self.go = go
@@ -47,6 +50,7 @@ struct TodayView: View {
                 } else {
                     StateCard(face: face, dashboard: screen.dashboard, perform: perform)
                 }
+                TodayLiveLine(live: live, state: screen.dashboard.state)
                 if let page = face.page {
                     PageView(page: page, go: go)
                         .privacySensitive()
@@ -311,6 +315,41 @@ private struct CodeEntry: View {
     private func send() {
         let text = typed
         Task { await dashboard.submit(text) }
+    }
+}
+
+// MARK: - Live
+
+/// LIVE-5: the ring's live heart rate, one line headed "Live now" so it is never taken for the day's value; only while a
+/// rate flows and the dashboard is unlocked (LiveCardFace.today). Hidden unless the app is in front. `state` is passed as
+/// a value, so that the dashboard locking redraws the line at once, not at the next beat.
+private struct TodayLiveLine: View {
+    let live: LiveModel
+    let state: DashboardState
+    @StateObject private var redraw: Redraw
+    @Environment(\.scenePhase) private var scenePhase
+
+    init(live: LiveModel, state: DashboardState) {
+        self.live = live
+        self.state = state
+        _redraw = StateObject(wrappedValue: Redraw(owned: live.onChange(for:_:)))
+    }
+
+    var body: some View {
+        if let bpm = LiveCardFace.today(live.heartRate, state) {
+            GlowCard(tone: Theme.Palette.hr) {
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+                    Text(verbatim: "Live now").font(Theme.Typeface.label).foregroundStyle(Theme.Palette.textMuted)
+                    Spacer()
+                    Image(systemName: "heart.fill").foregroundStyle(Theme.Palette.hr).accessibilityHidden(true)
+                    Text(verbatim: bpm).font(Theme.Typeface.value).foregroundStyle(Theme.Palette.text)
+                    Text(verbatim: "bpm").font(Theme.Typeface.label).foregroundStyle(Theme.Palette.textMuted)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            .privacySensitive()
+            .opacity(scenePhase == .active ? 1 : 0)
+        }
     }
 }
 

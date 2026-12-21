@@ -2,7 +2,8 @@
 // sentence, the 30, 90 or 365 days under it, the days in the signal's colour over the usual band (a finger reads a day),
 // a score's contributors weakest first, and best, average and worst, on the shared dashboard's lock and states. It holds
 // no logic of its own: MetricFace (DashboardDetailScreens.swift) computes what is drawn. A heart rate page has the
-// ring's live heart rate on top (LIVE-4, LiveCardFace). Compiled only with Apple's SDK; not built on Linux.
+// ring's live heart rate on top (LIVE-4, LiveCardFace), never while the dashboard is locked (LIVE-5). Compiled only with
+// Apple's SDK; not built on Linux.
 //
 // Nothing of the metric shows unless the app is in front, so the app switcher's snapshot holds no health value.
 
@@ -34,8 +35,8 @@ struct MetricView: View {
         let face = dashboard.face(path)
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.gap) {
-                // LIVE-4: the ring's live heart rate above the day's, started as the page opens (LiveViews.swift).
-                if LiveCardFace.offered(route) { LiveHeartRateCard(model: live, startsAtOnce: true) }
+                // LIVE-4: the ring's live heart rate above the day's (LiveViews.swift); LIVE-5: not while locked.
+                if LiveCardFace.offered(route), LiveCardFace.unlocked(dashboard.state) { LiveHeartRateCard(model: live) }
                 DetailSection(face: face, dashboard: dashboard, perform: { dashboard.perform($0, paths: paths, connect: connect) }) {
                     if let metric = face.metric.map({ MetricFace($0) }) { MetricContent(metric: metric, days: $days) }
                 }

@@ -237,7 +237,10 @@ public struct LiveSummary: Equatable, Sendable {
     public func line() -> String {
         let unsubscribed = unsubscribeStatus.map { ", unsubscribe status \($0)" } ?? ""
         let stopped = offAcked.map { "; off \($0 ? "acked" : "not acked"), restore status \(restoreStatus ?? "none")\(unsubscribed)" } ?? ""
-        if cleanup { return "live \(kind.rawValue) cleanup: ended: \(end.rawValue)\(stopped)" }
+        // LIVE-5: a connect that ran out of time (30 s) is told apart from one that failed at once; both end as
+        // `connectFailed`.
+        let ended = end == .connectFailed && failure == .error(reason: "connect timed out") ? "connect timed out" : end.rawValue
+        if cleanup { return "live \(kind.rawValue) cleanup: ended: \(ended)\(stopped)" }
         let what: String
         switch kind {
         case .motion:
@@ -252,7 +255,7 @@ public struct LiveSummary: Equatable, Sendable {
                 + ", subscription status \(subscribeStatus ?? "none"), tags \(seen)"
                 + ", 2f28 ring 5 valid share \(Self.share(plausible28, of: words28)), beats from \(source)"
         }
-        return "live \(kind.rawValue): \(durationMs / 1000) s, ended: \(end.rawValue); \(what)\(stopped)"
+        return "live \(kind.rawValue): \(durationMs / 1000) s, ended: \(ended); \(what)\(stopped)"
     }
 }
 
@@ -371,11 +374,12 @@ public final class LiveSession: @unchecked Sendable {
             summary.end = .noRing
             return summary
         }
+        // LIVE-5 review F1: before the check, as the app's `prepare` yields the ring to a sync that is due by now.
+        prepare()
         if let asked, !summary.cleanup {   // audit A, nit 6: a stop before the connect connects nothing
             summary.end = asked
             return summary
         }
-        prepare()
         let authed = summary
         let opened = await RingLink.withConnection(transport: deps.transport, clock: deps.clock,
                                                    connectTimeoutMs: Self.connectTimeoutMs, sender: sender) { link in

@@ -98,6 +98,8 @@ public final class AppScreens: @unchecked Sendable {
                             progress: services.progress)
         live = LiveModel(make: { services.liveStream() }, store: GestureStore(files: parts.files), onDetect: haptic, log: parts.log,
                          openURL: openURL)
+        let live = live
+        services.setDrainEnded { _ in live.ringFreed() }   // LIVE-5 review F6
         let wizard = wizard
         services.setRetryPending { serial in await wizard.retryPending(serial: serial) }
     }
