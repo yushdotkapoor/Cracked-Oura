@@ -9,7 +9,7 @@
 -- Statement 1: tag presence per upload day (the server's receive day, models.py RingUploadBatch.received_at_ms).
 SELECT printf('0x%02x', r.tag) AS tag,
        CASE WHEN r.tag = 0x61 THEN 'decoded (0x24 only)'
-            WHEN r.tag IN (0x42, 0x85, 0x46, 0x75, 0x5d, 0x80, 0x47, 0x76) THEN 'decoded'
+            WHEN r.tag IN (0x42, 0x85, 0x46, 0x75, 0x5d, 0x80, 0x47, 0x76, 0x72, 0x60) THEN 'decoded'
             ELSE 'stored only' END AS status,
        date(b.received_at_ms / 1000, 'unixepoch', 'localtime') AS upload_day,
        COUNT(*) AS records

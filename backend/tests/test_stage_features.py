@@ -113,3 +113,32 @@ def test_hr_bins_and_derive_agree_at_the_30_percent_edge(ibi, kept):
     assert (bins != [None]) is bool(derived) is kept
     if kept:
         assert half_up(Fraction(bins[0])) == derived[0].hr_bpm
+
+
+# The WP-E fixtures of the derive tests (test_ring_derive.py), each a list of 0x60 records 30 s apart from W0.
+def _wpe_fixtures() -> list:
+    from test_ring_derive import alt
+
+    tail = []
+    for position, amplitude, ibi_ms in ((19, 0, 550), (18, 0, 550), (17, 0, 550), (19, 5, 550), (19, 0, 600)):
+        beats = alt(19, 560, 580)
+        beats.insert(position, (ibi_ms, amplitude))
+        tail.append([beats])
+    return [[alt(12), alt(12)], [alt(20)], [alt(19)], [[1300] + alt(19)], [[1301] + alt(19)],
+            [[2000] + alt(19, 1590, 1610)], [[2001] + alt(19, 1590, 1610)], [[300] + alt(19, 300, 320)],
+            [[299] + alt(19, 300, 320)], *tail, [alt(19), [600, 600, 600, 600, 600, 1000]],
+            [alt(19), [1300] * 6], [alt(19), [1400] * 6], [alt(12, 1000, 1040), [1200, 2500] + alt(10, 1000, 1040)],
+            [alt(20, 950, 970)], [[1000] * 24]]
+
+
+@pytest.mark.parametrize("records", _wpe_fixtures())
+def test_hr_bins_match_derive_on_the_wpe_fixtures(records):
+    from test_ring_derive import W0, ibi
+
+    samples = [ibi(W0 + 30_000 * k, 7000 + k, r) for k, r in enumerate(records)]
+    derived = derive._ibi_pairs(samples, None, set())
+    bins = sf.hr_bins(sf.kept_beats(samples), W0, W0 + 10 * MIN)
+    for pair in derived:
+        assert half_up(Fraction(bins[(pair.unix_ms - derive.HR_BIN_MS - W0) // derive.HR_BIN_MS])) == pair.hr_bpm
+    # A bin derive emits is defined here; a bin derive drops for rmssd reasons only may still be defined here.
+    assert len([b for b in bins if b is not None]) >= len(derived)

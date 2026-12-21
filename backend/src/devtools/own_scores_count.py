@@ -32,9 +32,9 @@ serial or date is printed.
 Statement 7 (the sleep-stage design, S0) checks the ring's night inputs for staging: per long ring night, the window
 from 30 min after the session start to its end, its 5-min HR bins from kept 0x60 beats, the kept-beat share, the
 30-s epoch coverage, the 0x72 v1 clamp block, the share of 0x47-only epochs and the HR cycle period. It prints
-counts, p10/p50/p90 over the nights in scope ("-" under 5 nights), a verdict and a motion line, never a night's own
-value. It runs in its own try: any exception there becomes the one line "statement7, error, <class>" and
-statements 1-6 still print.
+counts, only quantiles (p10/p50/p90) over >= 5 unlabelled nights in scope ("-" under 5), a verdict and a motion
+line. It runs in its own try: any exception there becomes the one tab-separated line "statement7<TAB>error<TAB>
+<class name>" and statements 1-6 still print.
 """
 
 from __future__ import annotations
@@ -403,9 +403,9 @@ def statement7_lines(conn: sqlite3.Connection) -> list[tuple[str, ...]]:
             "SELECT d.id, s.id, s.time_in_bed FROM sleep_session AS s "
             "JOIN ring_device AS d ON substr(s.id, 1, length(d.serial) + 6) = 'ring-' || d.serial || '-' "
             "WHERE s.sleep_algorithm_version LIKE 'ring-motion-%' AND s.type = 'long_sleep' "
-            "AND s.time_in_bed IS NOT NULL ORDER BY s.id").fetchall():
+            "ORDER BY s.id").fetchall():
         start_ms = int(session_id.rsplit("-", 1)[1]) * 1000   # derive's id: ring-<serial>-<start_ms // 1000>
-        end_ms = start_ms + int(time_in_bed) * 1000
+        end_ms = start_ms + int(time_in_bed or 0) * 1000   # no time_in_bed: an empty window, excluded_short
         window = start_ms + S7_SKIP_MS
         kept = beats.get(ring_id, [])
         bins = stage_features.hr_bins(kept, window, end_ms)
@@ -434,9 +434,11 @@ def statement7_lines(conn: sqlite3.Connection) -> list[tuple[str, ...]]:
 
     n = len(cycles)
     q = {name: _q3(values) for name, values in metrics.items()}
+    shown = {name: float(_f4(values[1])) if values[1] is not None else 0 for name, values in q.items()}
+    # The bars and the motion line compare the p50 as printed (4 decimals): what is shown and decided agree.
     fails = [name for name, ok in (("nights", n >= S7_NIGHTS_MIN),
-                                   ("kept", (q["kept_beat_share"][1] or 0) >= S7_KEPT_MIN),
-                                   ("coverage", (q["epoch_coverage"][1] or 0) >= S7_COVERAGE_MIN)) if not ok]
+                                   ("kept", shown["kept_beat_share"] >= S7_KEPT_MIN),
+                                   ("coverage", shown["epoch_coverage"] >= S7_COVERAGE_MIN)) if not ok]
     in_band = sum(c is not None and S7_CYCLE_BAND[0] <= c <= S7_CYCLE_BAND[1] for c in cycles)
     clamp = q["v1_clamp_block"][1]
     return [("statement7", "nights_in_scope", "excluded_short", "excluded_coverage"),
@@ -445,7 +447,7 @@ def statement7_lines(conn: sqlite3.Connection) -> list[tuple[str, ...]]:
             *((name, *(_f4(v) for v in values)) for name, values in q.items()),
             ("cycle_in_band", str(in_band), str(n), _f4(in_band / n if n else None)),
             ("verdict", "FAIL" if fails else "PASS", ",".join(fails) or "none"),
-            ("motion", "KEEP" if clamp is not None and clamp <= S7_MOTION_MAX else "DROP")]
+            ("motion", "KEEP" if clamp is not None and float(_f4(clamp)) <= S7_MOTION_MAX else "DROP")]
 
 
 def run(db_path: Path) -> list[str]:

@@ -616,12 +616,14 @@ def test_kappa_and_quantile():
 NIGHT7_MS = 340 * 60_000          # 5 h 40 min: a 5 h 10 min window after the first 30 min, 62 HR bins
 
 
-def _stage_ring(nights: int, beats: bool = True, acm: bool = True, nap: bool = False, gap_min: int = 0) -> Path:
+def _stage_ring(nights: int, beats: bool = True, acm: bool = True, nap: bool = False, gap_min: int = 0,
+                other_ring: bool = False) -> Path:
     """
     `nights` long nights from 04:00 UTC on consecutive days through the real pipeline, and the database path.
     Each night: a 0x60 record every 6 s (six beats at 60 + 4 sin(2 pi t / 90 min) bpm, +-10 ms alternating), except
     a gap of `gap_min` x k minutes on night k; 0x47 every 30 s in the first 40 min; 0x72 every 30 s after them, v1 =
-    0.05 + (slot % 40) / 100 (no ties). `nap`: a 2-hour nap after night 0 with the same 0x60.
+    0.05 + (slot % 40) / 100 (no ties). `nap`: a 2-hour nap after night 0 with the same 0x60. `other_ring`: a second
+    ring with no session but 0x60 at 120 bpm every 6 s and 0x72 with v1 = 5 every 30 s through the same nights.
     """
     import math
 
@@ -651,6 +653,24 @@ def _stage_ring(nights: int, beats: bool = True, acm: bool = True, nap: bool = F
     for n, at in enumerate(range(0, len(records), 8000)):   # wire.MAX_RECORDS per batch
         ring.upload(records[at:at + 8000], received_ms=ms(2025, 12, 3 + nights, 13) + n * 1000)
     ring.run()
+    if other_ring:   # one active ring at a time: A ends, then B's records are dated back into A's nights
+        from backend.src.ring import store
+        from test_ring_pipeline import tx
+
+        end = ms(2025, 12, 3 + nights, 12, 30)
+        with tx() as c:
+            store.end_ownership(c, ring.serial, end, ring.now, force=True)
+        other = Ring(end, tz="America/New_York", serial="PIPE0002")
+        records = anchors_every(origin, ms(2025, 12, 3), ms(2025, 12, 3 + nights, 12), step_ms=HOUR)
+        for s, e in windows:
+            fast, still = layouts.encode_ibi_amplitude([(490, 8), (510, 8)] * 3), [0.2, 5.0, 0.2, 0, 0, 0]
+            records += [wrec(s + i * 6000 + 3500 - origin, 0x60, fast) for i in range((e - s) // 6000)]
+            records += [wrec(s + slot * 30_000 + 1500 - origin, 0x72, layouts.encode_sleep_acm(still))
+                        for slot in range((e - s) // 30_000)]
+        records.sort(key=lambda r: r.ring_ms)
+        for n, at in enumerate(range(0, len(records), 8000)):
+            other.upload(records[at:at + 8000], received_ms=ms(2025, 12, 3 + nights, 14) + n * 1000)
+        other.run()
     return Path(own_scores_count.paths.get_user_data_dir()) / "oura_database.db"
 
 
@@ -783,3 +803,59 @@ def test_a_statement_7_fault_is_one_line_and_statements_1_to_6_still_print(plant
     out = capsys.readouterr().out
     assert out == "\n".join(_without7(good) + [f"statement7\terror\t{error}", ""]) + "\n"
     assert "PLANTED" not in out and "2025-12-06 " not in out   # the exception's text never prints
+
+
+# --- S0 review ffa76b3e follow-up ---
+
+def test_statement_7_uses_only_each_nights_own_ring(pipeline_env):  # noqa: F811
+    # Ring B has no session but 0x60 at 120 bpm and 0x72 with v1 = 5 through ring A's nights: mixing B's beats into
+    # A's nights would raise the kept share, mixing B's 0x72 would make every epoch's v1 5 (clamp block 1).
+    block = _block7(own_scores_count.run(_stage_ring(5, other_ring=True)))
+    assert block[1] == "statement7\t5\t0\t0"
+    assert re.fullmatch(r"kept_beat_share\t1\.00[0-9]{2}\t1\.00[0-9]{2}\t1\.00[0-9]{2}", block[3])
+    assert block[5] == "v1_clamp_block\t0.7500\t0.7500\t0.7500"
+
+
+def test_statement_7_counts_a_night_without_time_in_bed_as_excluded_short(pipeline_env):  # noqa: F811
+    db = _stage_ring(5)
+    conn = sqlite3.connect(db)
+    conn.execute("UPDATE sleep_session SET time_in_bed = NULL WHERE id = (SELECT MIN(id) FROM sleep_session)")
+    conn.commit()
+    conn.close()
+    assert _block7(own_scores_count.run(db))[1] == "statement7\t4\t1\t0"
+
+
+@pytest.mark.parametrize("share, shown, kept_fails", [(0.69996, "0.7000", False), (0.69994, "0.6999", True)])
+def test_statement_7_verdict_reads_the_printed_p50(pipeline_env, monkeypatch, share, shown,  # noqa: F811
+                                                   kept_fails):
+    from backend.src.ring import stage_features
+
+    db = _stage_ring(10)
+    monkeypatch.setattr(stage_features, "kept_share", lambda *a: share)
+    block = _block7(own_scores_count.run(db))
+    assert block[3] == f"kept_beat_share\t{shown}\t{shown}\t{shown}"
+    assert block[8] == ("verdict\tFAIL\tkept" if kept_fails else "verdict\tPASS\tnone")
+
+
+def test_statement_1_labels_0x60_and_0x72_decoded(pipeline_env):  # noqa: F811
+    lines = own_scores_count.run(_stage_ring(1))
+    status = {line.split("\t")[0]: line.split("\t")[1] for line in lines[1:lines.index("")]}
+    assert status["0x60"] == status["0x72"] == status["0x47"] == "decoded"
+
+
+def test_statement_1_decoded_list_is_decode_records_tags():
+    from backend.src.ring import layouts as ring_layouts
+
+    sql = own_scores_count.statements(own_scores_count.SQL_PATH.read_text())[0]
+    listed = re.search(r"WHEN r\.tag IN \(([^)]*)\) THEN 'decoded'", sql).group(1)
+    assert {int(t, 16) for t in listed.split(", ")} | {0x61} == set(ring_layouts.DECODED_TAGS)
+
+
+@pytest.mark.parametrize("block, shown, motion", [(0.80004, "0.8000", "KEEP"), (0.80006, "0.8001", "DROP")])
+def test_statement_7_motion_reads_the_printed_p50(pipeline_env, monkeypatch, block, shown, motion):  # noqa: F811
+    from backend.src.ring import stage_features
+
+    db = _stage_ring(5)
+    monkeypatch.setattr(stage_features, "clamp_block", lambda *a: block)
+    lines = _block7(own_scores_count.run(db))
+    assert lines[5] == f"v1_clamp_block\t{shown}\t{shown}\t{shown}" and lines[9] == f"motion\t{motion}"
