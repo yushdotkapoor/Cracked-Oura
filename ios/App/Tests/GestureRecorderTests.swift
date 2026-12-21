@@ -225,20 +225,51 @@ final class GestureRecorderTests: XCTestCase {
 
     /// The screen left and opened again while the old session is still ending: motion comes next, not heart rate.
     func testOpenedAgainAtOnceItStillGetsMotion() async throws {
-        for _ in 0 ..< 25 {   // which of two waiting starts goes first is the scheduler's choice
-            let w = World()
-            await w.open()
-            let old = try XCTUnwrap(w.lives.last), before = w.lives.count
-            old.stopsSlowly = true
-            w.recorder.close()
-            w.recorder.open()
-            for _ in 0 ..< 200 { await Task.yield() }
-            old.stopsSlowly = false
-            old.stop()
-            await waitUntil("the next session") { w.lives.count > before && w.lives.last?.played == true }
-            XCTAssertEqual(w.lives.last?.runs, [.motion])
-            await w.end()
+        let w = World()
+        await w.open()
+        let old = try XCTUnwrap(w.lives.last), before = w.lives.count
+        old.stopsSlowly = true
+        w.recorder.close()
+        XCTAssertEqual(old.stops, 1)
+        w.recorder.open()
+        XCTAssertEqual(old.stops, 2, "stopped again: the heart rate start that waits for its end is void")
+        old.stopsSlowly = false
+        old.stop()
+        await waitUntil("the next session") { w.lives.count > before && w.lives.last?.played == true }
+        XCTAssertEqual(w.lives.last?.runs, [.motion])
+        await w.end()
+    }
+
+    /// Record with no ring paired says so and is ready again, instead of connecting for ever.
+    func testRecordWithoutARingSaysSo() async throws {
+        let files = LiveMemoryFiles()
+        let live = LiveModel(make: { nil }, store: GestureStore(files: files))
+        let recorder = GestureRecorder(live: live, files: files, upload: { _ in nil })
+        live.phaseChanged(active: true, background: false)
+        recorder.open()
+        recorder.record()
+        await waitUntil("told") { recorder.page.phase == .ready }
+        XCTAssertTrue(recorder.page.message?.hasPrefix("Pair a ring first.") ?? false, recorder.page.message ?? "none")
+        recorder.close()
+    }
+
+    /// Where the phone goes, for each step: out of the ring hand wherever a cue buzzes, and in use on a walk.
+    func testEachStepSaysWhereThePhoneGoes() throws {
+        for label in GestureLabel.allCases {
+            let place = label.phonePlace
+            switch label {
+            case .clap, .doubleClap: XCTAssertTrue(place.contains("lay the phone down") && place.contains("not on your lap"), place)
+            case .doubleTap: XCTAssertTrue(place.contains("other hand, not on the table"), place)
+            case .typing: XCTAssertTrue(place.contains("as you normally do"), place)
+            case .walking: XCTAssertTrue(place.contains("other hand with the screen on. Don't lock it"), place)
+            default: XCTAssertTrue(place.contains("out of your ring hand"), place)
+            }
         }
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/UI/RecordGesturesView.swift")
+        let view = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(view.contains("note(label.phonePlace)"), "in the step's card, in every phase")
+        XCTAssertTrue(view.contains("note(Self.phone)"), "above the steps, before Record")
+        XCTAssertTrue(view.contains("keep the phone out of your ring hand. Each step says where the phone goes."))
     }
 
     /// Any one step fits a session with the margin.

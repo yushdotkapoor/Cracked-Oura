@@ -45,6 +45,18 @@ public enum GestureLabel: String, Codable, CaseIterable, Sendable {
         }
     }
 
+    /// Where the phone goes: the cue's buzz must not reach the ring, and a walk must keep the link and the screen.
+    public var phonePlace: String {
+        switch self {
+        case .wave, .flick, .twist, .snap, .doubleSnap, .resting:
+            return "Keep the phone out of your ring hand: hold it in the other hand, or lay it where you can see it."
+        case .doubleTap: return "Hold the phone in your other hand, not on the table you tap."
+        case .clap, .doubleClap: return "You need both hands: lay the phone down where you can see it, not on your lap."
+        case .typing: return "Use the phone or a keyboard as you normally do, with this screen open. The phone does not buzz."
+        case .walking: return "Carry the phone in your other hand with the screen on. Don't lock it or put it in a pocket."
+        }
+    }
+
     /// The samples of a complete step, and the positions of its cues. Paced by the stream itself (~49 samples a second),
     /// so a cue's position is exact and a stream that stalls gives no cue.
     static let second = 49

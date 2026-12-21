@@ -271,6 +271,16 @@ def test_the_export_refuses_a_path_inside_a_git_repository(api, capsys, monkeypa
     assert not list(tmp_path.rglob("a.json"))
 
 
+def test_the_export_refuses_a_link_that_leads_to_itself(api, capsys, monkeypatch, tmp_path):
+    _, client = api.device()
+    assert _send(client).status_code == 204
+    loop = tmp_path / "loop"
+    loop.symlink_to(loop)
+    for out in (loop, loop / "a.json"):
+        r = _cli(capsys, monkeypatch, "export-gestures", out)
+        assert r.code == 1 and r.err.startswith("Error: ") and str(MARK) not in r.err, out
+
+
 def test_the_delete_shows_asks_and_deletes(api, capsys, monkeypatch):
     device_id, client = api.device()
     assert _send(client, body(step("wave"), step("typing"))).status_code == 204

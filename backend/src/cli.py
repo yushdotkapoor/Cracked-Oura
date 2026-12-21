@@ -1415,7 +1415,11 @@ def _cmd_ring_export_gestures(args: argparse.Namespace) -> int:
     if _refuse_root("export-gestures"):
         return 1
     out = Path(args.file)
-    if _in_git_repository(out):
+    try:
+        inside = _in_git_repository(out)
+    except (OSError, RuntimeError):  # RuntimeError: links that lead back to themselves (Path.resolve)
+        return _error(f"{out} cannot be used: its path cannot be followed. Nothing was written.")
+    if inside:
         return _error(f"{out} lies inside a git repository. The recordings must never be committed: name a file "
                       "outside it.")
     try:

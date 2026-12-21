@@ -186,7 +186,7 @@ public final class LiveModel: @unchecked Sendable {
                 guard let made = make() else {
                     setMessage(kind, "Pair a ring first.")
                     if kind == .heartRate { heart.canTryAgain = true }
-                    return .refused
+                    return .noRing
                 }
                 running = kind
                 current = made
@@ -215,12 +215,15 @@ public final class LiveModel: @unchecked Sendable {
             switch next {
             case .wait(let ending): await ending.value   // then every check again
             case .run(let run): return await run.value
+            case .noRing:   // GEST-1: a recorder waiting for a session is told that none comes
+                if kind == .motion { lock.withLock { recorder }?(.ended(.noRing)) }
+                return notify()
             case .refused: return notify()
             }
         }
     }
 
-    private enum Next { case wait(Task<Void, Never>), run(Task<Void, Never>), refused }
+    private enum Next { case wait(Task<Void, Never>), run(Task<Void, Never>), noRing, refused }
 
     private func finish(_ kind: LiveKind, _ summary: LiveSummary) {
         if kind == .motion { lock.withLock { recorder }?(.ended(summary.end)) }   // before a next session can begin
