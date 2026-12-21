@@ -21,7 +21,7 @@ struct LiveHeartRateCard: View {
     init(model: LiveModel, startsAtOnce: Bool = false) {
         self.model = model
         self.startsAtOnce = startsAtOnce
-        _redraw = StateObject(wrappedValue: Redraw(model.onChange))
+        _redraw = StateObject(wrappedValue: Redraw(owned: model.onChange(for:_:)))
     }
 
     var body: some View {

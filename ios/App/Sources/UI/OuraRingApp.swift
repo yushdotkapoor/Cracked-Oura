@@ -204,6 +204,11 @@ private struct RingMenu: ViewModifier {
     init(_ hook: (@escaping @Sendable () -> Void) -> Void) {
         hook { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
     }
+
+    /// LIVE-4: for a model that drops an observer once its Redraw is gone (LiveModel).
+    init(owned hook: (AnyObject, @escaping @Sendable () -> Void) -> Void) {
+        hook(self) { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
+    }
 }
 
 struct WizardView: View {

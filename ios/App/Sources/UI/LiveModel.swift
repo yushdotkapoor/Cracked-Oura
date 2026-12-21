@@ -61,12 +61,18 @@ public final class LiveModel: @unchecked Sendable {
     private var running: LiveKind?
     /// LIVE-4: the card that started the running session, so another card leaving does not stop it (`stop(owner:)`).
     private var owner: UUID?
+    /// LIVE-4: the running session, detached from the caller's task; `stopping` once asked to stop, so a start waits.
+    private var runTask: Task<Void, Never>?
+    private var stopping = false
     private var heart = HeartRatePage()
     private var motion = MotionPage()
     private var recognizer: MotionRecognizer
     private var recentBeats: [LiveBeat] = []
-    /// LIVE-4: one per drawn card or screen; the Ring tab's and a metric page's can both be alive in their tabs.
-    private var changed: [@Sendable () -> Void] = []
+    /// The Motion screen's observer, replaced by the next (as before LIVE-4).
+    private var changed: @Sendable () -> Void = {}
+    /// LIVE-4: one per heart rate card, dropped once its owner is gone; the Ring tab's and a metric page's can both be alive.
+    private var observers: [(owner: Weak, body: @Sendable () -> Void)] = []
+    private struct Weak { weak var object: AnyObject? }
     private var framesSinceRedraw = 0
 
     /// `make`: nil while no ring is paired. `onDetect`: the haptic.
@@ -81,17 +87,35 @@ public final class LiveModel: @unchecked Sendable {
         motion.gestures = rows()
     }
 
-    public func onChange(_ body: @escaping @Sendable () -> Void) { lock.withLock { changed.append(body) } }
-    private func notify() { for body in lock.withLock({ changed }) { body() } }
+    public func onChange(_ body: @escaping @Sendable () -> Void) { lock.withLock { changed = body } }
+
+    /// LIVE-4: `body` is called on each change while `owner` lives.
+    public func onChange(for owner: AnyObject, _ body: @escaping @Sendable () -> Void) {
+        lock.withLock {
+            observers.removeAll { $0.owner.object == nil }
+            observers.append((Weak(object: owner), body))
+        }
+    }
+
+    private func notify() {
+        let bodies = lock.withLock {
+            observers.removeAll { $0.owner.object == nil }
+            return [changed] + observers.map(\.body)
+        }
+        for body in bodies { body() }
+    }
 
     public var heartRate: HeartRatePage { lock.withLock { heart } }
     public var motionPage: MotionPage { lock.withLock { motion } }
     public var isRunning: Bool { lock.withLock { running != nil } }
 
-    /// Starts a session of `kind` unless one runs. Returns once it has ended.
+    /// Starts a session of `kind` unless one runs; one that is stopping is waited for first. Returns once it has ended.
+    /// A cancelled caller starts nothing, and the session runs detached from the caller's task: a cancel reaching RingCore
+    /// would end it without its OFF and restore, leaving the ring streaming (LIVE-4 review, F1).
     public func start(_ kind: LiveKind, owner: UUID? = nil) async {
-        let session: LiveStreaming? = lock.withLock {
-            guard running == nil else { return nil }
+        while let ending = lock.withLock({ stopping ? runTask : nil }) { _ = await ending.value }
+        let run: Task<Void, Never>? = lock.withLock {
+            guard !Task.isCancelled, running == nil else { return nil }
             guard let made = make() else {
                 setMessage(kind, "Pair a ring first.")
                 return nil
@@ -104,15 +128,25 @@ public final class LiveModel: @unchecked Sendable {
             case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
             case .motion: (motion.running, motion.message, motion.trace) = (true, nil, [])
             }
-            return made
+            // Its end is handled inside, so once it is done the session has fully ended (a waiting start relies on it).
+            runTask = Task {
+                notify()
+                let summary = await made.run(kind) { [weak self] event in self?.handle(event) }
+                finish(kind, summary)
+            }
+            return runTask
         }
-        notify()
-        guard let session else { return }
-        let summary = await session.run(kind) { [weak self] event in self?.handle(event) }
+        guard let run else { return notify() }
+        await run.value
+    }
+
+    private func finish(_ kind: LiveKind, _ summary: LiveSummary) {
         lock.withLock {
             running = nil
             current = nil
             self.owner = nil
+            runTask = nil
+            stopping = false
             recentBeats = []
             let text = Self.text(summary.end, kind)
             // Nothing measured stays on the page once the session ended (the app switcher's snapshot too).
@@ -130,14 +164,18 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     /// The Stop button, leaving the screen, the app going to the background.
-    public func stop() {
-        lock.withLock { current }?.stop()
-    }
+    public func stop() { stop { _ in true } }
 
     /// LIVE-4: a card going away stops the session only if that card started it: on a tab switch SwiftUI may show the
     /// other tab's card (which starts its own) before the old one goes.
-    public func stop(owner: UUID) {
-        lock.withLock { self.owner == owner ? current : nil }?.stop()
+    public func stop(owner: UUID) { stop { $0 == owner } }
+
+    private func stop(if mine: (UUID?) -> Bool) {
+        lock.withLock { () -> LiveStreaming? in
+            guard let current, mine(owner) else { return nil }
+            stopping = true
+            return current
+        }?.stop()
     }
 
     /// The scene's phase (OuraRingApp): the background stops the session (foreground only).

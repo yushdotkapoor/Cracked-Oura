@@ -125,6 +125,40 @@ final class GestureTests: XCTestCase {
 }
 
 /// A live session that plays `events`, then ends with `end` at once or, with `waitsForStop`, when stopped.
+/// A live session that ends only when the test releases it, whatever `stop` says: the stop's seconds of cleanup.
+final class HeldLive: LiveStreaming, @unchecked Sendable {
+    private let lock = NSLock()
+    private var held: [CheckedContinuation<Void, Never>] = []
+    private var released = 0
+    private var runCount = 0, stopCount = 0
+    var runs: Int { lock.withLock { runCount } }
+    var stops: Int { lock.withLock { stopCount } }
+
+    func run(_ kind: LiveKind, onEvent: @escaping @Sendable (LiveEvent) -> Void) async -> LiveSummary {
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            let now: Bool = lock.withLock {
+                runCount += 1
+                if released > 0 { released -= 1; return true }
+                held.append(c)
+                return false
+            }
+            if now { c.resume() }
+        }
+        return LiveSummary(kind: kind, end: .stopped)
+    }
+
+    func stop() { lock.withLock { stopCount += 1 } }
+
+    /// Ends the held session, or the next one at once.
+    func release() {
+        let c: CheckedContinuation<Void, Never>? = lock.withLock {
+            if held.isEmpty { released += 1; return nil }
+            return held.removeFirst()
+        }
+        c?.resume()
+    }
+}
+
 final class FakeLive: LiveStreaming, @unchecked Sendable {
     private let lock = NSLock()
     let events: [LiveEvent]
@@ -147,6 +181,9 @@ final class FakeLive: LiveStreaming, @unchecked Sendable {
     }
     var stops: Int { lock.withLock { stopCount } }
     private var stopCount = 0
+    /// LIVE-4: whether the session's task was cancelled when it ended (a cancel reaching RingCore skips OFF and restore).
+    var sawCancel: Bool { lock.withLock { cancelledInRun } }
+    private var cancelledInRun = false
 
     init(events: [LiveEvent] = [], end: LiveEnd = .stopped, waitsForStop: Bool = false) {
         (self.events, self.end, self.waitsForStop) = (events, end, waitsForStop)
@@ -169,6 +206,7 @@ final class FakeLive: LiveStreaming, @unchecked Sendable {
                 if now { c.resume() }
             }
         }
+        lock.withLock { cancelledInRun = Task.isCancelled }
         return LiveSummary(kind: kind, end: waitsForStop ? .stopped : end)
     }
 
@@ -452,8 +490,9 @@ final class LiveModelTests: XCTestCase {
         let fake = FakeLive(waitsForStop: true)
         let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
         let first = LiveCollected<Int>(), second = LiveCollected<Int>()
-        model.onChange { first.add(1) }
-        model.onChange { second.add(1) }
+        let cards = (NSObject(), NSObject())
+        model.onChange(for: cards.0) { first.add(1) }
+        model.onChange(for: cards.1) { second.add(1) }
         let run = Task { await model.start(.heartRate) }
         while !fake.played { await Task.yield() }
         fake.push(.beat(LiveBeat(ibiMs: 1000, valid: true)))
@@ -461,6 +500,87 @@ final class LiveModelTests: XCTestCase {
         await run.value
         XCTAssertEqual(first.items.count, second.items.count)
         XCTAssertGreaterThanOrEqual(first.items.count, 3, "start, the beat, the end")
+        withExtendedLifetime(cards) {}
+    }
+
+    /// LIVE-4 review F3: a card's observer goes with the card, so pages opened over the day leave nothing behind.
+    func testAGoneCardIsNoLongerTold() async {
+        let model = LiveModel(make: { nil }, store: GestureStore(files: LiveMemoryFiles()))
+        let told = LiveCollected<String>()
+        let kept = NSObject()
+        var gone: NSObject? = NSObject()
+        model.onChange(for: kept) { told.add("kept") }
+        model.onChange(for: gone!) { told.add("gone") }
+        model.onChange { told.add("motion") }
+        gone = nil
+        await model.start(.heartRate)   // no ring: "Pair a ring first." is told
+        XCTAssertEqual(told.items.sorted(), ["kept", "motion"])
+        withExtendedLifetime(kept) {}
+    }
+
+    /// LIVE-4 review F1: leaving the metric page cancels the card's task; the session must not see that cancel (it
+    /// would end without its OFF and restore) and is stopped once, by the card's stop.
+    func testACancelledCallerDoesNotCancelTheSession() async {
+        let fake = FakeLive(waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let page = UUID()
+        let card = Task { await model.start(.heartRate, owner: page) }
+        while !fake.played { await Task.yield() }
+        card.cancel()
+        model.stop(owner: page)
+        await card.value
+        XCTAssertFalse(fake.sawCancel)
+        XCTAssertEqual(fake.stops, 1)
+    }
+
+    /// LIVE-4 review F1: a caller already cancelled (the page left before the start ran) starts nothing.
+    func testACancelledCallerStartsNothing() async {
+        let fake = FakeLive()
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let card = Task {
+            while !Task.isCancelled { await Task.yield() }
+            await model.start(.heartRate)
+        }
+        card.cancel()
+        await card.value
+        XCTAssertEqual(fake.runs, [])
+        XCTAssertFalse(model.isRunning)
+    }
+
+    /// LIVE-4 review F2: a heart rate page pushed while the last one's session is still stopping (its unsubscribe, OFF
+    /// and restore take seconds) starts once that one has ended, instead of being refused.
+    func testAStartWaitsForAStoppingSession() async {
+        let ring = HeldLive()
+        let model = LiveModel(make: { ring }, store: GestureStore(files: LiveMemoryFiles()))
+        let old = UUID(), new = UUID()
+        let first = Task { await model.start(.heartRate, owner: old) }
+        while ring.runs < 1 { await Task.yield() }
+        model.stop(owner: old)   // still stopping until released
+        let second = Task { await model.start(.heartRate, owner: new) }
+        for _ in 0 ..< 1000 { await Task.yield() }
+        XCTAssertEqual(ring.runs, 1, "not begun while the last one stops")
+        ring.release()
+        await first.value
+        for _ in 0 ..< 10_000 where ring.runs < 2 { await Task.yield() }   // bounded: a refused start must fail, not hang
+        XCTAssertEqual(ring.runs, 2, "begun once the last one ended")
+        XCTAssertTrue(model.heartRate.running)
+        model.stop(owner: new)
+        ring.release()
+        await second.value
+        XCTAssertEqual(ring.stops, 2)
+    }
+
+    /// LIVE-4 review F2: a session that is not stopping still refuses a second start at once.
+    func testAStartIsRefusedWhileASessionRuns() async {
+        let ring = HeldLive()
+        let model = LiveModel(make: { ring }, store: GestureStore(files: LiveMemoryFiles()))
+        let first = Task { await model.start(.heartRate) }
+        while ring.runs < 1 { await Task.yield() }
+        await model.start(.heartRate)   // returns at once
+        XCTAssertEqual(ring.runs, 1)
+        model.stop()
+        ring.release()
+        await first.value
     }
 
     /// Beats that stop after valid ones (RingCore's `.beatsStopped`, 5 s after the last): the rate is hidden and the page
@@ -622,6 +742,12 @@ final class LiveModelTests: XCTestCase {
         XCTAssertTrue(views.contains(".privacySensitive() .opacity(scenePhase == .active ? 1 : 0) "
             + ".task { if startsAtOnce { await model.start(.heartRate, owner: owner) } } .onDisappear { model.stop(owner: owner) } } }"))
         XCTAssertTrue(views.contains("Button(\"Start\") { Task { await model.start(.heartRate, owner: owner) } }"))
+        // LIVE-4 review: the card's `.task` is cancelled as the page goes; LiveModel runs the session in its own task, so
+        // the cancel never reaches RingCore (testACancelledCallerDoesNotCancelTheSession), and the card's observer goes
+        // with it (testAGoneCardIsNoLongerTold).
+        XCTAssertTrue(try source("LiveModel.swift").contains(
+            "runTask = Task { notify() let summary = await made.run(kind) { [weak self] event in self?.handle(event) } finish(kind, summary) }"))
+        XCTAssertTrue(views.contains("_redraw = StateObject(wrappedValue: Redraw(owned: model.onChange(for:_:)))"))
         XCTAssertTrue(views.contains("VStack(alignment: .leading, spacing: Theme.Space.l) { LiveHeartRateCard(model: model) Text("), "the Ring menu's screen, Start only")
         XCTAssertTrue(try source("MetricView.swift").contains(
             "if LiveCardFace.offered(route) { LiveHeartRateCard(model: live, startsAtOnce: true) } DetailSection("), "above the hero")
