@@ -292,6 +292,25 @@ def test_a_night_below_6_hr_values_has_its_readiness_contributors_missing():
             assert total is not None and None not in values
 
 
+@pytest.mark.parametrize("hours, expected", [(0, 0), (3, 50), (6, 100), (7.5, 100)])
+@pytest.mark.parametrize("era", ["oura", "ring"])
+def test_recovery_index_through_both_adapters(era, hours, expected):
+    """The lowest window starts `hours` before the final wake at 8 h; a ring value is stamped at its window's end.
+    Every later window ties with it, so the first one counts."""
+    low = 480 - 60 * hours
+    stamp = 5 if era == "ring" else 0
+    hr = json.dumps([{"timestamp": iso(5 * k + stamp), "value": 50 if 5 * k >= low else 60} for k in range(97)])
+    end = {"bedtime_end": iso(480), "time_in_bed": 8 * 3600, "hr_data": hr}
+    if era == "oura":
+        phases = json.dumps([{"timestamp": iso(5 * k), "value": 2} for k in range(96)])
+        f = night.features(None, oura_session(**end, sleep_phase_5_min=phases, sleep_phase_30_sec=None), era)
+    else:
+        still = json.dumps({"interval": 30, "timestamp": iso(0), "items": [1] * 960})
+        f = night.features(None, ring_session(**end, movement_30_sec=still), era)
+    assert f["final_wake"] == at(480)
+    assert scores.score("readiness", D, {D: f})[1]["recovery_index"] == expected
+
+
 def test_adapter_reads_the_night_skin_plateau_of_its_era(tmp_path):
     conn = sqlite3.connect(tmp_path / "t.db")
     conn.execute("CREATE TABLE temperature (timestamp TEXT, skin_temp REAL, ring_id INTEGER)")
@@ -326,5 +345,5 @@ def test_early_ln_rmssd_window():
 
 
 def test_the_package_interface():
-    assert scores.version() == "own-2"
+    assert scores.version() == "own-3"
     assert scores.features is night.features

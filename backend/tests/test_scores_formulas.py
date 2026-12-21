@@ -260,7 +260,7 @@ def test_readiness_needs_resting_hr_and_hrv_balance():
     n = nights_with(rhr_history(), {0: {"lowest_hr": 50}}, hrv_nights_layers(), tonight_tst)
     # resting HR 90, HRV balance 65, sleep balance 60; the sleep score needs two contributors besides TST: none
     assert scores.score("readiness", D, n) == (72, {"resting_heart_rate": 90, "hrv_balance": 65,
-                                                    "body_temperature": None, "early_hrv": None,
+                                                    "body_temperature": None, "early_hrv": None, "recovery_index": None,
                                                     "sleep_balance": 60, "previous_night": None})
     del n[day(0)]["lowest_hr"]
     assert scores.score("readiness", D, n)[0] is None
@@ -272,7 +272,7 @@ def test_previous_night_is_the_own_sleep_score():
     # sleep: (2 x 83.33 + 100 + 100) / 4 = 91.67 -> 92; readiness (90 + 65 + 60 + 92) / 4 = 76.75
     assert scores.score("sleep", D, n)[0] == 92
     assert scores.score("readiness", D, n) == (77, {"resting_heart_rate": 90, "hrv_balance": 65,
-                                                    "body_temperature": None, "early_hrv": None,
+                                                    "body_temperature": None, "early_hrv": None, "recovery_index": None,
                                                     "sleep_balance": 60, "previous_night": 92})
 
 
@@ -339,16 +339,55 @@ def test_plateau_and_deviation_equal_raw_metrics_on_single_era_data(synthetic):
     assert all(deviation[d] == pytest.approx(theirs["skin_temp_deviation"][d], abs=1e-9) for d in deviation)
 
 
-# --- own-2: early HRV out of the readiness mean (weight 0) ---
+# --- own-3: recovery_index in the readiness mean, early HRV out of it (weight 0, since own-2) ---
 
-def test_own2_version_and_early_hrv_weight():
-    assert scores.version() == "own-2" and sa._value_ok("version", scores.version())
+def low_night(start_h, wake_h=8.0, count=6):
+    """`count` HR windows from 01:00, all 50 but the first at `start_h` hours after 23:00 (48); wake at wake_h."""
+    t0 = datetime.combine(D - timedelta(days=1), time(23, 0))
+    others = [(t0 + timedelta(minutes=-60 + 5 * k), 50.0) for k in range(count - 1)]
+    return {0: {"hr": others + [(t0 + timedelta(hours=start_h), 48.0)], "final_wake": t0 + timedelta(hours=wake_h)}}
+
+
+@pytest.mark.parametrize("hours, expected", [(-0.5, 0), (0, 0), (1.5, 25), (3, 50), (5.7, 95), (6, 100), (6.5, 100),
+                                             (8, 100)])
+def test_recovery_index_curve(hours, expected):
+    assert readiness.recovery_index(D, nights_with(low_night(8 - hours))) == pytest.approx(expected)
+
+
+def test_recovery_index_tied_minimum_takes_the_first_window():
+    n = nights_with(low_night(5))                                    # 48 at 3 h before the wake
+    t0 = datetime.combine(D - timedelta(days=1), time(23, 0))
+    n[D]["hr"] += [(t0 + timedelta(hours=7), 48.0), (t0 + timedelta(hours=7.5), 49.0)]
+    assert readiness.recovery_index(D, n) == pytest.approx(50)
+
+
+def test_recovery_index_needs_6_hr_values_and_a_final_wake():
+    assert readiness.recovery_index(D, nights_with(low_night(5, count=5))) is None
+    assert readiness.recovery_index(D, nights_with(low_night(5, count=6))) == pytest.approx(50)
+    assert readiness.recovery_index(D, nights_with(low_night(5), {0: {"final_wake": None}})) is None
+    assert readiness.recovery_index(D, nights_with({0: {}})) is None
+
+
+def test_own3_recovery_index_counts_and_is_not_required():
+    # resting HR 90, HRV balance 65, sleep balance 60, previous night 92 (307) and recovery 0 or 100: / 5; none: / 4
+    layers = (rhr_history(), {0: {"lowest_hr": 50, "efficiency": 85, "latency_s": 600}}, hrv_nights_layers(),
+              balance({b: 6.5 * H for b in range(10)}))
+    for low, total, value in ((low_night(8), 61, 0), (low_night(0), 81, 100), ({}, 77, None)):
+        score, parts = scores.score("readiness", D, nights_with(*layers, low))
+        assert (score, parts["recovery_index"]) == (total, value)
+    assert "recovery_index" not in readiness.c.READINESS_REQUIRED
+
+
+def test_own3_version_and_early_hrv_weight():
+    assert scores.version() == "own-3" and sa._value_ok("version", scores.version())
     assert readiness.c.READINESS_WEIGHTS["early_hrv"] == 0
-    assert {k for k, w in readiness.c.READINESS_WEIGHTS.items() if w != 1} == {"early_hrv"}
+    assert {k for k, w in readiness.c.READINESS_WEIGHTS.items() if w == 1} == {
+        "resting_heart_rate", "hrv_balance", "body_temperature", "recovery_index", "sleep_balance", "previous_night"}
+    assert set(readiness.c.READINESS_WEIGHTS.values()) == {0, 1}
 
 
 @pytest.mark.parametrize("tonight", [3.0, None, 2.0, 4.5])  # 90, missing, 0 (d = -20), 100 (d = +30)
-def test_own2_early_hrv_never_moves_readiness(tonight):
+def test_early_hrv_never_moves_readiness(tonight):
     # resting HR 90, HRV balance 65, sleep balance 60, previous night 92: (90 + 65 + 60 + 92) / 4 = 76.75 -> 77
     n = nights_with(rhr_history(), {0: {"lowest_hr": 50, "efficiency": 85, "latency_s": 600}}, hrv_nights_layers(),
                     balance({b: 6.5 * H for b in range(10)}), early({**{b: 3.0 for b in range(1, 8)}, 0: tonight}))
@@ -357,7 +396,7 @@ def test_own2_early_hrv_never_moves_readiness(tonight):
     assert "early_hrv" in parts and parts["early_hrv"] == {3.0: 90, None: None, 2.0: 0, 4.5: 100}[tonight]
 
 
-def test_own2_sleep_golden_vector_unchanged():
+def test_sleep_golden_vector_unchanged():
     # the sleep worked example of test_previous_night_is_the_own_sleep_score, by hand: (2 x 83.33 + 100 + 100) / 4
     n = nights_with(rhr_history(), {0: {"lowest_hr": 50, "efficiency": 85, "latency_s": 600}}, hrv_nights_layers(),
                     balance({b: 6.5 * H for b in range(10)}))
@@ -365,8 +404,8 @@ def test_own2_sleep_golden_vector_unchanged():
     assert scores.score("sleep", D, n)[0] == 92
 
 
-def test_own2_changes_the_package_hash(tmp_path):
-    """A temporary repo of the real scores package and script: own-2 and the same files at own-1 hash apart."""
+def test_own3_changes_the_package_hash(tmp_path):
+    """A temporary repo of the real scores package and script: own-3 and the same files at own-2 hash apart."""
     real = Path(sa.__file__).resolve().parents[3]
     root = tmp_path / "repo"
     shutil.copytree(real / "backend/src/scores", root / "backend/src/scores",
@@ -375,9 +414,9 @@ def test_own2_changes_the_package_hash(tmp_path):
     shutil.copy(real / sa.SCRIPT, root / sa.SCRIPT)
     subprocess.run(["git", "init", "-q"], cwd=root, check=True)
     subprocess.run(["git", "add", "backend"], cwd=root, check=True)
-    own2 = sa.package_sha256(root)
+    own3 = sa.package_sha256(root)
     consts = root / "backend/src/scores/constants.py"
     text = consts.read_text()
-    assert '"own-2"' in text and '"early_hrv": 0,' in text
-    consts.write_text(text.replace('"own-2"', '"own-1"').replace('"early_hrv": 0,', '"early_hrv": 1,'))
-    assert sa.package_sha256(root) != own2
+    assert '"own-3"' in text and '"recovery_index": 1,' in text
+    consts.write_text(text.replace('"own-3"', '"own-2"').replace('"recovery_index": 1,', '"recovery_index": 0,'))
+    assert sa.package_sha256(root) != own3

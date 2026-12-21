@@ -499,7 +499,7 @@ def test_own_scores_fill_oura_s_gap_marked_with_their_own_usual_range(bodies):
     assert (sleep["value"], sleep["display"], sleep["baseline"], sleep["low"], sleep["high"], sleep["vs_usual"]) == (
         100, "100", 100, 100, 100, "within")
     assert (readiness["value"], readiness["baseline"], readiness["low"], readiness["high"], readiness["vs_usual"]) == (
-        97, 93, 85.8, 96, "above")
+        98, 94, 88.5, 97, "above")
     assert "source" not in scores["activity"] and scores["activity"]["label"] == "Activity"
     assert _section(bodies[("ring_only_own", f"?day={RING_LAST}")][1], "verdict")["sentence"] == (
         "Readiness (own) is above your usual; sleep (own) is in its usual range.")

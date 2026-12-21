@@ -6,7 +6,7 @@ second-hand. Oura's data never sets a constant here; it only checks them.
 
 from datetime import timedelta
 
-SCORE_VERSION = "own-2"
+SCORE_VERSION = "own-3"
 ERAS = ("oura", "ring")
 
 # --- Baselines ---
@@ -87,9 +87,14 @@ SLEEP_BALANCE_DAYS = 14                      # design choice
 SLEEP_BALANCE_MIN_NIGHTS = 10                # design choice
 SLEEP_NEED_S = 7 * 3600                      # 7 h, the lower end of 7-9 h [L-NSF15]
 SLEEP_BALANCE_KNOTS = ((3.5, 100), (7, 60), (14, 0))  # debt hours; design choices [L-VANDONGEN]
-# own-2: early_hrv 0, one night's HRV is noisy next to the smallest important change [L-PLEWS12], [L-BUCHHEIT14]
+RECOVERY_INDEX_KNOTS = ((0, 0), (6, 100))
+# elapsed hours from the lowest HR to the final wake: 6 h from Oura's public description of its Recovery Index
+# contributor ("six hours of sleep, or more, after your heart rate reaches its lowest point"); 0 h and elapsed time
+# instead of sleep time: design choices
+# early_hrv 0 since own-2: one night's HRV is noisy next to the smallest important change [L-PLEWS12],
+# [L-BUCHHEIT14]. own-3 adds recovery_index (pre-registered).
 READINESS_WEIGHTS = {"resting_heart_rate": 1, "hrv_balance": 1, "body_temperature": 1, "early_hrv": 0,
-                     "sleep_balance": 1, "previous_night": 1}
+                     "recovery_index": 1, "sleep_balance": 1, "previous_night": 1}
 READINESS_REQUIRED = ("resting_heart_rate", "hrv_balance")
 
 # --- Activity (3.8; amendment 2026-12-18 b): contributors 1-3 only, equal weights ---

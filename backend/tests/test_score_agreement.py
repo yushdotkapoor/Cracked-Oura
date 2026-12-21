@@ -172,7 +172,7 @@ def test_a_bad_argument_prints_only_the_class_name():
 def test_load_scores_returns_the_real_package():
     from backend.src import scores
 
-    assert sa.load_scores() is scores and scores.version() == "own-2"
+    assert sa.load_scores() is scores and scores.version() == "own-3"
 
 
 # --- N and the 28-night steps ---
@@ -246,6 +246,84 @@ def test_ledger_openings(tmp_path, capsys, monkeypatch):
     # Without --ledger: the default ledger in the home directory, where h2 cannot open before h1.
     code, early = run(capsys, "--db", db, "oura", "--part", "h2")
     assert (code, early[0]["value"]) == (1, "H1NotOpened") and len(early) == 1
+
+
+def test_h2_opens_for_own_3_on_a_ledger_whose_h1_was_own_1(tmp_path, capsys, monkeypatch):
+    db, ledger = make_db(tmp_path / "db.sqlite"), tmp_path / "ledger.json"
+    assert run(capsys, "--db", db, "oura", "--part", "h1", "--ledger", ledger)[0] == 0
+    before = json.loads(ledger.read_bytes())
+    monkeypatch.setattr(FakeScores, "version", lambda self: "own-3")
+    monkeypatch.setattr(sa, "package_sha256", lambda root: "0" * 64)
+    code, lines = run(capsys, "--db", db, "oura", "--part", "h2", "--ledger", ledger)
+    assert code == 0 and [x["value"] for x in stats(lines, "opening")] == [2]
+    after = json.loads(ledger.read_bytes())
+    assert [(o["part"], o["version"]) for o in after["openings"]] == [("h1", "own-1"), ("h2", "own-3")]
+    assert after["openings"][0] == before["openings"][0]
+    assert (after["ledger_id"], after["boundaries"]) == (before["ledger_id"], before["boundaries"])
+
+
+def refused(lines) -> bool:
+    """Only the class name is printed."""
+    return lines == [{"section": "meta", "component": None, "metric": None, "statistic": "error",
+                      "value": "NoReadinessAnswer", "n_bin": None}]
+
+
+@pytest.mark.parametrize("last, counted", [(date(2026, 11, 30), 20), (date(2026, 12, 1), 19)])
+def test_readiness_statistics_stop_before_oura_s_december_2026_change(tmp_path, capsys, monkeypatch, last, counted):
+    """100 nights to `last`: h2 is the newest 20. Up to 30 Nov all 20 count and h2 opens; with 1 Dec in it readiness
+    has 19, below the 20 a statistic needs, so h2 is refused. Sleep and the ledger's boundaries keep all 20."""
+    monkeypatch.setattr(sys.modules[__name__], "FIRST", last - timedelta(days=99))
+    db, ledger = make_db(tmp_path / "db.sqlite"), tmp_path / "ledger.json"
+    seen, real = {}, sa._agreement
+
+    def spy(section, component, metric, ours, theirs, stats, gates=None, days=None):
+        if section == "V1":
+            seen[component, metric] = days
+        return real(section, component, metric, ours, theirs, stats, gates, days)
+
+    monkeypatch.setattr(sa, "_agreement", spy)
+    assert run(capsys, "--db", db, "oura", "--part", "h1", "--ledger", ledger)[0] == 0
+    before = ledger.read_bytes()
+    seen.clear()
+    code, lines = run(capsys, "--db", db, "oura", "--part", "h2", "--ledger", ledger)
+    if counted == 20:
+        assert code == 0 and [x["value"] for x in stats(lines, "opening")] == [2]
+        assert {m for c, m in seen if c == "readiness"} == {"score", *sa.READINESS_CONTRIBUTORS}
+    else:
+        assert code == 1 and refused(lines) and ledger.read_bytes() == before
+    assert ("sleep", "score") in seen and ("readiness", "score") in seen
+    h2 = [last - timedelta(days=b) for b in range(19, -1, -1)]
+    for (component, metric), days in seen.items():
+        assert days == (h2 if component == "sleep" else [d for d in h2 if d <= date(2026, 11, 30)]), metric
+    assert json.loads(ledger.read_bytes())["boundaries"] == {
+        "development": [str(last - timedelta(days=99)), str(last - timedelta(days=40))],
+        "h1": [str(last - timedelta(days=39)), str(last - timedelta(days=20))],
+        "h2": [str(last - timedelta(days=19)), str(last)]}
+
+
+@pytest.mark.parametrize("nights", [range(99, 100), range(0, 80)], ids=["19 pairs", "no kappa baseline"])
+def test_h2_without_a_readiness_answer_is_refused_and_opens_later(tmp_path, capsys, nights):
+    """h2 is nights 80-99. Without Oura's readiness on one of them 19 pairs are left; without it on every night
+    before them, 20 pairs give r and rho but only the last 6 have the 14 baseline values kappa needs."""
+    db, ledger = make_db(tmp_path / "db.sqlite"), tmp_path / "ledger.json"
+    assert run(capsys, "--db", db, "oura", "--part", "h1", "--ledger", ledger)[0] == 0
+    before = ledger.read_bytes()
+    ids = [f"r{i}" for i in nights]
+    marks = ",".join("?" * len(ids))
+    with sqlite3.connect(db) as conn:
+        kept = conn.execute(f"SELECT score, id FROM readiness WHERE id IN ({marks})", ids).fetchall()
+        conn.execute(f"UPDATE readiness SET score = NULL WHERE id IN ({marks})", ids)
+    code, lines = run(capsys, "--db", db, "oura", "--part", "h2", "--ledger", ledger)
+    assert code == 1 and refused(lines)
+    assert ledger.read_bytes() == before and not ledger.with_name("ledger.json.tmp").exists()
+    for part in ("development", "h1"):                                # these never refuse for it
+        assert run(capsys, "--db", db, "oura", "--part", part, "--ledger", tmp_path / "other.json")[0] == 0
+    with sqlite3.connect(db) as conn:
+        conn.executemany("UPDATE readiness SET score = ? WHERE id = ?", kept)
+    code, lines = run(capsys, "--db", db, "oura", "--part", "h2", "--ledger", ledger)
+    assert code == 0 and [x["value"] for x in stats(lines, "opening")] == [2]
+    assert {"r", "rho", "kappa", "gate"} <= {x["statistic"] for x in lines
+                                             if (x["component"], x["metric"]) == ("readiness", "score")}
 
 
 def test_v3_after_h2_runs_and_leaves_the_ledger_alone(tmp_path, capsys):
@@ -577,8 +655,8 @@ def test_gates_are_decided_on_unrounded_values():
 def test_the_closed_sets():
     assert sa.SECTIONS == {"V1", "V2", "V3", "V4", "meta", "anchors"}
     assert sa.METRICS == {None, "score", "total_sleep", "efficiency", "latency", "restfulness", "timing",
-                          "resting_heart_rate", "hrv_balance", "body_temperature", "early_hrv", "sleep_balance",
-                          "previous_night", "tst", "waso", "moving_share", "lowest_hr", "ln_rmssd",
+                          "resting_heart_rate", "hrv_balance", "body_temperature", "early_hrv", "recovery_index",
+                          "sleep_balance", "previous_night", "tst", "waso", "moving_share", "lowest_hr", "ln_rmssd",
                           "early_ln_rmssd", "skin_plateau", "sleep_heart_rate", "sleep_hrv", "activity_met",
                           "meet_daily_targets", "move_every_hour", "stay_active"}
     assert sa.COMPONENTS == {None, "sleep", "readiness", "activity", "stages", "oura_era", "ring_era",

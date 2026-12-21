@@ -130,7 +130,7 @@ def test_the_last_ring_day_scores_by_hand(ring_days, switch):
     assert day["scores"]["sleep"]["score"] == 70  # Oura's, untouched
     own = day["own_scores"]
     assert set(own) == {"version", "sleep", "readiness", "activity"}
-    assert own["version"] == "own-2" and own["activity"] is None
+    assert own["version"] == "own-3" and own["activity"] is None
     # Sleep: total sleep 6 h -> 66 2/3; efficiency 100 %, latency 0, WASO 0 with no awakening, midpoint 03:00 at
     # the usual 03:00: each 100. (2 x 66.67 + 4 x 100) / 6 = 88.9 -> 89.
     sleep = own["sleep"]
@@ -144,14 +144,16 @@ def test_the_last_ring_day_scores_by_hand(ring_days, switch):
     ]
     # Readiness: resting HR 52 against 20 ring nights of 50 (spread floor 1): d = -2 -> 80 - 1.5 x 30 = 35 (the
     # export nights' 70 would make it 100). HRV 40 against 40: d = 0 -> 90. Sleep balance: debt 1 h -> 100.
-    # Previous night 89. No temperature, no early HRV. (35 + 90 + 100 + 89) / 4 = 78.5 -> 79.
+    # Previous night 89. HR flat at 52, so its first window (stamped 00:00 at its end) is the low: 6 h 05 min to the
+    # wake at 06:00 -> 100. No temperature, no early HRV. (35 + 90 + 100 + 89 + 100) / 5 = 82.8 -> 83.
     ready = own["readiness"]
     assert (ready["id"], ready["score"], ready["calibrating"], ready["reason"]) == \
-        ("own.readiness_score", 79, False, None)
+        ("own.readiness_score", 83, False, None)
     assert {c["key"]: (c["score"], c["input"], c["unit"]) for c in ready["contributors"]} == {
         "resting_heart_rate": (35, 52, "bpm"), "hrv_balance": (90, 40, "ms"), "body_temperature": (None, None, "°C"),
-        "early_hrv": (None, None, "ms"), "sleep_balance": (100, None, None), "previous_night": (89, None, None)}
-    # own-2: early HRV weighs 0, so it is shown as not counted; the others keep their plain labels
+        "early_hrv": (None, None, "ms"), "recovery_index": (100, 21900, "s"), "sleep_balance": (100, None, None),
+        "previous_night": (89, None, None)}
+    # early HRV weighs 0, so it is shown as not counted; the others keep their plain labels
     assert {c["key"]: c["label"] for c in ready["contributors"]}["early_hrv"] == "Early-night HRV (not counted)"
     assert [c["label"] for c in ready["contributors"] if "not counted" in c["label"]] == \
         ["Early-night HRV (not counted)"]
@@ -159,13 +161,13 @@ def test_the_last_ring_day_scores_by_hand(ring_days, switch):
 
 def test_the_switch_is_off_by_default_and_each_component_shows_alone(ring_days, switch):
     assert own_scores.shown() == set()
-    assert _block(LAST) == {"version": "own-2", "sleep": None, "readiness": None, "activity": None}
+    assert _block(LAST) == {"version": "own-3", "sleep": None, "readiness": None, "activity": None}
     switch(["sleep"])
     own = _block(LAST)
     assert own["sleep"]["score"] == 89 and own["readiness"] is None
     switch(["readiness", "steps", 7])  # unknown entries are ignored
     own = _block(LAST)
-    assert own["sleep"] is None and own["readiness"]["score"] == 79
+    assert own["sleep"] is None and own["readiness"]["score"] == 83
     switch("sleep")  # not a list: nothing shown
     assert _block(LAST)["sleep"] is None
 
@@ -187,7 +189,7 @@ def test_the_activity_block_is_measurements_not_a_score(ring_days, switch):
     assert "activity_measures" not in _block(LAST)       # hidden: the block's shape is as before
     switch(["activity"])
     own = _block(LAST)
-    assert (own["sleep"], own["readiness"], own["activity"], own["version"]) == (None, None, None, "own-2")
+    assert (own["sleep"], own["readiness"], own["activity"], own["version"]) == (None, None, None, "own-3")
     assert own["activity_measures"] == {
         "id": "own.activity", "version": "own-activity-1", "valid": False, "measurements": {
             "worn_min": 65, "active_min": 4, "motion_known_min": 57, "eligible_hours": 1, "moved_hours": 1,
@@ -203,7 +205,7 @@ def test_the_cli_sets_the_switch_and_the_next_request_sees_it(ring_days, switch,
     assert cli.main(["own-scores", "status"]) == 0
     assert capsys.readouterr().out == "Sleep:      hidden\nReadiness:  hidden\nActivity:   hidden\n"
     assert cli.main(["own-scores", "show", "sleep", "readiness"]) == 0
-    assert _block(LAST)["readiness"]["score"] == 79  # no restart: the setting is read per request
+    assert _block(LAST)["readiness"]["score"] == 83  # no restart: the setting is read per request
     assert cli.main(["own-scores", "hide", "sleep"]) == 0
     assert capsys.readouterr().out.endswith("Sleep:      hidden\nReadiness:  shown\nActivity:   hidden\n")
     assert config_manager.get_config()["own_scores_shown"] == ["readiness"]
@@ -221,7 +223,7 @@ def test_export_era_days_have_no_block_and_no_score(ring_days, switch):
     df = load_daily(["own.sleep_score", "own.readiness_score", "own.activity_score"],
                     date(2026, 11, 2), date(2026, 12, 25))
     assert df.loc[date(2026, 11, 30)].isna().all() and df.loc[date(2026, 12, 1)].isna().all()
-    assert df.loc[LAST].tolist()[:2] == [89, 79] and df["own.activity_score"].isna().all()
+    assert df.loc[LAST].tolist()[:2] == [89, 83] and df["own.activity_score"].isna().all()
     assert df["own.sleep_score"].notna().sum() == 22  # 12-02 ... 12-22 and 12-25
 
 
@@ -240,9 +242,10 @@ def test_calibrating_with_four_ring_nights(ring_days, switch):
 def test_seven_to_thirteen_nights_score_but_still_calibrate(ring_days, switch):
     switch(["readiness"])
     # 12-13: 11 ring nights before. Resting HR and HRV at usual (90 each; HRV's long baseline reaches into the
-    # export nights, which share HRV 40), sleep balance and previous night 100: (90 + 90 + 100 + 100) / 4 = 95.
+    # export nights, which share HRV 40), sleep balance, previous night and recovery index
+    # (HR flat all night: 8 h) 100: (90 + 90 + 100 + 100 + 100) / 5 = 96.
     ready = _block(date(2026, 12, 13))["readiness"]
-    assert (ready["score"], ready["calibrating"], ready["reason"]) == (95, True, None)
+    assert (ready["score"], ready["calibrating"], ready["reason"]) == (96, True, None)
     assert _block(date(2026, 12, 16))["readiness"]["calibrating"] is False  # 14 nights
 
 
@@ -300,7 +303,7 @@ def test_metric_ids_take_own_ids_only_with_allow_own(ring_days):
 
 def test_baselines_take_own_ids_with_allow_own(ring_days):
     found = insights.baselines("2026-12-22", "own.sleep_score,own.readiness_score", allow_own=True)
-    assert [(m["id"], m["value"]) for m in found["metrics"]] == [("own.sleep_score", 89), ("own.readiness_score", 79)]
+    assert [(m["id"], m["value"]) for m in found["metrics"]] == [("own.sleep_score", 89), ("own.readiness_score", 83)]
     # 28 days before 12-22 hold 20 ring days, all 100 for sleep: the usual is 100.
     assert found["metrics"][0]["baseline"] == 100 and found["metrics"][0]["n"] == 20
     series = insights.baseline_series("own.sleep_score", "2026-12-20", "2026-12-23", allow_own=True)
