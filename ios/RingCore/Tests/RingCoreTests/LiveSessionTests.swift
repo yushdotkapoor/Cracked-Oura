@@ -383,6 +383,48 @@ final class LiveSessionTests: XCTestCase {
         }
     }
 
+    /// LIVE-5: the sync log tells a connect that ran out of time (30 s) from one that failed at once; the owner's card
+    /// says the same for both (`connectFailed`).
+    func testTheLineTellsATimedOutConnectFromAFailedOne() {
+        for (mode, words, ms) in [(SimRing.ConnectMode.hang, "connect timed out", UInt64(30_000)), (.fail, "connect failed", 0)] {
+            let w = DrainWorld()
+            let box = ResultBox<LiveSummary>()
+            w.ring.connectMode = mode
+            let before = w.phone.nowMs()
+            w.spawnLive(w.live(), .heartRate, into: box)
+            w.sim.runUntil(ms: DrainWorld.start + 60_000)
+            XCTAssertEqual(box.value?.end, .connectFailed, words)
+            XCTAssertEqual(w.log.count(containing: "live heart rate: 0 s, ended: \(words);"), 1, w.log.lines.joined(separator: "\n"))
+            XCTAssertEqual(w.log.count(containing: "ended: connect"), 1, "\(words): one line")
+            if case .hang = mode { XCTAssertGreaterThanOrEqual(w.phone.nowMs() - before, ms) }
+        }
+        var cleanup = LiveSummary(kind: .motion, end: .connectFailed)
+        cleanup.cleanup = true
+        cleanup.failure = .error(reason: "connect timed out")
+        XCTAssertEqual(cleanup.line(), "live motion cleanup: ended: connect timed out")
+    }
+
+    /// LIVE-5: a sync due while live holds the ring (the app in front, live always on) takes it at once: the gate's
+    /// `yieldLive` stops live as a drain would, with its OFF and restore, and nothing when no live session runs.
+    func testASyncDueWhileLiveRunsTakesTheRing() {
+        for kind in [LiveKind.motion, .heartRate] {
+            let w = DrainWorld()
+            w.gate.yieldLive(serial: w.serial)   // none runs: nothing
+            let box = ResultBox<LiveSummary>()
+            w.spawnLive(w.live(), kind, into: box)
+            w.sim.runUntil(ms: DrainWorld.start + 10_000)
+            XCTAssertTrue(w.gate.sessionRunning(serial: w.serial), "\(kind)")
+            let before = w.ring.writes.count
+            w.gate.yieldLive(serial: w.serial)
+            w.sim.runUntil(ms: DrainWorld.start + 20_000)
+            XCTAssertEqual(box.value?.end, .sync, "\(kind)")
+            let stops = kind == .heartRate ? [unsubscribe, off, restore] : [off, restore]
+            XCTAssertEqual(Array(w.ring.writes[before...]), stops, "\(kind): (the subscription's 0,) OFF and the restore")
+            XCTAssertFalse(w.gate.sessionRunning(serial: w.serial), "\(kind): the slot is free for the drain")
+            XCTAssertEqual(w.log.count(containing: "ended: a sync needed the ring"), 1)
+        }
+    }
+
     /// LIVE-2, the owner's Ring 5 as open_oura saw one: beats come only once subscribed, as 0x80 frames. The subscription
     /// is written after the start's 00 reply, and set back to 0 before OFF and the restore.
     func testARing5SendsBeatsOnceSubscribed() {

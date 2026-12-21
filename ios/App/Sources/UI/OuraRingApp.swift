@@ -93,7 +93,7 @@ private struct RootView: View {
         TabView(selection: $navigation.pane) {
             NavigationStack(path: $navigation.todayPath) {
                 TodayView(screen: screens.today, follow: { navigation.follow($0) }, connect: { navigation.showServer() },
-                          go: { navigation.go($0) })
+                          go: { navigation.go($0) }, live: screens.live)
                     .navigationDestination(for: MetricRoute.self) { metric($0) }
             }
             .tabBarTheme()
@@ -142,7 +142,8 @@ private struct RootView: View {
             case .background: screens.today.phaseChanged(to: .background)
             default: screens.today.phaseChanged(to: .inactive)
             }
-            screens.live.phaseChanged(background: phase == .background)   // LIVE-1: live is foreground only
+            // LIVE-1: live is foreground only. LIVE-5: and on whenever the app is in front.
+            screens.live.phaseChanged(active: phase == .active, background: phase == .background)
         }
         #if DEBUG
         .task { await fakes?.play(on: screens) { navigation = $0 } }

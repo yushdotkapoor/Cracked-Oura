@@ -238,6 +238,7 @@ final class LiveModelTests: XCTestCase {
             return { order.add("end") }
         })
         try w.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+        try w.services.state.update { $0.rings["RINGB"]!.nextAttemptMs = UIAppScreensTests.start + 3_600_000 }   // synced: no sync goes first
         let live = try XCTUnwrap(w.services.liveStream())
         let ended = LiveCollected<LiveSummary>()
         let run = Task { ended.add(await live.run(.motion) { _ in }) }
@@ -276,6 +277,7 @@ final class LiveModelTests: XCTestCase {
         let order = CallList()
         let w = try UIAppScreensTests.World(runTime: { _ in order.add("begin"); return { order.add("end") } })
         try w.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+        try w.services.state.update { $0.rings["RINGB"]!.nextAttemptMs = UIAppScreensTests.start + 3_600_000 }   // synced: no sync goes first
         let live = try XCTUnwrap(w.services.liveStream())
         let run = Task { await live.run(.motion) { _ in } }
         await waitUntil("the live session connects") { w.driver.starts.count == 1 }
@@ -450,7 +452,7 @@ final class LiveModelTests: XCTestCase {
         let (_, cantConnect) = await face([], end: .connectFailed)
         XCTAssertEqual(cantConnect, expected("Live heart rate", nil, "The ring could not be reached. Keep it near the phone and try again.", false))
         let (_, busy) = await face([], end: .busy)
-        XCTAssertEqual(busy, expected("Live heart rate", nil, "The ring is busy syncing. Try again in a minute.", false))
+        XCTAssertEqual(busy, expected("Live heart rate", nil, "The ring is busy syncing.", false))
         let (_, sync) = await face([.beat(LiveBeat(ibiMs: 1000, valid: true))], end: .sync)
         XCTAssertEqual(sync, expected("Live heart rate", nil, "Stopped: a sync needed the ring.", false), "no number left once ended")
         let (_, noRing) = await face([], make: false)
@@ -465,26 +467,6 @@ final class LiveModelTests: XCTestCase {
         let made = LiveCardFace(page)
         XCTAssertEqual([made.title, made.bpm ?? "nil"], [title, bpm ?? (running ? "–" : "nil")])
         return made
-    }
-
-    /// LIVE-4: a card leaving stops only the session it started; the other tab's card, shown first, keeps its own.
-    func testACardLeavingStopsOnlyItsOwnSession() async {
-        let fake = FakeLive(waitsForStop: true)
-        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
-        let metricPage = UUID(), ringScreen = UUID()
-        model.appeared(metricPage)
-        model.appeared(ringScreen)
-        let run = Task { await model.start(.heartRate, owner: metricPage) }
-        while !fake.played { await Task.yield() }
-        await model.start(.heartRate, owner: ringScreen)   // refused at once: one session at a time
-        model.stop(owner: ringScreen)
-        XCTAssertEqual(fake.stops, 0, "the other card's session goes on")
-        model.stop(owner: metricPage)
-        await run.value
-        XCTAssertEqual(fake.stops, 1)
-        model.stop(owner: metricPage)   // after its end: nothing to stop
-        XCTAssertEqual(fake.stops, 1)
-        XCTAssertEqual(LiveCardFace(model.heartRate), expected("Live heart rate", nil, "Stopped.", false))
     }
 
     /// LIVE-4: the Ring tab's screen and a metric page's card both redraw: every observer is told.
@@ -520,17 +502,15 @@ final class LiveModelTests: XCTestCase {
         withExtendedLifetime(kept) {}
     }
 
-    /// LIVE-4 review F1: leaving the metric page cancels the card's task; the session must not see that cancel (it
-    /// would end without its OFF and restore) and is stopped once, by the card's stop.
+    /// LIVE-4 review F1: a caller's task that is cancelled (a view's task as it goes) does not reach the session (it
+    /// would end without its OFF and restore); the session is stopped once, by the stop.
     func testACancelledCallerDoesNotCancelTheSession() async {
         let fake = FakeLive(waitsForStop: true)
         let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
-        let page = UUID()
-        model.appeared(page)
-        let card = Task { await model.start(.heartRate, owner: page) }
+        let card = Task { await model.start(.heartRate) }
         while !fake.played { await Task.yield() }
         card.cancel()
-        model.stop(owner: page)
+        model.stop()
         await card.value
         XCTAssertFalse(fake.sawCancel)
         XCTAssertEqual(fake.stops, 1)
@@ -550,18 +530,15 @@ final class LiveModelTests: XCTestCase {
         XCTAssertFalse(model.isRunning)
     }
 
-    /// LIVE-4 review F2: a heart rate page pushed while the last one's session is still stopping (its unsubscribe, OFF
-    /// and restore take seconds) starts once that one has ended, instead of being refused.
+    /// LIVE-4 review F2: a start asked for while the last session is still stopping (its unsubscribe, OFF and restore
+    /// take seconds) begins once that one has ended, instead of being refused.
     func testAStartWaitsForAStoppingSession() async {
         let ring = HeldLive()
         let model = LiveModel(make: { ring }, store: GestureStore(files: LiveMemoryFiles()))
-        let old = UUID(), new = UUID()
-        model.appeared(old)
-        model.appeared(new)
-        let first = Task { await model.start(.heartRate, owner: old) }
+        let first = Task { await model.start(.heartRate) }
         while ring.runs < 1 { await Task.yield() }
-        model.stop(owner: old)   // still stopping until released
-        let second = Task { await model.start(.heartRate, owner: new) }
+        model.stop()   // still stopping until released
+        let second = Task { await model.start(.heartRate) }
         for _ in 0 ..< 1000 { await Task.yield() }
         XCTAssertEqual(ring.runs, 1, "not begun while the last one stops")
         ring.release()
@@ -569,49 +546,10 @@ final class LiveModelTests: XCTestCase {
         for _ in 0 ..< 10_000 where ring.runs < 2 { await Task.yield() }   // bounded: a refused start must fail, not hang
         XCTAssertEqual(ring.runs, 2, "begun once the last one ended")
         XCTAssertTrue(model.heartRate.running)
-        model.stop(owner: new)
+        model.stop()
         ring.release()
         await second.value
         XCTAssertEqual(ring.stops, 2)
-    }
-
-    /// LIVE-4 review N1, the Ring menu's path: Start tapped while the Motion session still stops, then the screen left.
-    /// The start that waited begins nothing: no session without a screen showing it.
-    func testAWaitingStartBeginsNothingOnceItsCardIsGone() async {
-        let ring = HeldLive()
-        let model = LiveModel(make: { ring }, store: GestureStore(files: LiveMemoryFiles()))
-        let card = UUID()
-        let motion = Task { await model.start(.motion) }
-        while ring.runs < 1 { await Task.yield() }
-        model.stop()   // the Motion screen left: still stopping until released
-        model.appeared(card)
-        let tapped = Task { await model.start(.heartRate, owner: card) }   // the Start button's task: nothing cancels it
-        for _ in 0 ..< 1000 { await Task.yield() }
-        model.stop(owner: card)   // the card goes while its start waits
-        ring.release()
-        await motion.value
-        for _ in 0 ..< 10_000 where ring.runs < 2 { await Task.yield() }
-        XCTAssertEqual(ring.runs, 1)
-        XCTAssertFalse(model.isRunning)
-        ring.release()   // were one begun, it ends here
-        await tapped.value
-    }
-
-    /// LIVE-4 review N1, the early path: the card went before its start ran (and before SwiftUI's cancel arrived); a
-    /// card never shown starts nothing either. Back on screen, the same card starts.
-    func testACardThatIsGoneStartsNothing() async {
-        let fake = FakeLive()
-        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
-        let card = UUID()
-        await model.start(.heartRate, owner: card)
-        XCTAssertEqual(fake.runs, [], "never on screen")
-        model.appeared(card)
-        model.stop(owner: card)
-        await model.start(.heartRate, owner: card)
-        XCTAssertEqual(fake.runs, [], "gone before its start ran")
-        model.appeared(card)   // the tab is shown again
-        await model.start(.heartRate, owner: card)
-        XCTAssertEqual(fake.runs, [.heartRate])
     }
 
     /// LIVE-4 review N2: live is foreground only. A start that waited begins nothing once the app is in the background,
@@ -619,15 +557,12 @@ final class LiveModelTests: XCTestCase {
     func testNothingStartsInTheBackground() async {
         let ring = HeldLive()
         let model = LiveModel(make: { ring }, store: GestureStore(files: LiveMemoryFiles()))
-        let old = UUID(), new = UUID()
-        model.appeared(old)
-        let first = Task { await model.start(.heartRate, owner: old) }
+        let first = Task { await model.start(.heartRate) }
         while ring.runs < 1 { await Task.yield() }
-        model.stop(owner: old)   // the page popped: still stopping until released
-        model.appeared(new)
-        let waiting = Task { await model.start(.heartRate, owner: new) }
+        model.stop()   // still stopping until released
+        let waiting = Task { await model.start(.heartRate) }
         for _ in 0 ..< 1000 { await Task.yield() }
-        model.phaseChanged(background: true)   // the card stays "on screen": no onDisappear in the background
+        model.phaseChanged(active: false, background: true)
         ring.release()
         await first.value
         for _ in 0 ..< 10_000 where ring.runs < 2 { await Task.yield() }
@@ -638,12 +573,12 @@ final class LiveModelTests: XCTestCase {
 
         let before = ring.runs
         for _ in 0 ..< 3 { ring.release() }   // whatever begins from here on ends at once
-        await model.start(.heartRate, owner: new)
+        await model.start(.heartRate)
         await model.start(.motion)
         XCTAssertEqual(ring.runs, before, "none accepted in the background")
 
-        model.phaseChanged(background: false)
-        await model.start(.heartRate, owner: new)
+        model.phaseChanged(active: false, background: false)   // inactive, on the way back
+        await model.start(.heartRate)
         XCTAssertEqual(ring.runs, before + 1, "back in front, Start works")
     }
 
@@ -652,11 +587,9 @@ final class LiveModelTests: XCTestCase {
     func testAStopRefusesAStartThatWaits() async {
         let ring = HeldLive()
         let model = LiveModel(make: { ring }, store: GestureStore(files: LiveMemoryFiles()))
-        let card = UUID()
-        model.appeared(card)
-        let heart = Task { await model.start(.heartRate, owner: card) }
+        let heart = Task { await model.start(.heartRate) }
         while ring.runs < 1 { await Task.yield() }
-        model.stop(owner: card)   // still stopping until released
+        model.stop()   // still stopping until released
         let tapped = Task { await model.start(.motion) }
         for _ in 0 ..< 1000 { await Task.yield() }
         model.stop()   // the Motion screen left
@@ -715,9 +648,10 @@ final class LiveModelTests: XCTestCase {
             let run = Task { await model.start(.motion) }
             while !fake.played { await Task.yield() }
             XCTAssertTrue(model.isRunning)
-            model.phaseChanged(background: false)
+            model.phaseChanged(active: true, background: false)
+            model.phaseChanged(active: false, background: false)
             XCTAssertEqual(fake.stops, 0, "an active or inactive scene does not stop it")
-            if path == "background" { model.phaseChanged(background: true) } else { model.stop() }
+            if path == "background" { model.phaseChanged(active: false, background: true) } else { model.stop() }
             await run.value
             XCTAssertEqual(fake.stops, 1, path)
             XCTAssertFalse(model.isRunning, path)
@@ -830,7 +764,7 @@ final class LiveModelTests: XCTestCase {
     }
 
     /// Both live screens are hidden unless the app is in front, as the dashboard's are; the app's phase reaches the
-    /// tested `phaseChanged(background:)`.
+    /// tested `phaseChanged(active:background:)`.
     func testTheScreensAreHiddenInTheAppSwitcher() throws {
         let ui = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/UI")
         func source(_ name: String) throws -> String {
@@ -841,21 +775,32 @@ final class LiveModelTests: XCTestCase {
         XCTAssertEqual(views.components(separatedBy: "@Environment(\\.scenePhase) private var scenePhase").count - 1, 2)
         XCTAssertEqual(views.components(separatedBy: ".padding(Theme.Space.page) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0) }").count - 1, 1,
                        "Motion's whole content")
-        // LIVE-4: the heart rate card hides itself, wherever it is drawn, and stops the session when it goes.
-        XCTAssertTrue(views.contains(".privacySensitive() .opacity(scenePhase == .active ? 1 : 0) "
-            + ".onAppear { model.appeared(owner) } .task { if startsAtOnce { await model.start(.heartRate, owner: owner) } } "
-            + ".onDisappear { model.stop(owner: owner) } } }"))
-        XCTAssertTrue(views.contains("Button(\"Start\") { Task { await model.start(.heartRate, owner: owner) } }"))
-        // LIVE-4 review: the card's `.task` is cancelled as the page goes; LiveModel runs the session in its own task, so
-        // the cancel never reaches RingCore (testACancelledCallerDoesNotCancelTheSession), and the card's observer goes
-        // with it (testAGoneCardIsNoLongerTold).
+        // LIVE-4: the heart rate card hides itself, wherever it is drawn. LIVE-5: it starts and stops nothing as it comes
+        // and goes; its Start lets live go again (`resume`), its Stop holds it.
+        XCTAssertTrue(views.contains(".privacySensitive() .opacity(scenePhase == .active ? 1 : 0) } }"))
+        XCTAssertTrue(views.contains("Button(\"Start\") { model.resume() }.buttonStyle(.borderedProminent) } }"), "the card's")
+        XCTAssertEqual(views.components(separatedBy: "Button(\"Start\") { model.resume() }").count - 1, 2, "the card's and Motion's")
+        XCTAssertFalse(views.contains("model.start("), "no view starts a session itself")
+        // LIVE-5: the Motion screen takes the ring while it is open.
+        XCTAssertTrue(views.contains(".onAppear { model.motionScreen(open: true) } .onDisappear { model.motionScreen(open: false) } } }"))
+        // LIVE-4 review: LiveModel runs the session in its own task, so no caller's cancel reaches RingCore
+        // (testACancelledCallerDoesNotCancelTheSession), and a card's observer goes with it (testAGoneCardIsNoLongerTold).
         XCTAssertTrue(try source("LiveModel.swift").contains(
             "let run = Task { notify() let summary = await made.run(kind) { [weak self] event in self?.handle(event) } finish(kind, summary) } runTask = run"))
         XCTAssertTrue(views.contains("_redraw = StateObject(wrappedValue: Redraw(owned: model.onChange(for:_:)))"))
-        XCTAssertTrue(views.contains("VStack(alignment: .leading, spacing: Theme.Space.l) { LiveHeartRateCard(model: model) Text("), "the Ring menu's screen, Start only")
+        XCTAssertTrue(views.contains("VStack(alignment: .leading, spacing: Theme.Space.l) { LiveHeartRateCard(model: model) Text("), "the Ring menu's screen")
+        // LIVE-5: above the hero, never while the dashboard is locked (LiveCardFace.unlocked).
         XCTAssertTrue(try source("MetricView.swift").contains(
-            "if LiveCardFace.offered(route) { LiveHeartRateCard(model: live, startsAtOnce: true) } DetailSection("), "above the hero")
-        XCTAssertTrue(try source("OuraRingApp.swift").contains("screens.live.phaseChanged(background: phase == .background)"))
+            "if LiveCardFace.offered(route), LiveCardFace.unlocked(dashboard.state) { LiveHeartRateCard(model: live) } DetailSection("), "above the hero")
+        XCTAssertTrue(try source("OuraRingApp.swift").contains(
+            "screens.live.phaseChanged(active: phase == .active, background: phase == .background)"))
+        // LIVE-5: Today's line: hidden in the app switcher, shown only from LiveCardFace.today (unlocked, a rate flowing).
+        let today = try source("TodayView.swift")
+        XCTAssertTrue(today.contains("TodayLiveLine(live: live, state: screen.dashboard.state) if let page = face.page {"))
+        XCTAssertTrue(today.contains("if let bpm = LiveCardFace.today(live.heartRate, state) {"))
+        XCTAssertTrue(today.contains("Text(verbatim: \"Live now\")"))
+        XCTAssertTrue(today.contains(".privacySensitive() .opacity(scenePhase == .active ? 1 : 0) } } }"))
+        XCTAssertTrue(try source("OuraRingApp.swift").contains("go: { navigation.go($0) }, live: screens.live)"))
     }
 
     /// The session's line reaches the sync log as written: the scrubber keeps it whole, under "ble".

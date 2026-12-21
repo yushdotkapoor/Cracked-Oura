@@ -1,26 +1,21 @@
 #if canImport(SwiftUI) && canImport(UIKit) && canImport(Charts)
-// LIVE-1: the Ring tab's "Live heart rate" and "Motion" screens, drawn from LiveModel (tested on Linux). Each runs a live
-// session only after a tap on Start, and stops it when the screen is left; LIVE-4's card, on the heart rate screen and
-// on every heart rate metric page (which starts it as it opens), stops it when the card goes; OuraRingApp stops it when the app goes to the
-// background. Compiled only with Apple's SDK.
+// LIVE-1: the Ring tab's "Live heart rate" and "Motion" screens, drawn from LiveModel (tested on Linux). LIVE-5: live runs
+// whenever the app is in front (OuraRingApp tells the model the phase); these views only show it, and their Stop and Start
+// hold it and let it go again. The Motion screen takes the ring for motion while it is open. Compiled only with Apple's SDK.
 
 import RingCore
 import SwiftUI
 
 /// LIVE-4: the live heart rate card (LiveCardFace), on the Ring menu's screen and at the top of every heart rate metric
-/// page. Start and Stop, the pulse on each valid beat; the session this card started stops when it goes. Hidden unless the app is in
-/// front, so the app switcher's snapshot shows no reading (as the dashboard's screens).
+/// page. Start and Stop, the pulse on each valid beat. Hidden unless the app is in front, so the app switcher's snapshot
+/// shows no reading (as the dashboard's screens).
 struct LiveHeartRateCard: View {
     let model: LiveModel
-    /// A metric page's card starts the session as it opens; the Ring menu's waits for Start.
-    let startsAtOnce: Bool
-    @State private var owner = UUID()
     @StateObject private var redraw: Redraw
     @Environment(\.scenePhase) private var scenePhase
 
-    init(model: LiveModel, startsAtOnce: Bool = false) {
+    init(model: LiveModel) {
         self.model = model
-        self.startsAtOnce = startsAtOnce
         _redraw = StateObject(wrappedValue: Redraw(owned: model.onChange(for:_:)))
     }
 
@@ -51,14 +46,11 @@ struct LiveHeartRateCard: View {
             if face.running {
                 Button("Stop") { model.stop() }.buttonStyle(.bordered)
             } else {
-                Button("Start") { Task { await model.start(.heartRate, owner: owner) } }.buttonStyle(.borderedProminent)
+                Button("Start") { model.resume() }.buttonStyle(.borderedProminent)
             }
         }
         .privacySensitive()
         .opacity(scenePhase == .active ? 1 : 0)
-        .onAppear { model.appeared(owner) }
-        .task { if startsAtOnce { await model.start(.heartRate, owner: owner) } }
-        .onDisappear { model.stop(owner: owner) }
     }
 }
 
@@ -69,7 +61,7 @@ struct LiveHeartRateView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.l) {
                 LiveHeartRateCard(model: model)
-                Text(verbatim: "Up to 5 minutes, while this screen is open. The ring sends one beat at a time; nothing is stored.")
+                Text(verbatim: "Live while the app is open. The ring sends one beat at a time; nothing is stored.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -119,7 +111,7 @@ struct MotionView: View {
                 if page.running {
                     Button("Stop") { model.stop() }.buttonStyle(.bordered)
                 } else {
-                    Button("Start") { Task { await model.start(.motion) } }.buttonStyle(.borderedProminent)
+                    Button("Start") { model.resume() }.buttonStyle(.borderedProminent)
                 }
                 SectionHeader("Gestures")
                 GlowCard {
@@ -180,7 +172,9 @@ struct MotionView: View {
         } message: {
             Text(verbatim: "Then do it three times, holding still in between.")
         }
-        .onDisappear { model.stop() }
+        // LIVE-5: the screen takes the ring for motion while it is open; heart rate comes back when it is left.
+        .onAppear { model.motionScreen(open: true) }
+        .onDisappear { model.motionScreen(open: false) }
     }
 }
 

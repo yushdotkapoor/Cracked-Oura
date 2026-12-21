@@ -378,6 +378,12 @@ public final class SessionGate: @unchecked Sendable {
         }
     }
 
+    /// LIVE-5: a sync is due while the ring's live session holds its slot: asks that session to stop as a drain does
+    /// (it ends as `.sync`, with its OFF and restore), without waiting. Nothing when no live session runs.
+    public func yieldLive(serial: String) {
+        lock.withLock { liveStops[serial] }?(false)
+    }
+
     /// END of a session that `beginSession` started; wakes `enterPairing()` when none runs.
     func endSession(serial: String) {
         let waiting: [CheckedContinuation<Wake, Never>] = lock.withLock {

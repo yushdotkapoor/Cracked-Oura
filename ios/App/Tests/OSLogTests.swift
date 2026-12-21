@@ -1758,7 +1758,11 @@ final class OSLogTests: XCTestCase {
                 (unanswered.subscribeStatus, unanswered.unsubscribeStatus, unanswered.beatSources) = ("no reply", "not sent", ["80"])
                 var cleanup = full, cleanupUnanswered = unanswered
                 (cleanup.cleanup, cleanupUnanswered.cleanup) = (true, true)
-                return [LiveSummary(kind: kind, end: end).line(), full.line(), unanswered.line(), cleanup.line(), cleanupUnanswered.line()]
+                // LIVE-5: a connect that ran out of time says so ("connect timed out").
+                var timedOut = LiveSummary(kind: kind, end: end), timedOutCleanup = cleanup
+                (timedOut.failure, timedOutCleanup.failure) = (.error(reason: "connect timed out"), .error(reason: "connect timed out"))
+                return [LiveSummary(kind: kind, end: end).line(), full.line(), unanswered.line(), cleanup.line(), cleanupUnanswered.line(),
+                        timedOut.line(), timedOutCleanup.line()]
             }
         }
     }

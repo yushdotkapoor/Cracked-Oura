@@ -546,22 +546,29 @@ public struct PendingCancels: Equatable, Sendable {
     }
 
     /// Whether a new attempt must wait, at `now`, before it connects to `peripheral`. `nowDisconnected`
-    /// is what the system says at this moment: a peripheral it has as disconnected owes no callback any
-    /// more. A callback still owed `limit` seconds after the cancel is given up on.
+    /// is what the system says at this moment: the attempt then goes on at once. A callback still owed
+    /// `limit` seconds after the cancel is given up on.
+    ///
+    /// LIVE-5: a peripheral the system already has as disconnected may still owe the callback of our cancel
+    /// (a cancelled pending connect is disconnected at once, its callback comes later). The record is kept
+    /// until `limit`, so that a callback that comes after the new attempt has taken the peripheral is known as
+    /// the cancel's and not reported as that attempt failing: the live session's first connect failed so.
     public mutating func mustWait(for peripheral: String, nowDisconnected: Bool, at now: TimeInterval) -> Wait {
         guard let since = waiting[peripheral] else { return .no }
         let deadline = since + limit
-        if nowDisconnected || now >= deadline {
+        if now >= deadline {
             waiting[peripheral] = nil
             return .no
         }
-        return .until(deadline)
+        return nowDisconnected ? .no : .until(deadline)
     }
 
-    /// A "disconnected" callback arrived for `peripheral`. True if it answers the driver's own cancel:
-    /// the driver then reports nothing and lets a waiting attempt go on.
-    public mutating func disconnectArrived(_ peripheral: String) -> Bool {
-        waiting.removeValue(forKey: peripheral) != nil
+    /// A "disconnected" callback arrived for `peripheral` at `now`. True if it answers the driver's own
+    /// cancel, made less than `limit` seconds before: the driver then reports nothing and lets a waiting
+    /// attempt go on. An older record is dropped, and the callback is a real one.
+    public mutating func disconnectArrived(_ peripheral: String, at now: TimeInterval) -> Bool {
+        guard let since = waiting.removeValue(forKey: peripheral) else { return false }
+        return now < since + limit
     }
 
     /// Bluetooth went away: the system drops every link and owes no callbacks.
@@ -795,9 +802,10 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
 
     public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral gone: CBPeripheral,
                                error: Error?) {
-        if pendingCancels.disconnectArrived(gone.identifier.uuidString) {
-            // The answer to our own cancel, not an event of the current attempt. An attempt that waited
-            // for it goes on now (a scan is started again so that the ring is reported again).
+        if pendingCancels.disconnectArrived(gone.identifier.uuidString, at: Self.now()) {
+            // The answer to our own cancel, not an event of the current attempt, also when that attempt has
+            // taken the peripheral already (LIVE-5). An attempt that waited for it goes on now (a scan is
+            // started again so that the ring is reported again).
             if active, peripheral == nil {
                 if central.isScanning { central.stopScan() }
                 proceed()

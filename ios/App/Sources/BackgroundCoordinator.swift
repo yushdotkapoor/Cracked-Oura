@@ -359,6 +359,12 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     /// between withdraws it at once, and it never counts as armed (WP6d review finding 1).
     private func arm(_ serial: String, _ state: AppState) {
         let now = clock.nowMs()
+        // LIVE-5: live runs whenever the app is in front; a sync that is due takes the ring from it at once (it stops
+        // with its OFF and restore), and its end re-checks the arming (RingLive). Nothing when no live session runs.
+        if Schedule.due(state, serial: serial, nowMs: now), inFlight[serial] == nil, !gate.pairingActive, !gate.pairingWaits,
+           gate.sessionRunning(serial: serial) {
+            gate.yieldLive(serial: serial)
+        }
         if gateAllows(serial), Schedule.mayArm(state, serial: serial), let ring = state.rings[serial] {
             let waitS = (Schedule.waitMs(ring, nowMs: now) + 999) / 1000
             if waitS > 0 { log.note("background", "not due: the next attempt is in \(waitS) s") }
