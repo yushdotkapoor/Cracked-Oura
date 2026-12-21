@@ -787,7 +787,7 @@ final class LiveModelTests: XCTestCase {
         // LIVE-4 review: LiveModel runs the session in its own task, so no caller's cancel reaches RingCore
         // (testACancelledCallerDoesNotCancelTheSession), and a card's observer goes with it (testAGoneCardIsNoLongerTold).
         XCTAssertTrue(try source("LiveModel.swift").contains(
-            "let run = Task { notify() let summary = await made.run(kind) { [weak self] event in self?.handle(event) } finish(kind, summary) } runTask = run"))
+            "let run = Task { notify() if kind == .motion { lock.withLock { recorder }?(.began) } let summary = await made.run(kind) { [weak self] event in self?.handle(event) } finish(kind, summary) } runTask = run"))
         XCTAssertTrue(views.contains("_redraw = StateObject(wrappedValue: Redraw(owned: model.onChange(for:_:)))"))
         // Review F5: the Ring menu's screen shows the card only while the dashboard is unlocked, as the pages do.
         XCTAssertTrue(views.contains("VStack(alignment: .leading, spacing: Theme.Space.l) { if LiveCardFace.unlocked(dashboard.state) { LiveHeartRateCard(model: model) } else { Text(verbatim: LiveCardFace.lockedLine)"), "the Ring menu's screen")

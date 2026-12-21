@@ -35,8 +35,8 @@ extension DrainWorld {
     }
 
     /// Starts `session` without waiting; the box gets its summary.
-    func spawnLive(_ session: LiveSession, _ kind: LiveKind, into box: ResultBox<LiveSummary>) {
-        sim.spawn { box.set(await session.run(kind, onEvent: { _ in })) }
+    func spawnLive(_ session: LiveSession, _ kind: LiveKind, into box: ResultBox<LiveSummary>, events: LiveEvents = LiveEvents()) {
+        sim.spawn { box.set(await session.run(kind, onEvent: { events.add($0) })) }
     }
 }
 
@@ -313,6 +313,24 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(Array(w.ring.writes.suffix(2)), [off, restore])
         XCTAssertFalse(w.ring.connected)
         XCTAssertNil(w.ring.acmUntilMs)
+    }
+
+    /// GEST-1: lost frames give one gap, just before the samples that follow it.
+    func testLostFramesAreAGapBeforeTheNextSamples() {
+        let w = DrainWorld()
+        let live = w.live(), events = LiveEvents()
+        let box = ResultBox<LiveSummary>()
+        w.spawnLive(live, .motion, into: box, events: events)
+        w.sim.runUntil(ms: DrainWorld.start + 10_000)
+        XCTAssertFalse(events.events.contains(.motionGap))
+        let before = events.events.count
+        w.ring.acmLost = 3
+        w.sim.runUntil(ms: DrainWorld.start + 11_000)
+        XCTAssertEqual(events.events.firstIndex(of: .motionGap), before)
+        XCTAssertEqual(events.events.filter { $0 == .motionGap }.count, 1)
+        live.stop()
+        w.sim.runUntil(ms: DrainWorld.start + 20_000)
+        XCTAssertEqual(box.value?.seqJumps, 1)
     }
 
     func testAStopBeforeTheConnectSendsNothing() {

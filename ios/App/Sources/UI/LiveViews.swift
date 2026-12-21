@@ -179,6 +179,7 @@ struct MotionView: View {
                     }
                     .disabled(!page.running)
                 }
+                NavigationLink("Record gestures", value: AppNavigation.RingPage.recordGestures)   // GEST-1
                 Toggle("Run Shortcuts", isOn: Binding(get: { page.runShortcuts }, set: { model.setRunShortcuts($0) }))
                     .tint(Theme.Palette.accent)
                 Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on, doing that gesture on its own, with the hand still before and after, opens the Shortcut while this screen is open; then the app comes back and the session starts again by itself. Leave it off while trying or teaching gestures.")

@@ -118,6 +118,8 @@ public enum LiveKind: String, Sendable {
 
 public enum LiveEvent: Equatable, Sendable {
     case motion([AcmSample])
+    /// GEST-1: the sequence number jumped: samples were lost before the `motion` that follows.
+    case motionGap
     case beat(LiveBeat)
     /// No valid beat for `LiveSession.staleMs` after one: the shown rate is out of date (the session goes on).
     case beatsStopped
@@ -464,7 +466,9 @@ public final class LiveSession: @unchecked Sendable {
             case .notification(let bytes):
                 // An accelerometer notification is read whole, as before: its length byte is not its size.
                 if kind == .motion, bytes.first == 0x33, let frame = LiveParse.acm(bytes) {
+                    let jumps = s.seqJumps
                     s.count(frame)
+                    if s.seqJumps > jumps { onEvent(.motionGap) }
                     onEvent(.motion(frame.samples))
                     continue
                 }

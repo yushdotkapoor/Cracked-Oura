@@ -127,6 +127,7 @@ private struct RootView: View {
                         case .setup: WizardView(model: screens.wizard).navigationTitle("Ring setup").navigationBarTitleDisplayMode(.inline)
                         case .liveHeartRate: LiveHeartRateView(model: screens.live, dashboard: dashboard).navigationTitle("Live heart rate").navigationBarTitleDisplayMode(.inline)
                         case .motion: MotionView(model: screens.live).navigationTitle("Motion").navigationBarTitleDisplayMode(.inline)
+                        case .recordGestures: RecordGesturesView(model: screens.recorder).navigationTitle("Record gestures").navigationBarTitleDisplayMode(.inline)
                         }
                     }
             }

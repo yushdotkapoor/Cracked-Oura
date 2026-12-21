@@ -415,6 +415,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
     private(set) var acmUntilMs: UInt64?
     private var acmLoop: Int?
     private var acmSeq: UInt8 = 0
+    /// GEST-1: the sequence numbers skipped before the next frame (frames that were lost on the way).
+    var acmLost: UInt8 = 0
     private var pendingConnect: CheckedContinuation<Void, Error>?
 
     init(clock: SimClock, key: [UInt8]) {
@@ -733,7 +735,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
                 if gen == generation { acmLoop = nil }
                 return
             }
-            acmSeq &+= 1
+            acmSeq &+= 1 &+ acmLost
+            acmLost = 0
             continuation?.yield([0x33, acmLengthByte, 0x32, acmSeq, 0x10, 0x00, 0x20, 0x00, 0xe8, 0x03, 0x11, 0x00, 0x21, 0x00, 0xe9, 0x03])
             acm(gen)
         }

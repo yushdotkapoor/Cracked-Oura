@@ -34,6 +34,8 @@ public final class AppScreens: @unchecked Sendable {
     public let today: TodayScreen
     /// LIVE-1: the Ring tab's "Live heart rate" and "Motion" (its ⋯ menu).
     public let live: LiveModel
+    /// GEST-1: "Record gestures", from the Motion screen.
+    public let recorder: GestureRecorder
     private let importer: BundleImporter
     private let holding: BundleHolding?
     /// Deletes a dashboard token kept for another connection than the one in force.
@@ -99,6 +101,9 @@ public final class AppScreens: @unchecked Sendable {
         live = LiveModel(make: { services.liveStream() }, store: GestureStore(files: parts.files), onDetect: haptic, log: parts.log,
                          openURL: openURL)
         let live = live
+        recorder = GestureRecorder(live: live, files: parts.files,
+                                   upload: GestureRecorder.uploading(credentials: credentials, connections: parts.connections, log: parts.log),
+                                   onCue: haptic, keepScreenOn: keepScreenOn, log: parts.log)
         services.setDrainEnded { _ in live.ringFreed() }   // LIVE-5 review F6
         let wizard = wizard
         services.setRetryPending { serial in await wizard.retryPending(serial: serial) }
