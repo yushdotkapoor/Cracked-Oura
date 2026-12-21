@@ -112,6 +112,40 @@ final class GestureSegmentationTests: XCTestCase {
         }
     }
 
+    /// A cap that ends with the hand still: the full quiet run after it clears the cap's rule, so the owner's next
+    /// gesture counts (only the motion straight after a cap, with no quiet run between, is the same activity).
+    func testAStillHandAfterACapLetsTheNextGestureCount() {
+        func waving(_ n: Int) -> [AcmSample] {
+            Self.turn(1) { _ in 0 } + (0 ..< n).map { Self.pose(40 * sin(2 * .pi * 1.5 * Double($0) / Self.hz)) } + Self.turn(2) { _ in 0 }
+        }
+        let cleanWave = Self.turn(3) { u in 40 * sin(2 * .pi * 3 * u) } + Self.turn(2) { _ in 0 }   // 1 Hz, 3 cycles
+        for n in [200, 201, 202] {
+            var r = MotionRecognizer()
+            XCTAssertEqual(detections(waving(n) + cleanWave, &r), [Gestures.wave], "\(n) samples")
+            XCTAssertEqual(r.stats.capped, 1, "\(n) samples")
+        }
+        var r = MotionRecognizer()
+        XCTAssertEqual(detections(waving(201) + liveTaps(at: 0), &r), [Gestures.doubleTap])
+        XCTAssertEqual(r.stats.capped, 1)
+    }
+
+    /// Walks of 0.4 g at 2 Hz that fade out over their last second, of lengths that leave no tail after the last cap
+    /// as well as ones that do; then 2 s still and a wave: the walk gives nothing, the wave one Wave.
+    func testAFadingWalkThenAWaveIsOneWave() {
+        for length in stride(from: 300, through: 700, by: 7) {
+            let fade = Int(Self.hz)
+            let walk = (0 ..< length).map { i in
+                let amplitude = 0.4 * min(1, Double(length - i) / Double(fade))
+                return AcmSample(x: Int16((amplitude * sin(2 * .pi * 2 * Double(i) / Self.hz) * 1000).rounded()), y: 0, z: 1000)
+            }
+            var r = MotionRecognizer()
+            let walked = detections(Self.turn(1) { _ in 0 } + walk + Self.turn(2) { _ in 0 }, &r)
+            XCTAssertEqual(walked, [], "a walk of \(length) samples")
+            XCTAssertGreaterThan(r.stats.capped, 0, "\(length)")
+            XCTAssertEqual(detections(Self.wave(endingOff: 0), &r), [Gestures.wave], "the wave after a walk of \(length) samples")
+        }
+    }
+
     /// The session's line, as LiveModel writes it at the end of a Motion session, passes the scrubber whole.
     func testTheGestureLineIsLoggedAndPassesTheScrubber() async {
         let samples = Self.wave(endingOff: 20) + Self.turn(1) { _ in 20 } + (0 ..< 3).flatMap { _ in liveTaps(at: 20) }

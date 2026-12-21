@@ -136,6 +136,8 @@ public struct MotionRecognizer: Sendable {
     private var rest = Vec3.zero
     /// A motion was capped and no full quiet run has come since: what follows is the same activity.
     private var afterCap = false
+    /// Still samples in a row outside a motion: `quietSamples` of them are a full quiet run, which clears `afterCap`.
+    private var stillRun = 0
     /// GEST-0: the session's evidence (`Stats.line`); LiveModel starts each Motion session with a new recognizer.
     public var stats = Stats()
 
@@ -168,11 +170,14 @@ public struct MotionRecognizer: Sendable {
         self.gravity = gravity + (g - gravity) * 0.02
         if motion.isEmpty, !moving {
             stats.still.append(Int((g * g).sum().squareRoot() * 1000 + 0.5))
+            stillRun += 1
+            if stillRun >= Self.quietSamples { afterCap = false }   // a cap that ended with the hand still
             return nil
         }
         if motion.isEmpty {
             stats.started += 1
             rest = gravity
+            stillRun = 0
         }
         motion.append(g)
         dynamic.append(g - gravity)
