@@ -251,12 +251,12 @@ final class LiveModelTests: XCTestCase {
     private func beat(_ ms: Int, _ valid: Bool = true) -> LiveEvent { .beat(LiveBeat(ibiMs: ms, valid: valid)) }
 
     func testHeartRateIsSmoothedAndSaysWhenBeatsAreInvalid() async {
-        let fake = FakeLive(events: [beat(800), beat(1000), beat(1200), beat(1000), beat(1000), beat(900, false)], waitsForStop: true)
+        let fake = FakeLive(events: [beat(800), beat(1000), beat(1300), beat(1000), beat(1000), beat(900, false)], waitsForStop: true)
         let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
         let run = Task { await model.start(.heartRate) }
         while !fake.played { await Task.yield() }
         let page = model.heartRate
-        XCTAssertEqual(page.bpm, 60_000 * 5 / 5000, "the last five at the last valid beat; an invalid one leaves it")
+        XCTAssertEqual(page.bpm, 60, "without the shortest and the longest of the five valid beats; an invalid one leaves it")
         XCTAssertEqual(page.pulses, 5)
         XCTAssertTrue(page.running)
         model.stop()
@@ -269,23 +269,126 @@ final class LiveModelTests: XCTestCase {
         let watched = LiveModel(make: { invalid }, store: GestureStore(files: LiveMemoryFiles()))
         watched.onChange { messages.add(watched.heartRate.message) }
         await watched.start(.heartRate)
-        XCTAssertEqual(messages.items, ["Hold still…", nil, "Hold still…", "Hold still…", "Hold still…", "Hold still…", "No reading",
+        XCTAssertEqual(messages.items, ["Hold still…", "Hold still…", "Hold still…", "Hold still…", "Hold still…", "Hold still…", "No reading",
                                   LiveModel.notAvailable])
         XCTAssertEqual(watched.heartRate.message, "Live heart rate isn't available from this ring.")
+    }
+
+    /// The shown rate after each of `intervals`, all valid.
+    private func shownRates(_ intervals: [Int]) async -> [Int?] {
+        let fake = FakeLive(waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let run = Task { await model.start(.heartRate) }
+        while !fake.played { await Task.yield() }
+        var shown: [Int?] = []
+        for ms in intervals {
+            fake.push(beat(ms))
+            shown.append(model.heartRate.bpm)
+        }
+        XCTAssertEqual(model.heartRate.pulses, intervals.count, "a pulse for every valid beat, shown rate or not")
+        model.stop()
+        await run.value
+        return shown
+    }
+
+    /// LIVE-3: steady at rest whatever the breathing rate, not moved by one misread beat, and following a real change.
+    func testTheShownRateIsSteadyAndFollowsAChange() async {
+        for cycle in [4, 5, 6, 7, 8, 10, 12, 20] {
+            var worst = 0
+            for phase in 0 ..< 10 {
+                let shown = await shownRates((0 ..< 80).map {
+                    Int((900 + 100 * sin(2 * .pi * (Double($0) + Double(phase) / 10) / Double(cycle))).rounded())
+                })
+                XCTAssertEqual(shown.prefix(4), [nil, nil, nil, nil], "five valid beats first")
+                XCTAssertFalse(shown.dropFirst(4).contains(nil))
+                let settled = shown.dropFirst(15).compactMap { $0 }
+                worst = max(worst, settled.max()! - settled.min()!)
+            }
+            print("LIVE-3 band at \(cycle) beats a breath: \(worst) bpm")
+            XCTAssertLessThanOrEqual(worst, 6, "\(cycle) beats a breath")
+        }
+
+        let misread = await shownRates([Int](repeating: 1000, count: 20) + [500] + [Int](repeating: 1000, count: 20))
+        XCTAssertTrue(misread.dropFirst(15).allSatisfy { $0.map { abs($0 - 60) <= 1 } ?? false }, "\(misread)")
+
+        let step = await shownRates([Int](repeating: 1000, count: 20) + [Int](repeating: 750, count: 12))
+        XCTAssertEqual(step[19], 60)
+        XCTAssertEqual([step[28], step[29]], [75, 80], "15 beats, a third off each end: with the tenth")
+        XCTAssertTrue(step[29...].allSatisfy { (78 ... 82).contains($0 ?? 0) }, "\(step)")
+    }
+
+    /// LIVE-3: misread beats all in one direction: a swing of 50 ms either way over 10 beats, one beat in ten (at random,
+    /// ten fixed seeds) doubled and marked valid. The middle 90 % of the shown rates stay within 5 bpm.
+    func testMisreadBeatsInOneDirectionLeaveTheRateSteady() async {
+        var worst = 0
+        for seed: UInt64 in 1 ... 10 {
+            var x = seed
+            let shown = await shownRates((0 ..< 600).map {
+                x = x &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                return Int((900 + 50 * sin(2 * .pi * Double($0) / 10)).rounded()) * ((x >> 33) % 10 == 0 ? 2 : 1)
+            })
+            let sorted = shown.dropFirst(15).compactMap { $0 }.sorted()
+            XCTAssertEqual(sorted.count, 585)
+            worst = max(worst, sorted[sorted.count * 95 / 100] - sorted[sorted.count * 5 / 100])
+        }
+        print("LIVE-3 band with misread beats: \(worst) bpm")
+        XCTAssertLessThanOrEqual(worst, 5)
+    }
+
+    /// LIVE-3: the number goes with the beat that leaves fewer than five valid ones among the last 15, valid or not.
+    func testTheRateGoesOnceTooFewBeatsAreValid() async {
+        let fake = FakeLive(events: (0 ..< 5).map { _ in beat(1000) }, waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let run = Task { await model.start(.heartRate) }
+        while !fake.played { await Task.yield() }
+        for i in 1 ... 12 {
+            fake.push(beat(1000, false))
+            XCTAssertEqual(model.heartRate.bpm, i < 11 ? 60 : nil, "invalid beat \(i)")
+            XCTAssertEqual(model.heartRate.message, i < 5 ? nil : "No reading", "invalid beat \(i)")
+        }
+        fake.push(beat(1000))
+        XCTAssertNil(model.heartRate.bpm)
+        XCTAssertEqual(model.heartRate.message, "Hold still…")
+        fake.push(beat(1000, false))
+        XCTAssertEqual(model.heartRate.message, "Hold still…", "an invalid beat with no number")
+        model.stop()
+        await run.value
+    }
+
+    /// LIVE-3: with a rate on screen, one invalid beat in five brings no text up beside it.
+    func testAnInvalidBeatBesideAShownRateSaysNothing() async {
+        let fake = FakeLive(waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let run = Task { await model.start(.heartRate) }
+        while !fake.played { await Task.yield() }
+        for i in 0 ..< 50 {
+            fake.push(beat(1000, i % 5 != 2))
+            let page = model.heartRate
+            XCTAssertEqual(page.bpm, i < 5 ? nil : 60, "beat \(i)")
+            XCTAssertEqual(page.message, i < 5 ? "Hold still…" : nil, "beat \(i)")
+        }
+        for _ in 0 ..< 5 { fake.push(beat(1000, false)) }
+        XCTAssertEqual(model.heartRate.message, "No reading")
+        model.stop()
+        await run.value
     }
 
     /// Beats that stop after valid ones (RingCore's `.beatsStopped`, 5 s after the last): the rate is hidden and the page
     /// says so while the session goes on; the next valid beat shows a rate of the new beats only.
     func testBeatsThatStopHideTheRate() async {
-        let fake = FakeLive(events: [beat(1000), beat(1000), .beatsStopped], waitsForStop: true)
+        let fake = FakeLive(events: [beat(1000), beat(1000), beat(1000), beat(1000), beat(1000), .beatsStopped], waitsForStop: true)
         let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
         let run = Task { await model.start(.heartRate) }
         while !fake.played { await Task.yield() }
         XCTAssertNil(model.heartRate.bpm)
         XCTAssertEqual(model.heartRate.message, "No reading")
         XCTAssertTrue(model.isRunning)
+        for _ in 0 ..< 4 { fake.push(beat(500)) }
+        XCTAssertNil(model.heartRate.bpm, "the old beats do not count towards the five")
+        XCTAssertEqual(model.heartRate.message, "Hold still…")
         fake.push(beat(500))
-        XCTAssertEqual(model.heartRate.bpm, 120, "the old beats are not averaged in")
+        XCTAssertEqual(model.heartRate.bpm, 120)
+        XCTAssertNil(model.heartRate.message)
         model.stop()
         await run.value
     }
@@ -441,6 +544,7 @@ final class LiveModelTests: XCTestCase {
         heart.durationMs = 20_000
         heart.startStatus = "00"
         heart.beats = 23
+        (heart.beatPairs, heart.jumps) = (17, 5)
         heart.offAcked = false
         heart.restoreStatus = "no reply"
         for line in [summary.line(), heart.line(), LiveSummary(kind: .motion, end: .busy).line()] {

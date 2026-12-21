@@ -1744,7 +1744,7 @@ final class OSLogTests: XCTestCase {
                 var full = LiveSummary(kind: kind, end: end)
                 full.durationMs = 300_000
                 (full.rates, full.acmFrames, full.acmSamples, full.seqJumps) = ([50, 51], 7499, 14998, 12)
-                (full.beats, full.validBeats) = (350, 349)
+                (full.beats, full.validBeats, full.beatPairs, full.jumps) = (350, 349, 347, 40)
                 full.startStatus = "00"
                 // LIVE-2: the subscription's statuses, the tag buckets, the 2f28 share and the source.
                 (full.subscribeStatus, full.unsubscribeStatus) = ("00", "00")

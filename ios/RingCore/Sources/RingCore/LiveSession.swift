@@ -1,5 +1,5 @@
 // Live streams, foreground and on demand only (LIVE-1): the live heart rate (daytime heart rate CONNECTED_LIVE: one
-// inter-beat interval per beat, not raw PPG; unverified on a Ring 5) and the accelerometer (real-time ACM, ~50 Hz,
+// inter-beat interval per beat, not raw PPG; seen from a Ring 5 on 20 Dec 2026) and the accelerometer (real-time ACM, ~50 Hz,
 // verified on a Ring 5 by the ring-5-observations.md of open_oura).
 //
 // Exclusion: a live session takes its ring's slot in the SessionGate (`beginLive`), so no drain and no wizard uses the
@@ -11,8 +11,9 @@
 //
 // LIVE-2 (Ring 5): after the start's reply 00 the heart rate session subscribes to the daytime heart rate's latest values
 // (`2f 03 26 02 02`; open_oura saw dense beats on a Ring 5 only with it) and sets the subscription back to 0 first when it
-// stops, a cleanup too. Each notification is read frame by frame; beats come from pushed 0x80 frames (Ring 5's layout)
-// and from `2f .. 28` indications (the Gen 3/4 layout), and the evidence line names the frames seen, in buckets (few, tens, hundreds).
+// stops, a cleanup too. Each notification is read frame by frame; beats come from `2f .. 28` indications
+// (the Gen 3/4 layout, which a Ring 5 sends too: seen 20 Dec 2026, only with the subscription) and from pushed 0x80
+// frames (none seen in that session), and the evidence line names the frames seen, in buckets (few, tens, hundreds).
 //
 // The parsers port open_oura's (crates/oura-link/src/client.rs: parse_acm_frame, parse_live_hr_frame, bpm_from_ibi),
 // MIT License, Copyright (c) 2026 Thomas Marchand; the full notice is in THIRD_PARTY_NOTICES.md.
@@ -63,7 +64,7 @@ public enum LiveParse {
 
     /// A live heart rate notification `2f len 28 02 status state timeSince(u16) ibi(u16 LE)`: the interval is the low
     /// 12 bits in ms, the high nibble its validity (1 = valid). Nil for any other frame or fewer than 10 bytes.
-    /// A Gen 3/4 layout, never seen from a Ring 5 (LIVE-2): kept for display, with `ring5Plausible` beside it.
+    /// The Gen 3/4 layout; a Ring 5 sends it too (seen 20 Dec 2026), only with the subscription (LIVE-2).
     public static func beat(_ n: [UInt8]) -> LiveBeat? {
         guard n.count >= 10, n[0] == 0x2f, n[2] == 0x28, n[3] == 0x02 else { return nil }
         let ibi = Int(n[9] & 0x0f) << 8 | Int(n[8])
@@ -141,7 +142,8 @@ public enum LiveEnd: String, CaseIterable, Equatable, Sendable {
     case stateFailed = "state not saved"
 }
 
-/// What a session saw, as counts: the evidence line of the sync log (`line`). No beat or sample is kept.
+/// What a session saw, as counts: the evidence line of the sync log (`line`). No beat or sample is
+/// kept but the last valid interval, for `jumps`; it is never printed.
 public struct LiveSummary: Equatable, Sendable {
     public var kind: LiveKind
     public var end: LiveEnd
@@ -154,6 +156,10 @@ public struct LiveSummary: Equatable, Sendable {
     public var seqJumps = 0
     public var beats = 0
     public var validBeats = 0
+    /// LIVE-3: pairs of consecutive valid beats, and those whose intervals differ by more than 30 % of the earlier one:
+    /// many for misread beats, almost none for breathing.
+    public var beatPairs = 0
+    public var jumps = 0
     /// The status byte of the ring's reply to the live heart rate start (`2f .. 23`), as hex.
     public var startStatus: String?
     public var offAcked: Bool?
@@ -185,6 +191,7 @@ public struct LiveSummary: Equatable, Sendable {
     /// subscription in its stop.
     public var heartRatePending = false
     private var lastSeq: UInt8?
+    private var lastValidMs: Int?
 
     public init(kind: LiveKind, end: LiveEnd) {
         (self.kind, self.end) = (kind, end)
@@ -198,9 +205,16 @@ public struct LiveSummary: Equatable, Sendable {
         lastSeq = frame.seq
     }
 
-    mutating func count(_ beat: LiveBeat) {
+    /// `shown`: false for a beat the screen does not get, which is in no pair.
+    mutating func count(_ beat: LiveBeat, shown: Bool = true) {
         beats += 1
         if beat.valid { validBeats += 1 }
+        guard shown else { return }
+        if beat.valid, let lastValidMs {
+            beatPairs += 1
+            if abs(beat.ibiMs - lastValidMs) * 10 > lastValidMs * 3 { jumps += 1 }
+        }
+        lastValidMs = beat.valid ? beat.ibiMs : nil
     }
 
     mutating func see(_ frame: Frame) {
@@ -234,6 +248,7 @@ public struct LiveSummary: Equatable, Sendable {
             let seen = tags.isEmpty ? "none" : tags.keys.sorted().map { "\($0) \(Self.bucket(tags[$0]!))" }.joined(separator: ", ")
             let source = beatSources.isEmpty ? "none" : beatSources.count == 2 ? "both" : beatSources.first!
             what = "start status \(startStatus ?? "none"), valid share \(Self.share(validBeats, of: beats))"
+                + ", jump share \(Self.share(jumps, of: beatPairs))"
                 + ", subscription status \(subscribeStatus ?? "none"), tags \(seen)"
                 + ", 2f28 ring 5 valid share \(Self.share(plausible28, of: words28)), beats from \(source)"
         }
@@ -475,9 +490,10 @@ public final class LiveSession: @unchecked Sendable {
                     } else if kind == .heartRate, let beat = LiveParse.beat(frame) {
                         s.words28 += 1
                         if LiveParse.ring5Plausible(frame) { s.plausible28 += 1 }
-                        s.count(beat)
                         // Audit 0e01d08d, nit 5: once 0x80 gave a valid beat, 2f28 words are counted, not shown.
-                        guard !s.beatSources.contains("80") else { continue }
+                        let shown = !s.beatSources.contains("80")
+                        s.count(beat, shown: shown)
+                        guard shown else { continue }
                         if beat.valid { (valid, _) = (true, s.beatSources.insert("2f28")) }
                         onEvent(.beat(beat))
                     } else if kind == .heartRate, frame.tag == 0x80 {
