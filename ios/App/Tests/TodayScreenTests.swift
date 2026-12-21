@@ -580,7 +580,7 @@ final class TodayViewSourceTests: XCTestCase {
             ".navigationDestination(for: AppNavigation.RingPage.self) { page in switch page {",
             "case .setup: WizardView(model: screens.wizard).navigationTitle(\"Ring setup\")",
             ".tag(AppNavigation.Pane.ring)",
-            ".onOpenURL { url in navigation.showServer() screens.server.receive(url) }",
+            ".onOpenURL { url in if screens.open(url) { navigation.showServer() } }",
             ".onChange(of: scenePhase, initial: true)",
             "case .active: screens.today.phaseChanged(to: .active) case .background: screens.today.phaseChanged(to: .background) "
                 + "default: screens.today.phaseChanged(to: .inactive)",

@@ -186,6 +186,25 @@ final class ProjectSettingsTests: XCTestCase {
         XCTAssertFalse(raw.contains { $0.contains("NSExceptionDomains") || $0.contains("NSPinnedDomains") })
     }
 
+    /// GEST-3: Shortcuts' return scheme, on the app only, named on its own: no bundle id, team or build setting.
+    func testTheAppHasTheShortcutsReturnScheme() throws {
+        let raw = try lines(of: "project.yml", trimmed: false)
+        let targets = try XCTUnwrap(raw.firstIndex(of: "targets:"))
+        let app = try XCTUnwrap(raw[targets...].firstIndex(of: "  OuraRing:"))
+        let end = try XCTUnwrap(raw[app...].firstIndex(of: "  OuraRingJTest:"))
+        let properties = try XCTUnwrap(raw[app ..< end].firstIndex(of: "      properties:"))
+        let types = try XCTUnwrap(raw[properties ..< end].firstIndex(of: "        CFBundleURLTypes:"))
+        XCTAssertEqual(Array(raw[types ..< types + 4]), [
+            "        CFBundleURLTypes:",
+            "          - CFBundleURLName: org.crackedoura.shortcuts-return",
+            "            CFBundleURLSchemes:",
+            "              - crackedoura",   // GestureActions.returnScheme
+        ])
+        XCTAssertLessThanOrEqual(raw[types + 4].prefix { $0 == " " }.count, 8, "one scheme, one URL type")
+        XCTAssertEqual(raw.filter { $0.contains("CFBundleURL") }.count, 3, "the app only")
+        XCTAssertFalse(raw[types ..< types + 4].contains { $0.contains("$(") || $0.contains("BUNDLE_ID") || $0.contains("TEAM") })
+    }
+
     /// v1 is dark only: the app's Info.plist says so, so the launch screen and the system's sheets are dark too. The
     /// J test build keeps the system's choice.
     func testTheAppIsDarkOnly() throws {

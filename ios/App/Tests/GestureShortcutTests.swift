@@ -1,0 +1,233 @@
+// GEST-3: a gesture runs an Apple Shortcut. The mapping and the switch on the phone (GestureStore), the x-callback
+// URL (GestureActions.url), which detections open it (LiveModel, GestureTrigger), the return scheme doing nothing
+// (AppScreens.open), and no name reaching the sync log.
+
+import Foundation
+import RingCore
+import XCTest
+@testable import OuraRing
+
+final class GestureShortcutTests: XCTestCase {
+    static let hz = 49
+
+    final class Opened: @unchecked Sendable {
+        private let lock = NSLock()
+        private var all: [URL] = []
+        private var time: TimeInterval = 1000
+        func open(_ url: URL) { lock.withLock { all.append(url) } }
+        var urls: [URL] { lock.withLock { all } }
+        var now: TimeInterval { lock.withLock { time } }
+        func advance(_ seconds: TimeInterval) { lock.withLock { time += seconds } }
+    }
+
+    private static let rest = AcmSample(x: 0, y: 0, z: 1000)
+    private static func still(_ seconds: Double) -> [AcmSample] { [AcmSample](repeating: rest, count: Int(seconds * Double(hz))) }
+    /// A spike of 2.5 g on z.
+    private static let spike = AcmSample(x: 0, y: 0, z: 3500)
+    /// A double tap (two spikes 10 samples apart), then a second still.
+    private static let doubleTap = [spike] + [AcmSample](repeating: rest, count: 9) + [spike] + still(1)
+
+    private struct Run {
+        let model: LiveModel
+        let fake: FakeLive
+        let opened: Opened
+        let log: RecordingLog
+        let files: LiveMemoryFiles
+    }
+
+    /// A model with Double tap mapped (unless `mapped` is nil), the switch as `run`, in a running Motion session.
+    private func running(mapped: String? = "Lights & Music", run: Bool = true, teach: String? = nil,
+                         files: LiveMemoryFiles = LiveMemoryFiles(),
+                         _ body: (Run) async -> Void) async {
+        let fake = FakeLive(waitsForStop: true), opened = Opened(), log = RecordingLog()
+        let model = LiveModel(make: { fake }, store: GestureStore(files: files), log: log, openURL: { opened.open($0) },
+                              now: { opened.now })
+        if let mapped { model.setShortcut(mapped, for: Gestures.doubleTap) }
+        model.setRunShortcuts(run)
+        if let teach { model.teach(teach) }
+        let session = Task { await model.start(.motion) }
+        while !fake.played { await Task.yield() }
+        await body(Run(model: model, fake: fake, opened: opened, log: log, files: files))
+        model.stop()
+        await session.value
+    }
+
+    private static let expected = URL(string: "shortcuts://x-callback-url/run-shortcut?name=Lights%20%26%20Music&x-success=crackedoura%3A%2F%2F")!
+
+    func testAMappingSavesLoadsAndClears() {
+        let files = LiveMemoryFiles()
+        let model = LiveModel(make: { nil }, store: GestureStore(files: files))
+        XCTAssertFalse(model.motionPage.runShortcuts, "off until turned on")
+        XCTAssertEqual(model.motionPage.gestures.map(\.shortcut), [nil, nil, nil])
+        model.setShortcut("  Lights & Music ", for: Gestures.wave)
+        model.setShortcut("Ignored", for: "No such gesture")
+        model.setRunShortcuts(true)
+        let loaded = LiveModel(make: { nil }, store: GestureStore(files: files)).motionPage
+        XCTAssertTrue(loaded.runShortcuts)
+        XCTAssertEqual(loaded.gestures.first { $0.name == Gestures.wave }?.shortcut, "Lights & Music")
+        XCTAssertEqual(GestureStore(files: files).loadActions(), GestureActions(run: true, shortcuts: [Gestures.wave: "Lights & Music"]))
+        model.setShortcut(" ", for: Gestures.wave)
+        model.setRunShortcuts(false)
+        XCTAssertEqual(GestureStore(files: files).loadActions(), GestureActions())
+        XCTAssertEqual(LiveModel(make: { nil }, store: GestureStore(files: files)).motionPage.gestures.map(\.shortcut), [nil, nil, nil])
+        // An unreadable file is none, the switch off.
+        try? files.writeDurably(GestureStore.actionsPath, Array("{not json".utf8))
+        XCTAssertEqual(GestureStore(files: files).loadActions(), GestureActions())
+    }
+
+    /// Forgetting a taught gesture drops its Shortcut: a gesture taught later under the name does not inherit it.
+    func testForgettingATaughtGestureDropsItsShortcut() throws {
+        let files = LiveMemoryFiles()
+        let store = GestureStore(files: files)
+        try store.save([Gestures.template(name: "Knock", recordings: [(0 ..< 30).map { _ in Vec3(0, 0, 1) }])])
+        let model = LiveModel(make: { nil }, store: store)
+        model.setShortcut("Front door", for: "Knock")
+        XCTAssertEqual(store.loadActions().shortcuts, ["Knock": "Front door"])
+        model.forget("Knock")
+        XCTAssertEqual(store.loadActions().shortcuts, [:])
+    }
+
+    func testTheURLIsPercentEncoded() throws {
+        XCTAssertEqual(GestureActions.url(running: "Lights & Music"), Self.expected)
+        let names = ["Lights Off", "A & B", "Why? #1", "a+b=c/d;e", "Café crème", "Ünïcödé", "🎵 Play 🌙", "50% off"]
+        for name in names {
+            let url = try XCTUnwrap(GestureActions.url(running: name), name)
+            let text = url.absoluteString
+            XCTAssertTrue(text.hasPrefix("shortcuts://x-callback-url/run-shortcut?name="), text)
+            let query = String(text.split(separator: "?", maxSplits: 1)[1])
+            XCTAssertEqual(query.split(separator: "&").count, 2, "the name adds no parameter: \(text)")
+            XCTAssertFalse(text.contains("#") || query.contains(" ") || query.contains("+"), text)
+            XCTAssertTrue(text.allSatisfy(\.isASCII), text)
+            let items = try XCTUnwrap(URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems, text)
+            XCTAssertEqual(items, [URLQueryItem(name: "name", value: name), URLQueryItem(name: "x-success", value: "crackedoura://")], text)
+        }
+        XCTAssertEqual(GestureActions.url(running: "Café 🎵")?.absoluteString,
+                       "shortcuts://x-callback-url/run-shortcut?name=Caf%C3%A9%20%F0%9F%8E%B5&x-success=crackedoura%3A%2F%2F")
+    }
+
+    /// The switch on, Double tap mapped, done on its own after the session's first seconds: one URL, once.
+    func testAMappedDetectionOpensOneURL() async {
+        await running { r in
+            r.fake.send(Self.still(3.5) + Self.doubleTap + Self.still(2))
+            XCTAssertEqual(r.opened.urls, [Self.expected])
+        }
+    }
+
+    func testNoURLWithTheSwitchOffOrNoMapping() async {
+        await running(run: false) { r in
+            r.fake.send(Self.still(3.5) + Self.doubleTap)
+            XCTAssertEqual(r.model.motionPage.gestures.first { $0.name == Gestures.doubleTap }?.seen, 1, "it was detected")
+            XCTAssertEqual(r.opened.urls, [])
+        }
+        await running(mapped: nil) { r in
+            r.model.setShortcut("Lights", for: Gestures.wave)
+            r.fake.send(Self.still(3.5) + Self.doubleTap)
+            XCTAssertEqual(r.model.motionPage.gestures.first { $0.name == Gestures.doubleTap }?.seen, 1)
+            XCTAssertEqual(r.opened.urls, [])
+        }
+    }
+
+    /// Nothing in the session's first 3 s (147 samples), even after a full second still.
+    func testNoURLInTheSessionsFirstSeconds() async {
+        await running { r in
+            r.fake.send(Self.still(2) + Self.doubleTap)
+            XCTAssertEqual(r.model.motionPage.gestures.first { $0.name == Gestures.doubleTap }?.seen, 1)
+            XCTAssertEqual(r.opened.urls, [])
+            r.fake.send(Self.still(1) + Self.doubleTap)
+            XCTAssertEqual(r.opened.urls, [Self.expected], "past the first seconds")
+        }
+    }
+
+    /// Nothing for 5 s after a Shortcut was opened (the clock, not the samples: it spans sessions).
+    func testNoURLInsideTheCooldown() async {
+        await running { r in
+            r.fake.send(Self.still(3.5) + Self.doubleTap)
+            XCTAssertEqual(r.opened.urls.count, 1)
+            r.opened.advance(4.9)
+            r.fake.send(Self.still(1.5) + Self.doubleTap)
+            XCTAssertEqual(r.opened.urls.count, 1, "4.9 s after")
+            r.opened.advance(0.2)
+            r.fake.send(Self.still(1.5) + Self.doubleTap)
+            XCTAssertEqual(r.opened.urls.count, 2, "5.1 s after")
+            XCTAssertEqual(r.model.motionPage.gestures.first { $0.name == Gestures.doubleTap }?.seen, 3)
+        }
+    }
+
+    /// A gesture inside other movement opens nothing: one followed within 0.5 s by another motion (typing, the first of
+    /// a slow double tap's two Flicks), one that began less than 1 s after the last (inside a burst, the second Flick).
+    func testNoURLForAGestureThatIsNotOnItsOwn() async {
+        let tap = [Self.spike] + Self.still(0.3)
+        await running { r in
+            r.fake.send(Self.still(3.5) + Array(Self.doubleTap.prefix(10 + 20)) + tap)   // a tap 0.4 s after the double tap
+            r.fake.send(Self.still(0.6) + Self.doubleTap + Self.still(1))                 // one 0.6 s after a tap
+            XCTAssertEqual(r.model.motionPage.gestures.first { $0.name == Gestures.doubleTap }?.seen, 2)
+            XCTAssertEqual(r.opened.urls, [])
+        }
+        // A double tap with a gap over ~245 ms is two Flicks: neither stands alone.
+        await running(mapped: nil) { r in
+            r.model.setShortcut("Lights", for: Gestures.flick)
+            r.fake.send(Self.still(3.5) + [Self.spike] + Self.still(0.4) + [Self.spike] + Self.still(2))
+            XCTAssertEqual(r.model.motionPage.gestures.first { $0.name == Gestures.flick }?.seen, 2)
+            XCTAssertEqual(r.opened.urls, [])
+        }
+    }
+
+    /// A teaching recording is no detection: nothing opens, whatever it looks like.
+    func testATeachingRecordingOpensNothing() async {
+        await running(teach: "Knock") { r in
+            r.fake.send(Self.still(3.5) + Self.doubleTap + Self.still(1))
+            XCTAssertEqual(r.model.motionPage.teaching, LiveModel.teachingText("Knock", 1))
+            XCTAssertEqual(r.opened.urls, [])
+        }
+    }
+
+    /// A taught gesture runs its Shortcut too; neither its name nor the Shortcut's reaches the sync log, which counts
+    /// the open.
+    func testATaughtGestureRunsItsShortcutAndNoNameIsLogged() async throws {
+        let files = LiveMemoryFiles(), taught = "Secret Café", shortcut = "Private & Thing #2"
+        let circles = (0 ..< 3).flatMap { _ in liveSamples(seconds: 1, circle(0.6)) }
+        await running(mapped: nil, teach: taught, files: files) { r in
+            r.fake.send(circles)
+        }
+        XCTAssertEqual(GestureStore(files: files).load().templates.map(\.name), [taught])
+        await running(mapped: nil, files: files) { r in
+            r.model.setShortcut(shortcut, for: taught)
+            r.fake.send(Self.still(3.5) + liveSamples(seconds: 1, circle(0.6)) + Self.still(1))
+            XCTAssertEqual(r.opened.urls, [GestureActions.url(running: shortcut)])
+            let logged = r.log.lines
+            r.model.stop()
+            while r.log.lines.count == logged.count { await Task.yield() }
+            let all = r.log.lines
+            XCTAssertTrue(all.last?.hasSuffix("taught 1; actions run 1") == true, "\(all)")
+            for line in all {
+                for secret in [taught, shortcut, "Secret", "Private", "Caf"] { XCTAssertFalse(line.contains(secret), line) }
+                XCTAssertEqual(LogScrubber.scrub(line), line)
+            }
+        }
+    }
+
+    /// Any app or web page can open the return scheme: it brings the app up and changes nothing. A file is still a
+    /// pairing bundle for the Server screen.
+    func testAnIncomingURLOnOurSchemeChangesNothing() throws {
+        let folder = NSTemporaryDirectory() + "ouraring-holding-" + UUID().uuidString.lowercased()
+        defer { try? FileManager.default.removeItem(atPath: folder) }
+        let holding = BundleHolding(directory: URL(fileURLWithPath: folder, isDirectory: true), backup: FakeBackupExclusion())
+        let w = try UIAppScreensTests.World(holding: holding)
+        let motion = w.screens.live.motionPage, logged = w.log.lines
+        for text in ["crackedoura://", "crackedoura://run-shortcut?name=x", "crackedoura://start?motion=1",
+                     "crackedoura:///private/var/mobile/x.ouraring", "https://example.com/x.ouraring"] {
+            XCTAssertFalse(w.screens.open(try XCTUnwrap(URL(string: text))), text)
+        }
+        XCTAssertNil(w.screens.server.message)
+        XCTAssertFalse(w.screens.server.bundleWaiting)
+        XCTAssertFalse(w.screens.live.isRunning)
+        XCTAssertEqual(w.screens.live.motionPage, motion)
+        XCTAssertEqual(w.log.lines, logged)
+        // The file a pairing bundle comes as still goes to the Server screen.
+        let received = URL(fileURLWithPath: NSTemporaryDirectory() + "ouraring-received-" + UUID().uuidString.lowercased() + ".ouraring")
+        try Data("{}".utf8).write(to: received)
+        defer { try? FileManager.default.removeItem(at: received) }
+        XCTAssertTrue(w.screens.open(received))
+        XCTAssertTrue(w.screens.server.bundleWaiting)
+    }
+}

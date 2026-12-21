@@ -28,6 +28,8 @@ public final class LiveModel: @unchecked Sendable {
         /// The confidence of the last time it was seen ("built-in" has none).
         public var lastConfidence: Double?
         public var seen = 0
+        /// GEST-3: the Shortcut this gesture runs, if any.
+        public var shortcut: String?
     }
 
     public struct MotionPage: Equatable, Sendable {
@@ -41,6 +43,8 @@ public final class LiveModel: @unchecked Sendable {
         public var teaching: String?
         public var message: String?
         public var running = false
+        /// GEST-3: the "Run Shortcuts" switch.
+        public var runShortcuts = false
     }
 
     static let traceLength = 100
@@ -54,6 +58,9 @@ public final class LiveModel: @unchecked Sendable {
     private let store: GestureStore
     private let onDetect: @Sendable () -> Void
     private let log: Log?
+    /// GEST-3: opens a Shortcut's URL (UIApplication.open in the app), and the clock of `cooldown`.
+    private let openURL: @Sendable (URL) -> Void
+    private let now: @Sendable () -> TimeInterval
     private let lock = NSLock()
     /// Taken before `lock`, never inside it: one save at a time, each of the templates as they are when it writes.
     private let saveLock = NSLock()
@@ -72,6 +79,15 @@ public final class LiveModel: @unchecked Sendable {
     private var heart = HeartRatePage()
     private var motion = MotionPage()
     private var recognizer: MotionRecognizer
+    private var actions: GestureActions
+    private var trigger = GestureTrigger()
+    /// When a Shortcut was last opened: none for `cooldown` after it, across sessions (the app comes back from Shortcuts
+    /// and the session starts again).
+    private var lastAction: TimeInterval?
+    /// 5 s: when the app stays in front after an open (Shortcuts missing, the open refused) a gesture done again, or
+    /// the next one of a series, does not run it again at once; once back from Shortcuts the new session's 3 s settle
+    /// (GestureTrigger) already passed most of it.
+    static let cooldown: TimeInterval = 5
     private var recentBeats: [LiveBeat] = []
     /// The Motion screen's observer, replaced by the next (as before LIVE-4).
     private var changed: @Sendable () -> Void = {}
@@ -81,16 +97,22 @@ public final class LiveModel: @unchecked Sendable {
     private var framesSinceRedraw = 0
 
     /// `make`: nil while no ring is paired. `onDetect`: the haptic. `log`: the Motion session's gesture line (GEST-0).
+    /// `openURL`, `now`: GEST-3's Shortcuts.
     public init(make: @escaping @Sendable () -> LiveStreaming?, store: GestureStore, onDetect: @escaping @Sendable () -> Void = {},
-                log: Log? = nil) {
+                log: Log? = nil, openURL: @escaping @Sendable (URL) -> Void = { _ in },
+                now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.make = make
         self.log = log
         self.store = store
         self.onDetect = onDetect
+        self.openURL = openURL
+        self.now = now
         let loaded = store.load()
         recognizer = MotionRecognizer(templates: loaded.templates)
+        actions = store.loadActions()
         canSave = loaded.canSave
         motion.message = loaded.problem
+        motion.runShortcuts = actions.run
         motion.gestures = rows()
     }
 
@@ -146,6 +168,7 @@ public final class LiveModel: @unchecked Sendable {
                     let teaching = recognizer.teaching?.name
                     recognizer = MotionRecognizer(templates: recognizer.templates)
                     if let teaching { recognizer.teach(teaching) }
+                    trigger = GestureTrigger()
                 }
                 // Its end is handled inside, so once it is done the session has fully ended (a waiting start relies on it).
                 let run = Task {
@@ -248,11 +271,35 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     public func forget(_ name: String) {
-        lock.withLock {
+        let mapped = lock.withLock {
             recognizer.forget(name)
-            motion.gestures = rows()
+            defer { motion.gestures = rows() }
+            return actions.shortcuts.removeValue(forKey: name) != nil
         }
         save()
+        if mapped { saveActions() }
+        notify()
+    }
+
+    /// GEST-3: the Shortcut `gesture` runs, by its name in the Shortcuts app; blank clears it.
+    public func setShortcut(_ shortcut: String, for gesture: String) {
+        let trimmed = shortcut.trimmingCharacters(in: .whitespacesAndNewlines)
+        lock.withLock {
+            guard let i = motion.gestures.firstIndex(where: { $0.name == gesture }) else { return }
+            actions.shortcuts[gesture] = trimmed.isEmpty ? nil : trimmed
+            motion.gestures[i].shortcut = actions.shortcuts[gesture]
+        }
+        saveActions()
+        notify()
+    }
+
+    /// GEST-3: the "Run Shortcuts" switch: off, gestures are only shown (trying or teaching them runs nothing).
+    public func setRunShortcuts(_ on: Bool) {
+        lock.withLock {
+            actions.run = on
+            motion.runShortcuts = on
+        }
+        saveActions()
         notify()
     }
 
@@ -262,6 +309,7 @@ public final class LiveModel: @unchecked Sendable {
         var redraw = false
         var detected = false
         var taught = false
+        var action: URL?
         lock.withLock {
             switch event {
             case .beatsStopped:
@@ -282,7 +330,15 @@ public final class LiveModel: @unchecked Sendable {
             case .motion(let samples):
                 for sample in samples {
                     motion.trace.append(Vec3(Double(sample.x), Double(sample.y), Double(sample.z)) / 1000)
-                    switch recognizer.add(sample) {
+                    let output = recognizer.add(sample)
+                    var found: String?
+                    if case .detected(let detection)? = output { found = detection.name }
+                    if let alone = trigger.step(moving: recognizer.moving, detected: found), let url = shortcutURL(alone) {
+                        action = url
+                        lastAction = now()
+                        recognizer.stats.actionsRun += 1
+                    }
+                    switch output {
                     case .detected(let found)?:
                         motion.flash = found
                         motion.flashes += 1
@@ -313,6 +369,7 @@ public final class LiveModel: @unchecked Sendable {
         }
         if taught { save() }
         if detected { onDetect() }
+        if let action { openURL(action) }
         if redraw || detected { notify() }
     }
 
@@ -327,8 +384,32 @@ public final class LiveModel: @unchecked Sendable {
 
     /// Under the lock.
     private func rows() -> [GestureRow] {
-        Gestures.builtIn.map { GestureRow(name: $0, builtIn: true) }
-            + recognizer.templates.map { GestureRow(name: $0.name, builtIn: false) }
+        (Gestures.builtIn.map { GestureRow(name: $0, builtIn: true) }
+            + recognizer.templates.map { GestureRow(name: $0.name, builtIn: false) })
+            .map { row in
+                var row = row
+                row.shortcut = actions.shortcuts[row.name]
+                return row
+            }
+    }
+
+    /// Under the lock. The URL of the Shortcut `gesture` runs now: the switch on, a Shortcut given, nothing being
+    /// taught, and none opened within `cooldown`.
+    private func shortcutURL(_ gesture: String) -> URL? {
+        guard actions.run, recognizer.teaching == nil, let shortcut = actions.shortcuts[gesture] else { return nil }
+        if let lastAction, now() - lastAction < Self.cooldown { return nil }
+        return GestureActions.url(running: shortcut)
+    }
+
+    /// Outside the lock, as `save`.
+    private func saveActions() {
+        let failed: Bool = saveLock.withLock {
+            let current = lock.withLock { actions }
+            return (try? store.saveActions(current)) == nil
+        }
+        guard failed else { return }
+        lock.withLock { motion.message = "The Shortcut is not saved on this phone: it lasts until the app is closed." }
+        notify()
     }
 
     /// Outside the lock (the write syncs to disk). A template that cannot be saved stays for this run; the screen says so.
