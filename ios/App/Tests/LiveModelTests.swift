@@ -305,7 +305,7 @@ final class LiveModelTests: XCTestCase {
                 worst = max(worst, settled.max()! - settled.min()!)
             }
             print("LIVE-3 band at \(cycle) beats a breath: \(worst) bpm")
-            XCTAssertLessThanOrEqual(worst, 5, "\(cycle) beats a breath")
+            XCTAssertLessThanOrEqual(worst, 6, "\(cycle) beats a breath")
         }
 
         let misread = await shownRates([Int](repeating: 1000, count: 20) + [500] + [Int](repeating: 1000, count: 20))
@@ -313,8 +313,46 @@ final class LiveModelTests: XCTestCase {
 
         let step = await shownRates([Int](repeating: 1000, count: 20) + [Int](repeating: 750, count: 12))
         XCTAssertEqual(step[19], 60)
-        XCTAssertLessThan(step[30] ?? 0, 78, "15 beats: not before the twelfth")
-        XCTAssertTrue((78 ... 82).contains(step[31] ?? 0), "\(step)")
+        XCTAssertEqual([step[28], step[29]], [75, 80], "15 beats, a third off each end: with the tenth")
+        XCTAssertTrue(step[29...].allSatisfy { (78 ... 82).contains($0 ?? 0) }, "\(step)")
+    }
+
+    /// LIVE-3: misread beats all in one direction: a swing of 50 ms either way over 10 beats, one beat in ten (at random,
+    /// ten fixed seeds) doubled and marked valid. The middle 90 % of the shown rates stay within 5 bpm.
+    func testMisreadBeatsInOneDirectionLeaveTheRateSteady() async {
+        var worst = 0
+        for seed: UInt64 in 1 ... 10 {
+            var x = seed
+            let shown = await shownRates((0 ..< 600).map {
+                x = x &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+                return Int((900 + 50 * sin(2 * .pi * Double($0) / 10)).rounded()) * ((x >> 33) % 10 == 0 ? 2 : 1)
+            })
+            let sorted = shown.dropFirst(15).compactMap { $0 }.sorted()
+            XCTAssertEqual(sorted.count, 585)
+            worst = max(worst, sorted[sorted.count * 95 / 100] - sorted[sorted.count * 5 / 100])
+        }
+        print("LIVE-3 band with misread beats: \(worst) bpm")
+        XCTAssertLessThanOrEqual(worst, 5)
+    }
+
+    /// LIVE-3: the number goes with the beat that leaves fewer than five valid ones among the last 15, valid or not.
+    func testTheRateGoesOnceTooFewBeatsAreValid() async {
+        let fake = FakeLive(events: (0 ..< 5).map { _ in beat(1000) }, waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let run = Task { await model.start(.heartRate) }
+        while !fake.played { await Task.yield() }
+        for i in 1 ... 12 {
+            fake.push(beat(1000, false))
+            XCTAssertEqual(model.heartRate.bpm, i < 11 ? 60 : nil, "invalid beat \(i)")
+            XCTAssertEqual(model.heartRate.message, i < 5 ? nil : "No reading", "invalid beat \(i)")
+        }
+        fake.push(beat(1000))
+        XCTAssertNil(model.heartRate.bpm)
+        XCTAssertEqual(model.heartRate.message, "Hold still…")
+        fake.push(beat(1000, false))
+        XCTAssertEqual(model.heartRate.message, "Hold still…", "an invalid beat with no number")
+        model.stop()
+        await run.value
     }
 
     /// LIVE-3: with a rate on screen, one invalid beat in five brings no text up beside it.

@@ -182,8 +182,8 @@ public final class LiveModel: @unchecked Sendable {
             case .beat(let beat):
                 redraw = true
                 recentBeats = Array((recentBeats + [beat]).suffix(Self.window))
+                heart.bpm = Self.rate(recentBeats)   // an invalid beat too: it may leave too few valid ones
                 if beat.valid {
-                    heart.bpm = Self.rate(recentBeats)
                     heart.pulses += 1
                     heart.message = heart.bpm == nil ? "Hold still…" : nil
                 } else {
@@ -228,12 +228,12 @@ public final class LiveModel: @unchecked Sendable {
         if redraw || detected { notify() }
     }
 
-    /// The mean valid interval without the shortest and the longest fifth, as a rate: misread beats fall out, and unlike
+    /// The mean valid interval without the shortest and the longest third, as a rate: misread beats fall out, and unlike
     /// the median it does not flip between the two ends of a breath's swing.
     private static func rate(_ beats: [LiveBeat]) -> Int? {
         let sorted = beats.filter(\.valid).map(\.ibiMs).sorted()
         guard sorted.count >= fewestValid else { return nil }
-        let kept = sorted.dropFirst(sorted.count / 5).dropLast(sorted.count / 5)
+        let kept = sorted.dropFirst(sorted.count / 3).dropLast(sorted.count / 3)
         return Int((60_000 * Double(kept.count) / Double(kept.reduce(0, +))).rounded())
     }
 
