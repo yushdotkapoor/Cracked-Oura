@@ -53,6 +53,7 @@ public final class LiveModel: @unchecked Sendable {
     private let make: @Sendable () -> LiveStreaming?
     private let store: GestureStore
     private let onDetect: @Sendable () -> Void
+    private let log: Log?
     private let lock = NSLock()
     /// Taken before `lock`, never inside it: one save at a time, each of the templates as they are when it writes.
     private let saveLock = NSLock()
@@ -66,9 +67,11 @@ public final class LiveModel: @unchecked Sendable {
     private var changed: @Sendable () -> Void = {}
     private var framesSinceRedraw = 0
 
-    /// `make`: nil while no ring is paired. `onDetect`: the haptic.
-    public init(make: @escaping @Sendable () -> LiveStreaming?, store: GestureStore, onDetect: @escaping @Sendable () -> Void = {}) {
+    /// `make`: nil while no ring is paired. `onDetect`: the haptic. `log`: the Motion session's gesture line (GEST-0).
+    public init(make: @escaping @Sendable () -> LiveStreaming?, store: GestureStore, onDetect: @escaping @Sendable () -> Void = {},
+                log: Log? = nil) {
         self.make = make
+        self.log = log
         self.store = store
         self.onDetect = onDetect
         let loaded = store.load()
@@ -98,14 +101,16 @@ public final class LiveModel: @unchecked Sendable {
             recentBeats = []
             switch kind {
             case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
-            case .motion: (motion.running, motion.message, motion.trace) = (true, nil, [])
+            case .motion:
+                (motion.running, motion.message, motion.trace) = (true, nil, [])
+                recognizer.stats = .init()
             }
             return made
         }
         notify()
         guard let session else { return }
         let summary = await session.run(kind) { [weak self] event in self?.handle(event) }
-        lock.withLock {
+        let gestures: String? = lock.withLock {
             running = nil
             current = nil
             recentBeats = []
@@ -120,7 +125,9 @@ public final class LiveModel: @unchecked Sendable {
                     motion.teaching = nil
                 }
             }
+            return kind == .motion ? recognizer.stats.line() : nil
         }
+        if let gestures { log?.note("ble", "\(gestures)") }
         notify()
     }
 

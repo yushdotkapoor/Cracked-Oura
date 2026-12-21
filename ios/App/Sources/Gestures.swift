@@ -1,10 +1,13 @@
 // LIVE-1: gestures from the ring's live accelerometer (~50 Hz, x/y/z only, no gyroscope). Pure: no UIKit, no I/O.
 //
 // The stream is cut into motions: a motion starts when the movement (the sample minus a slow gravity estimate) passes
-// 0.15 g and ends after 240 ms below it. Each motion is then, in this order: a taught gesture when its DTW distance to
-// one of the gesture's recordings is within the gesture's threshold (the closest one wins); a double tap (two spikes
-// over 1 g, 80-450 ms apart); a wave (at least four swings over ±0.3 g on its main axis); a flick (one spike over 1.5 g
-// in a short motion). A snap is not told from a tap, and letters drawn in the air need a gyroscope.
+// 0.15 g and ends after 240 ms below it (or back at the pose it started from), or is cut at 4 s and classified as it
+// is. GEST-0: the gravity estimate is a low-pass (~1 s) updated on every sample, so a hand that ends in another pose
+// than it started makes that pose the new rest and the motion ends; before, it followed only while still, and a motion
+// ending ~9 degrees off never ended and was thrown away at 4 s. Each motion is then, in this order: a taught gesture
+// when its DTW distance to one of the gesture's recordings is within the gesture's threshold (the closest one wins);
+// a double tap (two spikes over 1 g, 80-450 ms apart); a wave (at least four swings over ±0.3 g on its main axis); a
+// flick (one spike over 1.5 g in a short motion). A snap is not told from a tap, and letters drawn in the air need a gyroscope.
 //
 // shortcut: the built-in thresholds are from the literature, not from a Ring 5; tune them from the owner's first sessions.
 
@@ -123,10 +126,15 @@ public struct MotionRecognizer: Sendable {
     public private(set) var templates: [GestureTemplate]
     /// The gesture being taught and its recordings so far.
     public private(set) var teaching: (name: String, recorded: [[Vec3]])?
-    private var gravity: Vec3?
+    /// The rest pose in g (a test reads it).
+    private(set) var gravity: Vec3?
     private var motion: [Vec3] = []
     private var dynamic: [Vec3] = []
     private var quiet = 0
+    /// The gravity estimate when the motion began.
+    private var rest = Vec3.zero
+    /// GEST-0: the session's evidence (`Stats.line`); LiveModel resets it at each Motion session.
+    public var stats = Stats()
 
     static let start = 0.15, quietSamples = 12, shortest = 3, longest = 200
 
@@ -151,20 +159,37 @@ public struct MotionRecognizer: Sendable {
         let g = Vec3(Double(sample.x), Double(sample.y), Double(sample.z)) / 1000
         let gravity = self.gravity ?? g
         let moving = ((g - gravity) * (g - gravity)).sum().squareRoot() > Self.start
-        // Followed only while still (~1 s time constant at 50 Hz), so a motion does not drag it along.
-        if !moving { self.gravity = gravity + (g - gravity) * 0.02 }
-        if motion.isEmpty, !moving { return nil }
-        motion.append(g)
-        dynamic.append(g - gravity)
-        quiet = moving ? 0 : quiet + 1
-        if motion.count >= Self.longest {   // too long for a gesture: the hand turned, gravity moved
-            (motion, dynamic, quiet, self.gravity) = ([], [], 0, g)
+        // A low-pass on every sample (~1 s time constant at 49 Hz), not only while still: a held new pose becomes the
+        // rest within ~3 s. (A high-pass is the same signal minus this low-pass; the estimate itself is what the end
+        // of a motion and the tap spikes need.)
+        self.gravity = gravity + (g - gravity) * 0.02
+        if motion.isEmpty, !moving {
+            stats.still.append(Int((g * g).sum().squareRoot() * 1000 + 0.5))
             return nil
         }
-        guard quiet >= Self.quietSamples else { return nil }
+        if motion.isEmpty {
+            stats.started += 1
+            rest = gravity
+        }
+        motion.append(g)
+        dynamic.append(g - gravity)
+        // Still is near the estimate, or back at the pose it started from: a motion drags the estimate along.
+        let back = ((g - rest) * (g - rest)).sum().squareRoot() <= Self.start
+        quiet = moving && !back ? 0 : quiet + 1
+        let capped = motion.count >= Self.longest   // too long for one gesture: classified as it is, the rest is the next
+        guard capped || quiet >= Self.quietSamples else { return nil }
         let done = Array(motion.dropLast(quiet)), doneDynamic = Array(dynamic.dropLast(quiet))
+        if quiet > 0 { self.gravity = motion.suffix(quiet).reduce(Vec3.zero, +) / Double(quiet) }   // the pose held is the rest
         (motion, dynamic, quiet) = ([], [], 0)
-        return finish(done, doneDynamic)
+        if capped {
+            stats.capped += 1
+        } else {
+            stats.ended += 1
+            stats.peaks.append(doneDynamic.map { ($0 * $0).sum().squareRoot() }.max() ?? 0)
+        }
+        let output = finish(done, doneDynamic)
+        if case .detected(let found)? = output { stats.detections[found.confidence == nil ? found.name : Stats.taught, default: 0] += 1 }
+        return output
     }
 
     private mutating func finish(_ done: [Vec3], _ doneDynamic: [Vec3]) -> Output? {
@@ -184,6 +209,34 @@ public struct MotionRecognizer: Sendable {
         }
         if shaped, let taught = Gestures.match(done, templates) { return .detected(taught) }
         return Gestures.builtInGesture(done, dynamic: doneDynamic).map { .detected(GestureDetection(name: $0, confidence: nil)) }
+    }
+}
+
+extension MotionRecognizer {
+    /// GEST-0: what a Motion session's segmentation saw, for the sync log: the accelerometer's scale and whether
+    /// motions end and pass the built-in thresholds. Counts and g only, no sample; taught gestures as one count, so
+    /// a name the owner typed stays off the log.
+    public struct Stats: Equatable, Sendable {
+        static let taught = "taught"
+        /// |raw| in counts of each sample outside a motion: their median is the counts per g.
+        var still: [Int] = []
+        var started = 0, ended = 0, capped = 0
+        /// The peak dynamic |a| in g of each motion that ended (not capped).
+        var peaks: [Double] = []
+        var detections: [String: Int] = [:]
+
+        public init() {}
+
+        /// "motion gestures: still median 1003 counts; motions 5 started, 4 ended, 1 capped; ended peak g p50 0.84
+        /// max 2.31; Wave 2, Flick 0, Double tap 1, taught 0"
+        public func line() -> String {
+            func median<T: Comparable>(_ values: [T]) -> T? { values.isEmpty ? nil : values.sorted()[values.count / 2] }
+            let scale = median(still).map { "\($0) counts" } ?? "none"
+            let peak = median(peaks).map { String(format: "p50 %.2f max %.2f", $0, peaks.max()!) } ?? "none"
+            let seen = (Gestures.builtIn + [Self.taught]).map { "\($0) \(detections[$0, default: 0])" }.joined(separator: ", ")
+            return "motion gestures: still median \(scale); motions \(started) started, \(ended) ended, \(capped) capped"
+                + "; ended peak g \(peak); \(seen)"
+        }
     }
 }
 
