@@ -56,19 +56,53 @@ final class GestureSegmentationTests: XCTestCase {
         XCTAssertEqual(r.stats.started, r.stats.ended, "every motion it started has ended")
     }
 
-    func testAMotionAtTheCapIsClassified() {
-        var r = MotionRecognizer()
-        let samples = Self.wave(endingOff: 0, cycles: 12)   // 6 s of waving: longer than the 200-sample cap
+    /// Continuous activity runs into the 200-sample cap: no gesture, built-in or taught, however long it goes on.
+    func testAMotionAtTheCapIsNoGesture() {
+        var r = MotionRecognizer(templates: [Gestures.template(name: "Swing", recordings: (0 ..< 3).map { _ in
+            Self.turn(4) { u in 25 * sin(2 * .pi * 4 * u) }.map { Vec3(Double($0.x), Double($0.y), Double($0.z)) / 1000 }
+        })])
         let start = Int(Self.hz)
-        var first: Int?
-        for (i, sample) in samples.enumerated() {
-            if case .detected(let d)? = r.add(sample), first == nil {
-                XCTAssertEqual(d.name, Gestures.wave)
-                first = i
+        let waving = Self.turn(1) { _ in 0 } + Self.turn(Double(MotionRecognizer.longest + 10) / Self.hz) { u in 40 * sin(2 * .pi * 12 * u) }
+        var seen: [String] = []
+        for (i, sample) in waving.enumerated() {
+            if case .detected(let d)? = r.add(sample) { seen.append("\(d.name) at \(i)") }
+            if i == start + MotionRecognizer.longest + 5 { XCTAssertEqual(r.stats.capped, 1) }
+        }
+        XCTAssertEqual(seen, [], "nothing at or before the cap")
+        XCTAssertEqual(r.stats.capped, 1)
+        XCTAssertEqual(r.stats.ended, 0)
+        let swinging = Self.turn(1) { _ in 0 } + Self.turn(20) { u in 25 * sin(2 * .pi * 20 * u) }   // ±25 degrees at 1 Hz
+        XCTAssertEqual(detections(swinging, &r), [], "an arm swing")
+    }
+
+    /// Walking: 2 Hz along x at 0.35 and 0.5 g for 20 s, from every phase of a cycle. No gesture; each motion is
+    /// capped, and the gravity estimate after a cap is the low-pass alone (a cap's quiet tail of 1-11 samples is no
+    /// held pose to snap to).
+    func testWalkingIsNoGestureAndACapLeavesGravityTheLowPass() throws {
+        for amplitude in [0.35, 0.5] {
+            for delay in 0 ..< 25 {
+                let n = Int(20 * Self.hz)
+                let samples = [AcmSample](repeating: Self.pose(0), count: Int(Self.hz) + delay) + (0 ..< n).map { i in
+                    AcmSample(x: Int16((amplitude * sin(2 * .pi * 2 * Double(i) / Self.hz) * 1000).rounded()), y: 0, z: 1000)
+                }
+                var r = MotionRecognizer()
+                var lowPass: Vec3?
+                var caps = 0
+                for sample in samples {
+                    let g = Vec3(Double(sample.x), Double(sample.y), Double(sample.z)) / 1000
+                    let before = lowPass ?? g
+                    lowPass = before + (g - before) * 0.02
+                    if case .detected(let d)? = r.add(sample) { XCTFail("\(amplitude) g, delay \(delay): \(d.name)") }
+                    if r.stats.capped > caps {
+                        caps = r.stats.capped
+                        let off = try XCTUnwrap(r.gravity) - XCTUnwrap(lowPass)
+                        XCTAssertLessThan((off * off).sum().squareRoot(), 1e-9, "\(amplitude) g, delay \(delay), cap \(caps)")
+                    }
+                }
+                XCTAssertGreaterThanOrEqual(caps, 4, "\(amplitude) g, delay \(delay)")
+                XCTAssertEqual(r.stats.ended, 0, "\(amplitude) g, delay \(delay)")
             }
         }
-        XCTAssertEqual(r.stats.capped, 1)
-        XCTAssertLessThan(first ?? .max, start + MotionRecognizer.longest + 5, "the capped motion itself, not what follows it")
     }
 
     /// The session's line, as LiveModel writes it at the end of a Motion session, passes the scrubber whole.
@@ -101,6 +135,35 @@ final class GestureSegmentationTests: XCTestCase {
         full.peaks = [0.149, 2.5, 12.345]
         full.detections = [Gestures.wave: 120, Gestures.flick: 7, Gestures.doubleTap: 45, "taught": 3]
         return [MotionRecognizer.Stats().line(), full.line()]
+    }
+
+    /// Each Motion session starts with a new recognizer: a motion the last one stopped in does not carry over, so
+    /// `ended` never exceeds `started`. A gesture being taught (Teach can be tapped before Start) is kept.
+    func testEachSessionStartsClean() async {
+        final class Fakes: @unchecked Sendable {
+            private let lock = NSLock()
+            private var all: [FakeLive] = []
+            var last: FakeLive? { lock.withLock { all.last } }
+            func make() -> FakeLive { lock.withLock { all.append(FakeLive(waitsForStop: true)); return all.last! } }
+        }
+        let fakes = Fakes(), log = RecordingLog()
+        let model = LiveModel(make: { fakes.make() }, store: GestureStore(files: LiveMemoryFiles()), log: log)
+        func session(_ samples: [AcmSample]) async {
+            let run = Task { await model.start(.motion) }
+            while !(fakes.last?.played ?? false) { await Task.yield() }
+            fakes.last?.send(samples)
+            model.stop()
+            await run.value
+        }
+        await session(Self.turn(1) { _ in 0 } + Self.turn(0.3) { u in 40 * u })   // stopped mid-motion, 40 degrees off
+        await session(Self.turn(1) { _ in 0 } + liveTaps(at: 0) + Self.turn(1.5) { u in 60 * sin(2 * .pi * u) } + Self.turn(1) { _ in 0 })
+        XCTAssertEqual(log.lines.last, "[ble] motion gestures: still median 1000 counts; motions 2 started, 2 ended, 0 capped; ended peak g p50 2.50 max 2.50; Wave 0, Flick 0, Double tap 1, taught 0")
+        // Teaching asked for before Start records in the session.
+        model.teach("Circle")
+        let circles = (0 ..< 3).flatMap { _ in liveSamples(seconds: 1, circle(0.6)) }
+        await session(circles)
+        XCTAssertEqual(model.motionPage.gestures.map(\.name).last, "Circle")
+        XCTAssertNil(model.motionPage.teaching)
     }
 
     /// A double tap at 49 Hz, the ring held `degrees` turned: two spikes of 2.5 g on z, 10 samples apart, a second still

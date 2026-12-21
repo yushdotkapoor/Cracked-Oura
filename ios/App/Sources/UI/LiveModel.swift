@@ -103,7 +103,11 @@ public final class LiveModel: @unchecked Sendable {
             case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
             case .motion:
                 (motion.running, motion.message, motion.trace) = (true, nil, [])
-                recognizer.stats = .init()
+                // No motion or stats of the last session. Teach can be tapped before Start: its name stays (no
+                // recording is made outside a session).
+                let teaching = recognizer.teaching?.name
+                recognizer = MotionRecognizer(templates: recognizer.templates)
+                if let teaching { recognizer.teach(teaching) }
             }
             return made
         }

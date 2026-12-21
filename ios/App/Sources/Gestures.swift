@@ -1,10 +1,10 @@
 // LIVE-1: gestures from the ring's live accelerometer (~50 Hz, x/y/z only, no gyroscope). Pure: no UIKit, no I/O.
 //
 // The stream is cut into motions: a motion starts when the movement (the sample minus a slow gravity estimate) passes
-// 0.15 g and ends after 240 ms below it (or back at the pose it started from), or is cut at 4 s and classified as it
-// is. GEST-0: the gravity estimate is a low-pass (~1 s) updated on every sample, so a hand that ends in another pose
-// than it started makes that pose the new rest and the motion ends; before, it followed only while still, and a motion
-// ending ~9 degrees off never ended and was thrown away at 4 s. Each motion is then, in this order: a taught gesture
+// 0.15 g and ends after 240 ms below it (or back at the pose it started from), or is cut at 4 s with no gesture (that
+// is walking or an arm swing). GEST-0: the gravity estimate is a low-pass (~1 s) updated on every sample, so a hand
+// that ends in another pose than it started makes that pose the new rest and the motion ends; before, it followed only
+// while still, and a motion ending ~9 degrees off never ended and was thrown away at 4 s. Each motion is then, in this order: a taught gesture
 // when its DTW distance to one of the gesture's recordings is within the gesture's threshold (the closest one wins);
 // a double tap (two spikes over 1 g, 80-450 ms apart); a wave (at least four swings over ±0.3 g on its main axis); a
 // flick (one spike over 1.5 g in a short motion). A snap is not told from a tap, and letters drawn in the air need a gyroscope.
@@ -133,7 +133,7 @@ public struct MotionRecognizer: Sendable {
     private var quiet = 0
     /// The gravity estimate when the motion began.
     private var rest = Vec3.zero
-    /// GEST-0: the session's evidence (`Stats.line`); LiveModel resets it at each Motion session.
+    /// GEST-0: the session's evidence (`Stats.line`); LiveModel starts each Motion session with a new recognizer.
     public var stats = Stats()
 
     static let start = 0.15, quietSamples = 12, shortest = 3, longest = 200
@@ -176,17 +176,20 @@ public struct MotionRecognizer: Sendable {
         // Still is near the estimate, or back at the pose it started from: a motion drags the estimate along.
         let back = ((g - rest) * (g - rest)).sum().squareRoot() <= Self.start
         quiet = moving && !back ? 0 : quiet + 1
-        let capped = motion.count >= Self.longest   // too long for one gesture: classified as it is, the rest is the next
-        guard capped || quiet >= Self.quietSamples else { return nil }
-        let done = Array(motion.dropLast(quiet)), doneDynamic = Array(dynamic.dropLast(quiet))
-        if quiet > 0 { self.gravity = motion.suffix(quiet).reduce(Vec3.zero, +) / Double(quiet) }   // the pose held is the rest
-        (motion, dynamic, quiet) = ([], [], 0)
-        if capped {
-            stats.capped += 1
-        } else {
-            stats.ended += 1
-            stats.peaks.append(doneDynamic.map { ($0 * $0).sum().squareRoot() }.max() ?? 0)
+        if quiet < Self.quietSamples {
+            // Too long for one gesture: continuous activity (walking, an arm swing), no gesture. The next motion starts
+            // afresh; the gravity estimate stays the low-pass, a short quiet tail is no held pose.
+            if motion.count >= Self.longest {
+                (motion, dynamic, quiet) = ([], [], 0)
+                stats.capped += 1
+            }
+            return nil
         }
+        let done = Array(motion.dropLast(quiet)), doneDynamic = Array(dynamic.dropLast(quiet))
+        self.gravity = motion.suffix(quiet).reduce(Vec3.zero, +) / Double(quiet)   // the pose held is the rest
+        (motion, dynamic, quiet) = ([], [], 0)
+        stats.ended += 1
+        stats.peaks.append(doneDynamic.map { ($0 * $0).sum().squareRoot() }.max() ?? 0)
         let output = finish(done, doneDynamic)
         if case .detected(let found)? = output { stats.detections[found.confidence == nil ? found.name : Stats.taught, default: 0] += 1 }
         return output
