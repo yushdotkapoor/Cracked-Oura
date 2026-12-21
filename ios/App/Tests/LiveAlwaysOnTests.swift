@@ -384,6 +384,24 @@ final class LiveAlwaysOnTests: XCTestCase {
         await settle()
     }
 
+    /// Delta review N2: one coordinator timer per ring. Live's every start sets it anew (`liveTookRing`); many starts
+    /// leave one pending wake per ring, which still fires at the ring's next attempt and arms its connect.
+    func testManyLiveStartsLeaveOneTimerPerRing() async throws {
+        let w = try BackgroundWorld()
+        try w.addRing("RINGA", nextAttemptMs: BackgroundWorld.start + BackgroundWorld.hour)
+        try w.addRing("RINGB", nextAttemptMs: BackgroundWorld.start + 2 * BackgroundWorld.hour)
+        w.coordinator.start()
+        let before = w.timers.count
+        for _ in 0 ..< 5 { w.coordinator.liveTookRing(serial: "RINGA") }
+        for _ in 0 ..< 3 { w.coordinator.liveTookRing(serial: "RINGB") }
+        XCTAssertEqual(w.timers.count, before + 2, "one per ring")
+        for serial in w.links.delayed { w.links.dropDelayed(serial) }   // live cancelled the delayed connect
+        let events = w.links.events.count
+        w.timers.advance(to: BackgroundWorld.start + BackgroundWorld.hour)
+        XCTAssertEqual(Array(w.links.events.dropFirst(events)), ["arm RINGA"], "at its next attempt")
+        XCTAssertEqual(w.timers.count, before + 1, "RINGB's still waits")
+    }
+
     /// Review F6: the coordinator tells of each drain's end, whatever its outcome.
     func testTheCoordinatorTellsOfADrainsEnd() async throws {
         let w = try BackgroundWorld()

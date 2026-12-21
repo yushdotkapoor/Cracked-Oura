@@ -78,12 +78,21 @@ final class SteppedClock: RingClock, @unchecked Sendable {
 final class TestTimers: @unchecked Sendable {
     let clock: SteppedClock
     private let lock = NSLock()
-    private var timers: [(at: UInt64, fire: @Sendable () -> Void)] = []
+    private var timers: [(at: UInt64, fire: @Sendable () -> Void, id: Int)] = []
+    private var made = 0
 
     init(clock: SteppedClock) { self.clock = clock }
 
+    /// A cancelled timer is dropped (the coordinator's one timer per ring, delta review N2).
     var wake: BackgroundCoordinator.Wake {
-        { [self] ms, fire in lock.withLock { timers.append((clock.real + ms, fire)) } }
+        { [self] ms, fire in
+            let id: Int = lock.withLock {
+                made += 1
+                timers.append((clock.real + ms, fire, made))
+                return made
+            }
+            return { [self] in lock.withLock { timers.removeAll { $0.id == id } } }
+        }
     }
 
     var count: Int { lock.withLock { timers.count } }
@@ -99,7 +108,7 @@ final class TestTimers: @unchecked Sendable {
 
     /// Moves the clock to `time`, firing every timer due by then at its own time.
     func advance(to time: UInt64) {
-        while let due: (at: UInt64, fire: @Sendable () -> Void) = lock.withLock({
+        while let due: (at: UInt64, fire: @Sendable () -> Void, id: Int) = lock.withLock({
             guard let index = timers.indices.filter({ timers[$0].at <= time }).min(by: { timers[$0].at < timers[$1].at })
             else { return nil }
             return timers.remove(at: index)

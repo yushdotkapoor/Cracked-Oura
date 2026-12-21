@@ -754,12 +754,14 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
         }
     }
 
-    /// Whether a "disconnected" or "failed to connect" callback for `p` answers the driver's own cancel (`PendingCancels`):
-    /// then it is not an event of the current attempt, also when that attempt has taken the peripheral already (LIVE-5;
-    /// review F2 for "failed to connect", which iOS may send for a cancelled pending connect). That attempt's connect
-    /// request stands; were the callback its own after all, its connect timeout ends it (30 s for live, the next arming
-    /// moment for a background connect). An attempt that waited for it goes on now (a scan is started again so that the
-    /// ring is reported again).
+    /// Whether a "disconnected" callback for `p` answers the driver's own cancel (`PendingCancels`): then it is not an
+    /// event of the current attempt, also when that attempt has taken the peripheral already (LIVE-5), and is logged
+    /// then (`lateCancelAnswer`). Bound: one callback per cancel, within the cancel's 10 s limit; were it the attempt's own
+    /// disconnect after all, the attempt's connect timeout (30 s for live) or its next write's reply timeout ends it.
+    /// An attempt that waited for it goes on now (a scan is started again so that the ring is reported again).
+    /// "Failed to connect" is never taken for a cancel's answer (delta review N1): a real failure absorbed would leave a
+    /// connect armed for now pending with nothing to end it, stalling drains and live, where taking a cancel's answer
+    /// for a failure costs one live retry after 2 s.
     private func ownCancelAnswered(_ p: CBPeripheral) -> Bool {
         guard pendingCancels.disconnectArrived(p.identifier.uuidString, at: Self.now()) else { return false }
         if active, p === peripheral { emit(.lateCancelAnswer) }
@@ -817,7 +819,6 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     }
 
     public func centralManager(_ central: CBCentralManager, didFailToConnect failed: CBPeripheral, error: Error?) {
-        if ownCancelAnswered(failed) { return }
         guard failed === peripheral else { return }
         fail(.connectFailed)
     }

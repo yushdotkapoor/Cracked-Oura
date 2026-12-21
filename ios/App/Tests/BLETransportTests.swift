@@ -930,16 +930,17 @@ final class BLETransportTests: XCTestCase {
         await transport.disconnect()
     }
 
-    /// LIVE-5 review F2 (i): CoreBluetooth's "failed to connect" for a peripheral whose cancel is still owed is that
-    /// cancel's answer too, as "disconnected" is (testACancelledPendingConnectsLateCallbackIsNotTheNewAttemptFailing).
-    /// The driver is iOS only, so its callbacks are read here: both ask `ownCancelAnswered` first, which takes the
-    /// owed record inside its limit and reports `lateCancelAnswer` when a new attempt holds the peripheral.
-    func testBothLateCallbacksOfACancelAreTheCancels() throws {
+    /// Delta review N1: only "disconnected" can be the answer to the driver's own cancel. "Failed to connect" always
+    /// fails the attempt holding the peripheral again: absorbing a real one would leave a connect armed for now pending
+    /// with nothing to end it, and drains and live would stall. The driver is iOS only, so its callbacks are read here.
+    func testALateDisconnectIsTheCancelsAndAFailedConnectIsNot() throws {
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("Sources/BLETransport.swift")
         guard let read = try? String(contentsOf: file, encoding: .utf8) else { throw XCTSkip("BLETransport.swift is not readable here") }
         let text = read.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        XCTAssertTrue(text.contains("didFailToConnect failed: CBPeripheral, error: Error?) { if ownCancelAnswered(failed) { return } guard failed === peripheral else { return } fail(.connectFailed) }"))
+        XCTAssertTrue(text.contains("didFailToConnect failed: CBPeripheral, error: Error?) { guard failed === peripheral else { return } fail(.connectFailed) }"),
+                      "a failed connect fails the attempt")
+        XCTAssertEqual(text.components(separatedBy: "if ownCancelAnswered(").count - 1, 1, "one callback asks")
         XCTAssertTrue(text.contains("error: Error?) { if ownCancelAnswered(gone) { return } guard gone === peripheral else { return }"))
         XCTAssertTrue(text.contains("guard pendingCancels.disconnectArrived(p.identifier.uuidString, at: Self.now()) else { return false } if active, p === peripheral { emit(.lateCancelAnswer) }"))
         // Bounded as before: an answer after the limit is a real one.

@@ -82,8 +82,8 @@ public final class BackgroundCoordinator: @unchecked Sendable {
         public var sessionsFailed: Int
     }
 
-    /// Calls `fire` after `ms` milliseconds, if the app still runs then.
-    public typealias Wake = @Sendable (_ ms: UInt64, _ fire: @escaping @Sendable () -> Void) -> Void
+    /// Calls `fire` after `ms` milliseconds, if the app still runs then, unless the returned cancel is called first.
+    public typealias Wake = @Sendable (_ ms: UInt64, _ fire: @escaping @Sendable () -> Void) -> @Sendable () -> Void
 
     private let state: StateStore
     private let gate: SessionGate
@@ -114,6 +114,8 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private var armedLast: [String: (afterMs: UInt64, at: MonoReading?)] = [:]
     /// The next attempt for which a ring's connect came or failed early and one more was armed: no second one for it.
     private var rearmedFor: [String: UInt64] = [:]
+    /// The cancel of each ring's one timer (`setTimer`).
+    private var timers: [String: @Sendable () -> Void] = [:]
 
     /// `sessions` gives a ring's session runner (nil: the ring cannot sync, and its link is cancelled).
     /// `runTime` begins a background task and returns, once it has begun, its end (`RunTime.begin`); its
@@ -139,7 +141,13 @@ public final class BackgroundCoordinator: @unchecked Sendable {
         self.retryPending = retryPending
         self.upload = upload
         self.drainEnded = drainEnded
-        self.wake = wake ?? { ms, fire in Task { await clock.sleep(ms: ms); fire() } }
+        self.wake = wake ?? { ms, fire in
+            let timer = Task {
+                await clock.sleep(ms: ms)   // returns at once when cancelled
+                if !Task.isCancelled { fire() }
+            }
+            return { timer.cancel() }
+        }
     }
 
     deinit {
@@ -411,14 +419,16 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     }
 
     /// Under the lock: once at the ring's `next_attempt_ms`, if that is still to come, re-check rule 3 for
-    /// it (a1 G5-1). An older timer that fires later finds the ring not due, pending or connected. It leaves the
-    /// ring's delayed connect alone: after a suspension it fires just as that connect wakes the app.
+    /// it (a1 G5-1). It leaves the ring's delayed connect alone: after a suspension it fires just as that connect wakes
+    /// the app. One timer per ring (delta review N2): a later one replaces the earlier, which is cancelled, as each reads
+    /// the ring's next attempt anew; so live's every start (`liveTookRing`) leaves one sleeping task, not one more.
     private func setTimer(_ serial: String) {
         let now = clock.nowMs()
         guard let ring = (try? state.read())?.rings[serial] else { return }
         let wait = Schedule.waitMs(ring, nowMs: now)
         guard wait > 0 else { return }
-        wake(wait) { [weak self] in self?.timerFired(serial) }
+        timers.removeValue(forKey: serial)?()   // one that fires all the same only re-checks, as any arming moment
+        timers[serial] = wake(wait) { [weak self] in self?.timerFired(serial) }
     }
 
     private func timerFired(_ serial: String) {
