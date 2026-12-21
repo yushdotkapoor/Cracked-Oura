@@ -92,12 +92,19 @@ public final class TodayScreen: @unchecked Sendable {
     }
 
     static let idleStripMs: UInt64 = 30_000, syncingStripMs: UInt64 = 1_000
+    /// How long an ended session's last strip stays while its upload has not begun: the time for its end to be saved. A
+    /// drain with no upload after it (ring setup's) shows as ended after this.
+    static let uploadWaitMs: UInt64 = 5_000
 
     /// The strip as the toolbar reads it each second: each time only the board, and the state file (`strip`) at most once a
     /// second while a sync or its upload runs, every 30 s otherwise, and at once when a sync starts or ends. The drain
     /// holds the store's lock across its commits, so an idle Today keeps off it.
+    /// UI-FIX-1: between a session's end and its upload the board says done or failed for a moment; the running strip stays
+    /// (`uploadWaitMs`), so the pill does not flash "synced" in between. After the upload the board is empty: shown at once.
     public func stripNow() -> SyncStrip {
-        let active = progress.current?.active == true, now = clock.nowMs()
+        let current = progress.current, active = current?.active == true, now = clock.nowMs()
+        if current != nil, !active, let last = lock.withLock({ lastStrip }), last.strip.syncing != nil, now >= last.atMs,
+           now - last.atMs < Self.uploadWaitMs { return last.strip }
         if let last = lock.withLock({ lastStrip }), last.active == active, now >= last.atMs,
            now - last.atMs < (active ? Self.syncingStripMs : Self.idleStripMs) { return last.strip }
         let made = strip

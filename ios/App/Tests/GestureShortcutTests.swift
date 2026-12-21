@@ -100,6 +100,8 @@ final class GestureShortcutTests: XCTestCase {
         XCTAssertTrue(views.contains("Button(\"Save\") { edit.save(typed, to: model) dismiss() }"))
         XCTAssertTrue(views.contains("Button(\"Run it now\") { model.runShortcut(typed) }"))
         XCTAssertFalse(views.contains(".alert(\"Shortcut\""))
+        XCTAssertTrue(views.contains(".autocorrectionDisabled().textInputAutocapitalization(.never)"), "the name as typed")
+        XCTAssertTrue(views.contains(".onAppear { model.shortcutSheet(open: true) } .onDisappear { model.shortcutSheet(open: false) }"))
         // "Name the gesture" reads the typed name from a state its dismissal does not clear.
         XCTAssertTrue(views.contains(".alert(\"Name the gesture\", isPresented: $naming) { TextField(\"Name\", text: $name) Button(\"Teach\") { model.teach(name) }"))
     }
@@ -121,6 +123,34 @@ final class GestureShortcutTests: XCTestCase {
             r.model.runShortcut("Lights & Music")
             XCTAssertEqual(r.opened.urls, [Self.expected, Self.expected], "inside the cooldown")
             XCTAssertTrue(r.log.lines.allSatisfy { !$0.contains("Lights") })
+        }
+    }
+
+    /// UI-FIX-1: no gesture opens a Shortcut while the sheet is open, nor after it closes for one made before; "Run it now"
+    /// still does. Closed, or the Motion screen left with it open, gestures work again.
+    func testNoGestureOpensAShortcutWhileTheSheetIsOpen() async {
+        await running { r in
+            r.fake.send(Self.still(3.5))
+            r.model.shortcutSheet(open: true)
+            r.fake.send(Self.doubleTap + Self.still(1.5))
+            XCTAssertEqual(r.model.motionPage.gestures.first { $0.name == Gestures.doubleTap }?.seen, 1, "it was detected")
+            XCTAssertEqual(r.opened.urls, [], "open")
+            r.model.runShortcut("Lights & Music")
+            XCTAssertEqual(r.opened.urls, [Self.expected], "Run it now")
+            r.fake.send(Array(Self.doubleTap.prefix(11 + 14)))   // detected, its calm after not over yet
+            XCTAssertEqual(r.model.motionPage.gestures.first { $0.name == Gestures.doubleTap }?.seen, 2, "detected while open")
+            r.model.shortcutSheet(open: false)
+            r.fake.send(Self.still(3.5))
+            XCTAssertEqual(r.opened.urls.count, 1, "not after it closed")
+            r.fake.send(Self.doubleTap)
+            XCTAssertEqual(r.opened.urls.count, 2, "closed: gestures work again")
+        }
+        await running { r in
+            r.model.motionScreen(open: true)
+            r.model.shortcutSheet(open: true)
+            r.model.motionScreen(open: false)   // left with the sheet open, and no word of the sheet closing
+            r.fake.send(Self.still(3.5) + Self.doubleTap)
+            XCTAssertEqual(r.opened.urls, [Self.expected], "the flag went with the screen")
         }
     }
 

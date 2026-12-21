@@ -1,7 +1,7 @@
 #if canImport(SwiftUI) && canImport(UIKit) && canImport(Charts)
 // The shared pieces every screen is drawn from, in Theme's colours and type: score rings, contributor bars, metric
 // cards, insight lines, section headers, chips, cards, skeletons and the chart style. Every text is the server's or a
-// literal, drawn verbatim. Nothing moves with Reduce Motion on.
+// literal, drawn verbatim. With Reduce Motion on nothing moves but the system's spinner.
 
 import Charts
 import RingCore

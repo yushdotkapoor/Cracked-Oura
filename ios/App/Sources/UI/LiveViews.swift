@@ -226,7 +226,9 @@ private struct ShortcutSheet: View {
         NavigationStack {
             Form {
                 Section {
-                    TextField("Shortcut name", text: $typed).autocorrectionDisabled()
+                    TextField("Shortcut name", text: $typed).autocorrectionDisabled().textInputAutocapitalization(.never)
+                } header: {
+                    Text(verbatim: edit.title).textCase(nil)
                 } footer: {
                     Text(verbatim: ShortcutEdit.steps)
                 }
@@ -244,7 +246,7 @@ private struct ShortcutSheet: View {
             }
             .privacySensitive()
             .opacity(scenePhase == .active ? 1 : 0)
-            .navigationTitle(Text(verbatim: edit.title))
+            .navigationTitle("Shortcut")   // no gesture's name: the bar is not hidden in the app switcher
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
@@ -257,6 +259,8 @@ private struct ShortcutSheet: View {
                 }
             }
         }
+        .onAppear { model.shortcutSheet(open: true) }
+        .onDisappear { model.shortcutSheet(open: false) }
     }
 }
 

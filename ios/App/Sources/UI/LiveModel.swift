@@ -100,6 +100,8 @@ public final class LiveModel: @unchecked Sendable {
     private var recognizer: MotionRecognizer
     private var actions: GestureActions
     private var trigger = GestureTrigger()
+    /// UI-FIX-1: a gesture's Shortcut sheet is open: no gesture opens a Shortcut (typing looks like taps).
+    private var sheetOpen = false
     /// When a Shortcut was last opened: none for `cooldown` after it, across sessions (the app comes back from Shortcuts
     /// and, the Motion screen still open, the session starts again by itself: LIVE-5's return to the front).
     private var lastAction: TimeInterval?
@@ -325,6 +327,7 @@ public final class LiveModel: @unchecked Sendable {
             guard motionOpen != open else { return false }
             motionOpen = open
             motionHeld = false
+            sheetOpen = false   // the sheet is this screen's: it goes with it, whatever SwiftUI tells
             failures = 0
             return true
         }
@@ -407,6 +410,15 @@ public final class LiveModel: @unchecked Sendable {
         }
         saveActions()
         notify()
+    }
+
+    /// A gesture's Shortcut sheet opened or closed. Closing starts the trigger anew: a gesture made while it was open, and
+    /// the hand's move to close it, open nothing (GestureTrigger's 3 s settle).
+    public func shortcutSheet(open: Bool) {
+        lock.withLock {
+            sheetOpen = open
+            if !open { trigger = GestureTrigger() }
+        }
     }
 
     /// The sheet's "Run it now": the Shortcut `name` once, through the same URL and opener as a gesture's. The owner's own
@@ -518,9 +530,9 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     /// Under the lock. The URL of the Shortcut `gesture` runs now: the switch on, a Shortcut given, nothing being
-    /// taught, and none opened within `cooldown`.
+    /// taught, no Shortcut sheet open, and none opened within `cooldown`.
     private func shortcutURL(_ gesture: String) -> URL? {
-        guard actions.run, recognizer.teaching == nil, let shortcut = actions.shortcuts[gesture] else { return nil }
+        guard actions.run, !sheetOpen, recognizer.teaching == nil, let shortcut = actions.shortcuts[gesture] else { return nil }
         if let lastAction, now() - lastAction < Self.cooldown { return nil }
         return GestureActions.url(running: shortcut)
     }

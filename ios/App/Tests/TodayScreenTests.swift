@@ -284,12 +284,47 @@ final class TodayScreenTests: XCTestCase {
         w.app.clock.set(w.app.clock.nowMs() + 1000)
         XCTAssertEqual(w.today.stripNow().pill, "Unlocking")
         board.set(.done)
+        board.beginUpload()
+        board.endUpload()
         XCTAssertNil(w.today.stripNow().syncing, "an ended sync shows at once")
         try w.app.services.state.update { $0.rings = [:] }
         XCTAssertNotEqual(w.today.stripNow().kind, .pair, "not read again yet")
         w.today.syncNow()
         XCTAssertEqual(w.today.stripNow().kind, .pair, "Sync now reads it again")
         w.app.services.links.cancel(serial: "RINGB")
+    }
+
+    /// UI-FIX-1: from a session's end to its upload the pill keeps the running sync's strip (no flash of "synced"), for at
+    /// most 5 s, whether the session was done or failed; once the upload is over it shows the end at once.
+    func testThePillDoesNotFlashBetweenASessionAndItsUpload() throws {
+        for end in [SyncProgress.Phase.done, .failed] {
+            let w = try World()
+            let board = w.app.services.progress
+            func wait(_ ms: UInt64) { w.app.clock.set(w.app.clock.nowMs() + ms) }
+            try w.app.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+            try w.app.services.state.update { state in   // no warning, which would hide the upload
+                state.rings["RINGB"]?.lastDrainMs = w.app.clock.nowMs()
+                state.rings["RINGB"]?.lastNewDataMs = w.app.clock.nowMs()
+                state.rings["RINGB"]?.verificationPending = false
+            }
+            board.set(.connecting)
+            board.read(0.97)
+            XCTAssertEqual(w.today.stripNow().pill, "Reading 97%")
+            board.set(end)
+            XCTAssertEqual(w.today.stripNow().pill, "Reading 97%", "\(end)")
+            wait(4_999)
+            XCTAssertEqual(w.today.stripNow().syncing?.mark, .ring(0.97), "\(end)")
+            board.beginUpload()
+            XCTAssertEqual(w.today.stripNow().syncing?.phase, .uploading, "\(end): the wait was not cached")
+            board.endUpload()
+            XCTAssertNil(w.today.stripNow().syncing, "\(end): over at once")
+
+            board.set(.connecting)
+            XCTAssertEqual(w.today.stripNow().pill, "Connecting")
+            board.set(end)
+            wait(5_000)
+            XCTAssertNil(w.today.stripNow().syncing, "\(end): no upload came")
+        }
     }
 
     /// SwiftUI may cancel the task of a pulled list or a tab that goes away: neither call is cancelled with it.

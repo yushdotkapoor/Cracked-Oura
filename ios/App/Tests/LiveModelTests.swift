@@ -775,7 +775,8 @@ final class LiveModelTests: XCTestCase {
         }
         let views = try source("LiveViews.swift")
         XCTAssertEqual(views.components(separatedBy: "@Environment(\\.scenePhase) private var scenePhase").count - 1, 3)
-        XCTAssertTrue(views.contains("} .privacySensitive() .opacity(scenePhase == .active ? 1 : 0) .navigationTitle(Text(verbatim: edit.title))"), "the Shortcut sheet")
+        XCTAssertTrue(views.contains("} .privacySensitive() .opacity(scenePhase == .active ? 1 : 0) .navigationTitle(\"Shortcut\")"), "the Shortcut sheet: its bar is not hidden, so it names no gesture")
+        XCTAssertEqual(views.components(separatedBy: "edit.title").count - 1, 1, "in the hidden form only")
         XCTAssertEqual(views.components(separatedBy: ".padding(Theme.Space.page) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0) }").count - 1, 1,
                        "Motion's whole content")
         // LIVE-4: the heart rate card hides itself, wherever it is drawn. LIVE-5: it starts and stops nothing as it comes
