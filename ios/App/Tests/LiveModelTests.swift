@@ -256,7 +256,7 @@ final class LiveModelTests: XCTestCase {
         let run = Task { await model.start(.heartRate) }
         while !fake.played { await Task.yield() }
         let page = model.heartRate
-        XCTAssertEqual(page.bpm, 60, "the median of the five valid beats; an invalid one leaves it")
+        XCTAssertEqual(page.bpm, 60, "without the shortest and the longest of the five valid beats; an invalid one leaves it")
         XCTAssertEqual(page.pulses, 5)
         XCTAssertTrue(page.running)
         model.stop()
@@ -291,22 +291,48 @@ final class LiveModelTests: XCTestCase {
         return shown
     }
 
-    /// LIVE-3: the median of 15 beats is steady at rest, ignores one misread beat and follows a real change.
+    /// LIVE-3: steady at rest whatever the breathing rate, not moved by one misread beat, and following a real change.
     func testTheShownRateIsSteadyAndFollowsAChange() async {
-        let breathing = await shownRates((0 ..< 60).map { Int((900 + 100 * sin(2 * .pi * Double($0) / 5)).rounded()) })
-        XCTAssertEqual(breathing.prefix(4), [nil, nil, nil, nil], "five valid beats first")
-        XCTAssertNotNil(breathing[4])
-        let settled = breathing.dropFirst(15).compactMap { $0 }
-        XCTAssertEqual(settled.count, 45)
-        XCTAssertLessThanOrEqual(settled.max()! - settled.min()!, 4, "\(settled)")
+        for cycle in [4, 5, 6, 7, 8, 10, 12, 20] {
+            var worst = 0
+            for phase in 0 ..< 10 {
+                let shown = await shownRates((0 ..< 80).map {
+                    Int((900 + 100 * sin(2 * .pi * (Double($0) + Double(phase) / 10) / Double(cycle))).rounded())
+                })
+                XCTAssertEqual(shown.prefix(4), [nil, nil, nil, nil], "five valid beats first")
+                XCTAssertFalse(shown.dropFirst(4).contains(nil))
+                let settled = shown.dropFirst(15).compactMap { $0 }
+                worst = max(worst, settled.max()! - settled.min()!)
+            }
+            print("LIVE-3 band at \(cycle) beats a breath: \(worst) bpm")
+            XCTAssertLessThanOrEqual(worst, 5, "\(cycle) beats a breath")
+        }
 
         let misread = await shownRates([Int](repeating: 1000, count: 20) + [500] + [Int](repeating: 1000, count: 20))
         XCTAssertTrue(misread.dropFirst(15).allSatisfy { $0.map { abs($0 - 60) <= 1 } ?? false }, "\(misread)")
 
-        let step = await shownRates([Int](repeating: 1000, count: 20) + [Int](repeating: 750, count: 10))
+        let step = await shownRates([Int](repeating: 1000, count: 20) + [Int](repeating: 750, count: 12))
         XCTAssertEqual(step[19], 60)
-        XCTAssertEqual([step[26], step[27]], [60, 80], "with the eighth of 15 beats")
-        XCTAssertTrue((78 ... 82).contains(step[29] ?? 0), "\(step)")
+        XCTAssertLessThan(step[30] ?? 0, 78, "15 beats: not before the twelfth")
+        XCTAssertTrue((78 ... 82).contains(step[31] ?? 0), "\(step)")
+    }
+
+    /// LIVE-3: with a rate on screen, one invalid beat in five brings no text up beside it.
+    func testAnInvalidBeatBesideAShownRateSaysNothing() async {
+        let fake = FakeLive(waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let run = Task { await model.start(.heartRate) }
+        while !fake.played { await Task.yield() }
+        for i in 0 ..< 50 {
+            fake.push(beat(1000, i % 5 != 2))
+            let page = model.heartRate
+            XCTAssertEqual(page.bpm, i < 5 ? nil : 60, "beat \(i)")
+            XCTAssertEqual(page.message, i < 5 ? "Hold still…" : nil, "beat \(i)")
+        }
+        for _ in 0 ..< 5 { fake.push(beat(1000, false)) }
+        XCTAssertEqual(model.heartRate.message, "No reading")
+        model.stop()
+        await run.value
     }
 
     /// Beats that stop after valid ones (RingCore's `.beatsStopped`, 5 s after the last): the rate is hidden and the page

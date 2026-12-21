@@ -14,7 +14,7 @@ public protocol LiveStreaming: Sendable {
 
 public final class LiveModel: @unchecked Sendable {
     public struct HeartRatePage: Equatable, Sendable {
-        /// From the median of the recent valid beats; nil until there are `fewestValid`.
+        /// From the recent valid beats (`rate`); nil until there are `fewestValid`.
         public var bpm: Int?
         /// Moves on with every valid beat, for the pulse.
         public var pulses = 0
@@ -44,7 +44,7 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     static let traceLength = 100
-    /// LIVE-3: the shown rate is that of the median valid interval among this many beats, once `fewestValid` are in.
+    /// LIVE-3: the shown rate comes from the valid intervals among this many beats, once `fewestValid` are in.
     static let window = 15
     static let fewestValid = 5
     /// This many beats in a row with none valid are "No reading".
@@ -188,7 +188,8 @@ public final class LiveModel: @unchecked Sendable {
                     heart.message = heart.bpm == nil ? "Hold still…" : nil
                 } else {
                     let last = recentBeats.suffix(Self.invalidRun)
-                    heart.message = last.count == Self.invalidRun && !last.contains(where: \.valid) ? "No reading" : "Hold still…"
+                    let none = last.count == Self.invalidRun && !last.contains(where: \.valid)
+                    heart.message = none ? "No reading" : heart.bpm == nil ? "Hold still…" : nil
                 }
             case .motion(let samples):
                 for sample in samples {
@@ -227,11 +228,13 @@ public final class LiveModel: @unchecked Sendable {
         if redraw || detected { notify() }
     }
 
+    /// The mean valid interval without the shortest and the longest fifth, as a rate: misread beats fall out, and unlike
+    /// the median it does not flip between the two ends of a breath's swing.
     private static func rate(_ beats: [LiveBeat]) -> Int? {
         let sorted = beats.filter(\.valid).map(\.ibiMs).sorted()
         guard sorted.count >= fewestValid else { return nil }
-        let median = Double(sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
-        return Int((60_000 / median).rounded())
+        let kept = sorted.dropFirst(sorted.count / 5).dropLast(sorted.count / 5)
+        return Int((60_000 * Double(kept.count) / Double(kept.reduce(0, +))).rounded())
     }
 
     /// Under the lock.
