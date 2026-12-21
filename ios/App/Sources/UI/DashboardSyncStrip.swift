@@ -81,4 +81,9 @@ public struct SyncStrip: Equatable, Sendable {
 extension SyncProgress {
     /// The read share in whole percent, rounded down: 100 only once the cursor reached the top.
     var percent: Int? { readFraction.map { Int(($0 * 100).rounded(.down)) } }
+
+    /// The pill's small round mark: a ring filled to the share read while one is known (the board never lowers it within
+    /// a session), else a plain spinner, which claims no share.
+    enum Mark: Equatable { case spinner, ring(Double) }
+    var mark: Mark { phase == .reading ? readFraction.map(Mark.ring) ?? .spinner : .spinner }
 }

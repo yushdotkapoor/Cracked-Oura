@@ -1,9 +1,10 @@
 #if canImport(SwiftUI) && canImport(UIKit) && canImport(Charts)
 // The shared pieces every screen is drawn from, in Theme's colours and type: score rings, contributor bars, metric
 // cards, insight lines, section headers, chips, cards, skeletons and the chart style. Every text is the server's or a
-// literal, drawn verbatim. Nothing moves with Reduce Motion on.
+// literal, drawn verbatim. With Reduce Motion on nothing moves but the system's spinner.
 
 import Charts
+import RingCore
 import SwiftUI
 
 // MARK: - ScoreRing
@@ -244,17 +245,43 @@ struct DeltaChip: View {
 struct StatusPill: View {
     let text: String
     let tone: ThemeValues.Tone
+    /// A running sync's mark, in place of the dot.
+    var mark: SyncProgress.Mark?
 
     var body: some View {
         let color = Theme.Palette.tone(tone)
         HStack(spacing: 6) {
-            Circle().fill(color).frame(width: 6, height: 6).accessibilityHidden(true)
-            Text(verbatim: text).foregroundStyle(Theme.Palette.text)
+            if let mark { SyncMark(mark: mark) } else { Circle().fill(color).frame(width: 6, height: 6).accessibilityHidden(true) }
+            Text(verbatim: text).monospacedDigit().foregroundStyle(Theme.Palette.text)
         }
         .font(.caption.weight(.medium))
         .padding(.horizontal, 10)
         .padding(.vertical, Theme.Space.xxs)
         .background(color.opacity(ThemeValues.Palette.chipOpacity), in: Capsule())
+    }
+}
+
+/// A running sync's small round mark (SyncProgress.mark): the ring filled to the share read, or the system's spinner. One
+/// size for both, so the pill does not move from phase to phase. The pill's label says it to VoiceOver.
+private struct SyncMark: View {
+    let mark: SyncProgress.Mark
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            switch mark {
+            case .spinner:
+                ProgressView().progressViewStyle(.circular).controlSize(.mini).tint(Theme.Palette.accent).scaleEffect(0.6)
+            case .ring(let share):
+                Circle().stroke(Theme.Palette.accent.opacity(0.25), lineWidth: 2)
+                Circle().trim(from: 0, to: share)
+                    .stroke(Theme.Palette.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
+                    .rotationEffect(.degrees(-90))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.5), value: share)
+            }
+        }
+        .frame(width: 12, height: 12)
+        .accessibilityHidden(true)
     }
 }
 

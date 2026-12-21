@@ -116,40 +116,13 @@ private struct SyncPill: View {
         HStack(spacing: Theme.Space.xs) {
             if strip.showsSyncNow { Button("Sync now", action: syncNow).font(.caption.weight(.semibold)).tint(Theme.Palette.accent) }
             Button { follow(strip.kind) } label: {
-                VStack(spacing: 2) {
-                    StatusPill(text: strip.pill, tone: strip.tone)
-                    if let syncing = strip.syncing { SyncBar(progress: syncing) }
-                }
-                .frame(minHeight: 44).contentShape(Rectangle())
+                StatusPill(text: strip.pill, tone: strip.tone, mark: strip.syncing?.mark)
+                    .frame(minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel(Text(verbatim: strip.text))
             .accessibilityHint("Opens Ring")
         }
-    }
-}
-
-/// A running sync under the pill: a thin bar with the share read, else one that sweeps (no share known). The pill's label
-/// says it to VoiceOver.
-private struct SyncBar: View {
-    let progress: SyncProgress
-
-    var body: some View {
-        Group {
-            if progress.phase == .reading, let fraction = progress.readFraction {
-                ProgressView(value: fraction)
-            } else {
-                // Indeterminate: the bar fills once a second, redrawn four times a second.
-                TimelineView(.animation(minimumInterval: 0.25)) { context in
-                    let t = context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1)
-                    ProgressView(value: t)
-                }
-            }
-        }
-        .progressViewStyle(.linear)
-        .tint(Theme.Palette.accent)
-        .padding(.horizontal, 10)
-        .accessibilityHidden(true)
     }
 }
 

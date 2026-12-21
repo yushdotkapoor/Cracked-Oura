@@ -223,7 +223,23 @@ final class GestureRecorderTests: XCTestCase {
         await w.end()
     }
 
-    /// The longest two gesture steps and any one step fit the session with the margin.
+    /// The screen left and opened again while the old session is still ending: motion comes next, not heart rate.
+    func testOpenedAgainAtOnceItStillGetsMotion() async throws {
+        let w = World()
+        await w.open()
+        let old = try XCTUnwrap(w.lives.last), before = w.lives.count
+        old.stopsSlowly = true
+        w.recorder.close()
+        w.recorder.open()
+        for _ in 0 ..< 2000 { await Task.yield() }
+        old.stopsSlowly = false
+        old.stop()
+        await waitUntil("the next session") { w.lives.count > before && w.lives.last?.played == true }
+        XCTAssertEqual(w.lives.last?.runs, [.motion])
+        await w.end()
+    }
+
+    /// Any one step fits a session with the margin.
     func testEveryStepFitsASession() {
         for label in GestureLabel.allCases { XCTAssertLessThanOrEqual(label.length + GestureRecorder.margin, GestureRecorder.sessionLength) }
         XCTAssertEqual(GestureRecorder.sessionLength, 120 * 49)
