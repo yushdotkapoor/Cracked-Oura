@@ -58,16 +58,15 @@ final class GestureRecorderTests: XCTestCase {
             await session()
         }
 
-        /// Waits until the newest session streams motion.
-        func session(after count: Int = 0) async {
-            await waitUntil("motion streams") { self.lives.count > count && self.lives.last?.played == true && self.lives.last?.runs == [.motion] }
+        /// Waits until a motion session streams that nothing has stopped.
+        func session() async {
+            await waitUntil("motion streams") { self.lives.last.map { $0.played && $0.stops == 0 && $0.runs == [.motion] } ?? false }
         }
 
-        /// Record tapped, and a session for it running.
+        /// Record tapped, and the session for it running: the same one, or the next when the tap stopped it.
         func record() async {
-            let before = lives.count, old = lives.last?.stops ?? 0
             recorder.record()
-            if (lives.last?.stops ?? 0) > old { await session(after: before) }
+            await session()
         }
 
         /// `count` samples, each different from the ones before, in frames of two.
@@ -211,12 +210,13 @@ final class GestureRecorderTests: XCTestCase {
         w.stream(GestureLabel.flick.length)
         XCTAssertEqual(w.lives.count, sessions, "two steps fit in one session")
         let old = try XCTUnwrap(w.lives.last)
-        w.recorder.record()
-        XCTAssertEqual(w.recorder.page.phase, .connecting)
-        XCTAssertEqual(old.stops, 1)
-        old.push(.motion([AcmSample(x: 7777, y: 0, z: 0)]))
-        XCTAssertEqual(w.recorder.page.phase, .connecting, "the old session's samples begin nothing")
-        await w.session(after: sessions)
+        let phases = LiveCollected<GestureRecorder.Phase>()
+        old.onStop = { [recorder = w.recorder] in   // a last sample, before its OFF
+            old.push(.motion([AcmSample(x: 7777, y: 0, z: 0)]))
+            phases.add(recorder.page.phase)
+        }
+        await w.record()
+        XCTAssertEqual(phases.items, [.connecting], "the old session's samples begin nothing")
         let tap = w.stream(GestureLabel.doubleTap.length)
         XCTAssertEqual(try w.stored().last?.samples, tap)
         XCTAssertEqual(try w.stored().map(\.label), [.wave, .flick, .doubleTap])
@@ -249,10 +249,9 @@ final class GestureRecorderTests: XCTestCase {
         XCTAssertEqual(w.recorder.page.phase, .recording)
         XCTAssertEqual(w.opened.urls, [])
         XCTAssertEqual(w.live.motionPage.flashes, 0)
-        let before = w.lives.count
         w.live.motionScreen(open: true)
         w.recorder.close()
-        await w.session(after: before)
+        await w.session()
         w.lives.last?.send(tap)
         XCTAssertEqual(w.opened.urls.count, 1, "back on the Motion screen it runs again")
         await w.end()

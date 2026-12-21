@@ -336,7 +336,7 @@ public final class LiveModel: @unchecked Sendable {
     func record(_ tap: (@Sendable (MotionTap) -> Void)?) {
         let restart: Bool = lock.withLock {
             recorder = tap
-            return tap == nil || running != .motion
+            return tap == nil || running != .motion || stopping   // stopping: what comes after it may be heart rate
         }
         guard restart else { return }
         halt()

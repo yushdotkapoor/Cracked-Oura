@@ -195,7 +195,7 @@ public final class GestureRecorder: @unchecked Sendable {
             add(samples)
         case .gap:
             lock.withLock {
-                guard let count = take?.samples.count, count > 0, take?.gaps.last != count else { return }
+                guard let count = take?.samples.count, take?.gaps.last != count else { return }
                 take?.gaps.append(count)
             }
         case .ended(let end):

@@ -210,7 +210,15 @@ final class FakeLive: LiveStreaming, @unchecked Sendable {
         return LiveSummary(kind: kind, end: waitsForStop ? .stopped : end)
     }
 
+    /// GEST-1: called as the stop is asked for, before the session ends.
+    var onStop: (@Sendable () -> Void)? {
+        get { lock.withLock { stopHook } }
+        set { lock.withLock { stopHook = newValue } }
+    }
+    private var stopHook: (@Sendable () -> Void)?
+
     func stop() {
+        onStop?()
         let c: CheckedContinuation<Void, Never>? = lock.withLock {
             stopCount += 1
             stopped = true
