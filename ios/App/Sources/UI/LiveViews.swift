@@ -79,6 +79,9 @@ struct MotionView: View {
     @State private var naming = false
     @State private var name = ""
     @State private var lit: String?
+    /// GEST-3: the gesture whose Shortcut is being typed.
+    @State private var mapping: String?
+    @State private var shortcut = ""
 
     init(model: LiveModel) {
         self.model = model
@@ -116,15 +119,18 @@ struct MotionView: View {
                 SectionHeader("Gestures")
                 GlowCard {
                     ForEach(page.gestures, id: \.name) { row in
-                        HStack {
-                            Text(verbatim: row.name).font(Theme.Typeface.label).foregroundStyle(Theme.Palette.text)
-                            Spacer()
-                            if let confidence = row.lastConfidence {
-                                Text(verbatim: "\(Int((confidence * 100).rounded()))% match")
-                            } else if row.builtIn {
-                                Text(verbatim: "built-in")
+                        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                            HStack {
+                                Text(verbatim: row.name).font(Theme.Typeface.label).foregroundStyle(Theme.Palette.text)
+                                Spacer()
+                                if let confidence = row.lastConfidence {
+                                    Text(verbatim: "\(Int((confidence * 100).rounded()))% match")
+                                } else if row.builtIn {
+                                    Text(verbatim: "built-in")
+                                }
+                                if row.seen > 0 { Text(verbatim: "×\(row.seen)") }
                             }
-                            if row.seen > 0 { Text(verbatim: "×\(row.seen)") }
+                            Text(verbatim: row.shortcut.map { "Shortcut: \($0)" } ?? "No Shortcut")
                         }
                         .font(Theme.Typeface.caption)
                         .foregroundStyle(Theme.Palette.textMuted)
@@ -132,6 +138,15 @@ struct MotionView: View {
                         .background(lit == row.name ? Theme.Palette.accent.opacity(0.3) : Color.clear,
                                     in: RoundedRectangle(cornerRadius: Theme.Radius.chip, style: .continuous))
                         .animation(.easeOut(duration: 0.3), value: lit)
+                        // GEST-3: a tap sets the gesture's Shortcut.
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            shortcut = row.shortcut ?? ""
+                            mapping = row.name
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityAddTraits(.isButton)
+                        .accessibilityHint(Text(verbatim: "Sets the Shortcut this gesture runs"))
                         .contextMenu {
                             if !row.builtIn { Button("Forget this gesture", role: .destructive) { model.forget(row.name) } }
                         }
@@ -149,6 +164,11 @@ struct MotionView: View {
                     }
                     .disabled(!page.running)
                 }
+                Toggle("Run Shortcuts", isOn: Binding(get: { page.runShortcuts }, set: { model.setRunShortcuts($0) }))
+                    .tint(Theme.Palette.accent)
+                Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on, doing that gesture on its own, with the hand still before and after, opens the Shortcut while this screen is open. Leave it off while trying or teaching gestures.")
+                    .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(verbatim: "Up to 2 minutes, while this screen is open. Taught gestures stay on this phone. A snap looks like a tap, and letters drawn in the air can't be told apart.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
@@ -171,6 +191,14 @@ struct MotionView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(verbatim: "Then do it three times, holding still in between.")
+        }
+        .alert("Shortcut", isPresented: Binding(get: { mapping != nil }, set: { if !$0 { mapping = nil } })) {
+            TextField("Shortcut name", text: $shortcut)
+            Button("Save") { if let mapping { model.setShortcut(shortcut, for: mapping) } }
+            Button("Clear", role: .destructive) { if let mapping { model.setShortcut("", for: mapping) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(verbatim: "The name of a shortcut in the Shortcuts app, exactly as it is there, for “\(mapping ?? "")”.")
         }
         // LIVE-5: the screen takes the ring for motion while it is open; heart rate comes back when it is left.
         .onAppear { model.motionScreen(open: true) }

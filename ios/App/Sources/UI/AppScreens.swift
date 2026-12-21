@@ -42,10 +42,12 @@ public final class AppScreens: @unchecked Sendable {
     /// `server`: the wizard's and the status screen's server in place of the one the credentials name (the
     /// debug build's scripted one, `ScriptedFakes`). `askPermissions` asks iOS for what the app needs besides
     /// Bluetooth (the notifications), at the wizard's P5 (m-D10). `keepScreenOn` turns auto-lock off and on as
-    /// the wizard says (`WizardModel.keepsScreenOn`). `dashboard` is made from the same services.
+    /// the wizard says (`WizardModel.keepsScreenOn`). `dashboard` is made from the same services. `openURL`: a
+    /// gesture's Shortcut (GEST-3).
     public init(services: AppServices, dashboard: DashboardModel, pkcs12: PKCS12Importing, holding: BundleHolding?, cleaner: BundleFileCleaner,
                 server scripted: ServerAPI? = nil, askPermissions: @escaping @Sendable () -> Void = {},
-                keepScreenOn: @escaping @Sendable (Bool) -> Void = { _ in }, haptic: @escaping @Sendable () -> Void = {}) {
+                keepScreenOn: @escaping @Sendable (Bool) -> Void = { _ in }, haptic: @escaping @Sendable () -> Void = {},
+                openURL: @escaping @Sendable (URL) -> Void = { _ in }) {
         let parts = services.parts
         self.services = services
         self.holding = holding
@@ -94,9 +96,19 @@ public final class AppScreens: @unchecked Sendable {
         syncLog = SyncLogSender(file: parts.syncLog, credentials: credentials, connections: parts.connections, log: parts.log)
         today = TodayScreen(dashboard: dashboard, status: status, state: services.state, clock: parts.clock,
                             progress: services.progress)
-        live = LiveModel(make: { services.liveStream() }, store: GestureStore(files: parts.files), onDetect: haptic, log: parts.log)
+        live = LiveModel(make: { services.liveStream() }, store: GestureStore(files: parts.files), onDetect: haptic, log: parts.log,
+                         openURL: openURL)
         let wizard = wizard
         services.setRetryPending { serial in await wizard.retryPending(serial: serial) }
+    }
+
+    /// A URL the app was opened with (OuraRingApp's onOpenURL). A file is a pairing bundle, for the Server screen: true.
+    /// Anything else is GEST-3's return from Shortcuts, which any app or web page can open too: it only brought the app
+    /// to the front, and changes nothing.
+    public func open(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        server.receive(url)
+        return true
     }
 
     /// At launch (OuraRingApp's init, before AppDelegate's `services.launch()`): completes or undoes an

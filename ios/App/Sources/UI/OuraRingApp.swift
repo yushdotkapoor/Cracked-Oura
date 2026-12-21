@@ -34,6 +34,9 @@ struct OuraRingApp: App {
                                      },
                                      haptic: {
                                          DispatchQueue.main.async { MainActor.assumeIsolated { UINotificationFeedbackGenerator().notificationOccurred(.success) } }
+                                     },
+                                     openURL: { url in
+                                         DispatchQueue.main.async { MainActor.assumeIsolated { UIApplication.shared.open(url) } }
                                      })
             } else {
                 screens = nil
@@ -133,8 +136,7 @@ private struct RootView: View {
         }
         .tint(Theme.Palette.accent)
         .onOpenURL { url in
-            navigation.showServer()
-            screens.server.receive(url)
+            if screens.open(url) { navigation.showServer() }
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             switch phase {

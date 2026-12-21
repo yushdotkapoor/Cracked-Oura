@@ -109,6 +109,12 @@ targets:
         BGTaskSchedulerPermittedIdentifiers:
           - org.crackedoura.ring.refresh
         LSSupportsOpeningDocumentsInPlace: false
+        # GEST-3: Shortcuts' x-success comes back here (GestureActions.returnScheme). Any app or web page can open it:
+        # it only brings the app to the front (AppScreens.open). A name of its own, not the bundle id.
+        CFBundleURLTypes:
+          - CFBundleURLName: org.crackedoura.shortcuts-return
+            CFBundleURLSchemes:
+              - crackedoura
         CFBundleDocumentTypes:
           - CFBundleTypeName: Cracked Oura pairing bundle
             CFBundleTypeRole: Viewer
