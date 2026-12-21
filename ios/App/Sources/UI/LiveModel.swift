@@ -53,6 +53,7 @@ public final class LiveModel: @unchecked Sendable {
     private let make: @Sendable () -> LiveStreaming?
     private let store: GestureStore
     private let onDetect: @Sendable () -> Void
+    private let log: Log?
     private let lock = NSLock()
     /// Taken before `lock`, never inside it: one save at a time, each of the templates as they are when it writes.
     private let saveLock = NSLock()
@@ -79,9 +80,11 @@ public final class LiveModel: @unchecked Sendable {
     private struct Weak { weak var object: AnyObject? }
     private var framesSinceRedraw = 0
 
-    /// `make`: nil while no ring is paired. `onDetect`: the haptic.
-    public init(make: @escaping @Sendable () -> LiveStreaming?, store: GestureStore, onDetect: @escaping @Sendable () -> Void = {}) {
+    /// `make`: nil while no ring is paired. `onDetect`: the haptic. `log`: the Motion session's gesture line (GEST-0).
+    public init(make: @escaping @Sendable () -> LiveStreaming?, store: GestureStore, onDetect: @escaping @Sendable () -> Void = {},
+                log: Log? = nil) {
         self.make = make
+        self.log = log
         self.store = store
         self.onDetect = onDetect
         let loaded = store.load()
@@ -136,7 +139,13 @@ public final class LiveModel: @unchecked Sendable {
                 recentBeats = []
                 switch kind {
                 case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
-                case .motion: (motion.running, motion.message, motion.trace) = (true, nil, [])
+                case .motion:
+                    (motion.running, motion.message, motion.trace) = (true, nil, [])
+                    // No motion or stats of the last session. Teach can be tapped before Start: its name stays (no
+                    // recording is made outside a session).
+                    let teaching = recognizer.teaching?.name
+                    recognizer = MotionRecognizer(templates: recognizer.templates)
+                    if let teaching { recognizer.teach(teaching) }
                 }
                 // Its end is handled inside, so once it is done the session has fully ended (a waiting start relies on it).
                 let run = Task {
@@ -158,7 +167,7 @@ public final class LiveModel: @unchecked Sendable {
     private enum Next { case wait(Task<Void, Never>), run(Task<Void, Never>), refused }
 
     private func finish(_ kind: LiveKind, _ summary: LiveSummary) {
-        lock.withLock {
+        let gestures: String? = lock.withLock {
             running = nil
             current = nil
             self.owner = nil
@@ -176,7 +185,9 @@ public final class LiveModel: @unchecked Sendable {
                     motion.teaching = nil
                 }
             }
+            return kind == .motion ? recognizer.stats.line() : nil
         }
+        if let gestures { log?.note("ble", "\(gestures)") }
         notify()
     }
 

@@ -1522,6 +1522,8 @@ final class OSLogTests: XCTestCase {
             // LIVE-1: the restore's reply status after each drain's authentication, and a live session's line.
             "DrainEngine.swift: status": bytes + ["none"],
             "LiveSession.swift: line": Self.liveLines(),
+            // GEST-0: the Motion session's gesture line (MotionRecognizer.Stats.line).
+            "LiveModel.swift: gestures": GestureSegmentationTests.lines(),
         ]
         var missing: [String] = []
         func fill(_ template: [Piece], at place: String) -> [String] {
@@ -1767,6 +1769,8 @@ final class OSLogTests: XCTestCase {
         PassedWhole(file: "DrainEngine.swift", expression: "line", builtBy: ["epochStep", "aboveTheCounter", "aheadOfTheCounter"]),
         // LIVE-1: counts, status bytes and fixed words (LiveSummary.line).
         PassedWhole(file: "LiveSession.swift", expression: "line", builtBy: ["line"]),
+        // GEST-0: counts, g to two decimals and the built-in gestures' names (MotionRecognizer.Stats.line).
+        PassedWhole(file: "LiveModel.swift", expression: "gestures", builtBy: ["line"]),
     ]
 
     /// The scrubber does not stop a host name, a serial, a passphrase or a health value: only the callers' rule keeps

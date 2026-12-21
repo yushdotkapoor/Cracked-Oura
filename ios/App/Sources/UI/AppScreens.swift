@@ -94,7 +94,7 @@ public final class AppScreens: @unchecked Sendable {
         syncLog = SyncLogSender(file: parts.syncLog, credentials: credentials, connections: parts.connections, log: parts.log)
         today = TodayScreen(dashboard: dashboard, status: status, state: services.state, clock: parts.clock,
                             progress: services.progress)
-        live = LiveModel(make: { services.liveStream() }, store: GestureStore(files: parts.files), onDetect: haptic)
+        live = LiveModel(make: { services.liveStream() }, store: GestureStore(files: parts.files), onDetect: haptic, log: parts.log)
         let wizard = wizard
         services.setRetryPending { serial in await wizard.retryPending(serial: serial) }
     }
