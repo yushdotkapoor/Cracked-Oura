@@ -262,10 +262,16 @@ def test_h2_opens_for_own_3_on_a_ledger_whose_h1_was_own_1(tmp_path, capsys, mon
     assert (after["ledger_id"], after["boundaries"]) == (before["ledger_id"], before["boundaries"])
 
 
+def refused(lines) -> bool:
+    """Only the class name is printed."""
+    return lines == [{"section": "meta", "component": None, "metric": None, "statistic": "error",
+                      "value": "NoReadinessAnswer", "n_bin": None}]
+
+
 @pytest.mark.parametrize("last, counted", [(date(2026, 11, 30), 20), (date(2026, 12, 1), 19)])
 def test_readiness_statistics_stop_before_oura_s_december_2026_change(tmp_path, capsys, monkeypatch, last, counted):
-    """100 nights to `last`: h2 is the newest 20. Up to 30 Nov all 20 count; with 1 Dec in it readiness has 19,
-    below the 20 a statistic needs, while sleep and the ledger's boundaries keep all 20."""
+    """100 nights to `last`: h2 is the newest 20. Up to 30 Nov all 20 count and h2 opens; with 1 Dec in it readiness
+    has 19, below the 20 a statistic needs, so h2 is refused. Sleep and the ledger's boundaries keep all 20."""
     monkeypatch.setattr(sys.modules[__name__], "FIRST", last - timedelta(days=99))
     db, ledger = make_db(tmp_path / "db.sqlite"), tmp_path / "ledger.json"
     seen, real = {}, sa._agreement
@@ -273,22 +279,51 @@ def test_readiness_statistics_stop_before_oura_s_december_2026_change(tmp_path, 
     def spy(section, component, metric, ours, theirs, stats, gates=None, days=None):
         if section == "V1":
             seen[component, metric] = days
-        real(section, component, metric, ours, theirs, stats, gates, days)
+        return real(section, component, metric, ours, theirs, stats, gates, days)
 
     monkeypatch.setattr(sa, "_agreement", spy)
     assert run(capsys, "--db", db, "oura", "--part", "h1", "--ledger", ledger)[0] == 0
+    before = ledger.read_bytes()
+    seen.clear()
     code, lines = run(capsys, "--db", db, "oura", "--part", "h2", "--ledger", ledger)
-    assert code == 0
+    if counted == 20:
+        assert code == 0 and [x["value"] for x in stats(lines, "opening")] == [2]
+        assert {m for c, m in seen if c == "readiness"} == {"score", *sa.READINESS_CONTRIBUTORS}
+    else:
+        assert code == 1 and refused(lines) and ledger.read_bytes() == before
+    assert ("sleep", "score") in seen and ("readiness", "score") in seen
     h2 = [last - timedelta(days=b) for b in range(19, -1, -1)]
     for (component, metric), days in seen.items():
         assert days == (h2 if component == "sleep" else [d for d in h2 if d <= date(2026, 11, 30)]), metric
-    assert {m for c, m in seen if c == "readiness"} == {"score", *sa.READINESS_CONTRIBUTORS}
-    shown = {(x["component"], x["metric"]) for x in lines if x["section"] == "V1"}
-    assert ("sleep", "score") in shown and (("readiness", "score") in shown) == (counted == 20)
     assert json.loads(ledger.read_bytes())["boundaries"] == {
         "development": [str(last - timedelta(days=99)), str(last - timedelta(days=40))],
         "h1": [str(last - timedelta(days=39)), str(last - timedelta(days=20))],
         "h2": [str(last - timedelta(days=19)), str(last)]}
+
+
+@pytest.mark.parametrize("nights", [range(99, 100), range(0, 80)], ids=["19 pairs", "no kappa baseline"])
+def test_h2_without_a_readiness_answer_is_refused_and_opens_later(tmp_path, capsys, nights):
+    """h2 is nights 80-99. Without Oura's readiness on one of them 19 pairs are left; without it on every night
+    before them, 20 pairs give r and rho but only the last 6 have the 14 baseline values kappa needs."""
+    db, ledger = make_db(tmp_path / "db.sqlite"), tmp_path / "ledger.json"
+    assert run(capsys, "--db", db, "oura", "--part", "h1", "--ledger", ledger)[0] == 0
+    before = ledger.read_bytes()
+    ids = [f"r{i}" for i in nights]
+    marks = ",".join("?" * len(ids))
+    with sqlite3.connect(db) as conn:
+        kept = conn.execute(f"SELECT score, id FROM readiness WHERE id IN ({marks})", ids).fetchall()
+        conn.execute(f"UPDATE readiness SET score = NULL WHERE id IN ({marks})", ids)
+    code, lines = run(capsys, "--db", db, "oura", "--part", "h2", "--ledger", ledger)
+    assert code == 1 and refused(lines)
+    assert ledger.read_bytes() == before and not ledger.with_name("ledger.json.tmp").exists()
+    for part in ("development", "h1"):                                # these never refuse for it
+        assert run(capsys, "--db", db, "oura", "--part", part, "--ledger", tmp_path / "other.json")[0] == 0
+    with sqlite3.connect(db) as conn:
+        conn.executemany("UPDATE readiness SET score = ? WHERE id = ?", kept)
+    code, lines = run(capsys, "--db", db, "oura", "--part", "h2", "--ledger", ledger)
+    assert code == 0 and [x["value"] for x in stats(lines, "opening")] == [2]
+    assert {"r", "rho", "kappa", "gate"} <= {x["statistic"] for x in lines
+                                             if (x["component"], x["metric"]) == ("readiness", "score")}
 
 
 def test_v3_after_h2_runs_and_leaves_the_ledger_alone(tmp_path, capsys):

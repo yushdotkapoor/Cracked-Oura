@@ -13,7 +13,8 @@ Oura-era slots vs Oura's values; stages are stubbed) on one part of the Oura-era
 ledger (--ledger, default ~/own-scores-ledger.json, mode 0600, never inside the repository) records the opening
 once the run has succeeded and before anything is printed; a failed run (DatabaseChanged included) leaves the
 ledger as it was, so it can be run again. h2 opens only after h1. V1 readiness statistics leave out nights from
-2026-12-01 on (OURA_READINESS_CHANGED); the split does not.
+2026-12-01 on (OURA_READINESS_CHANGED); the split does not. If too few h2 nights are left for the readiness score's
+r, rho and kappa, h2 is refused (NoReadinessAnswer) and the ledger keeps it unopened.
 `ring` runs V3 (the same quantities in both eras: the last 60 Oura nights vs the first 28·k ring nights) and,
 with --diary, V4 (the candidate's TST and latency vs a morning diary). Both report only at 28·k nights. `ring`
 neither reads nor writes a ledger and prints no Oura score, contributor or agreement statistic.
@@ -230,12 +231,13 @@ def _category(series: dict, day: date) -> Optional[str]:
     return "low" if d <= -0.5 else "high" if d >= 0.5 else "usual"
 
 
-def _agreement(section, component, metric, ours: dict, theirs: dict, stats, gates=None, days=None) -> None:
-    """Agreement statistics of ours vs theirs over `days` (default: every day both have a value)."""
+def _agreement(section, component, metric, ours: dict, theirs: dict, stats, gates=None, days=None) -> dict:
+    """Agreement statistics of ours vs theirs over `days` (default: every day both have a value); returns those
+    printed, {statistic: rounded value}."""
     days = sorted(d for d in (days if days is not None else ours) if ours.get(d) is not None
                   and theirs.get(d) is not None)
     if len(days) < 20:
-        return
+        return {}
     factor, step = unit(section, metric)
     x = np.array([ours[d] for d in days], dtype=float) * factor
     y = np.array([theirs[d] for d in days], dtype=float) * factor
@@ -260,6 +262,7 @@ def _agreement(section, component, metric, ours: dict, theirs: dict, stats, gate
     if gates:  # decided on the unrounded values; the rounded ones are printed
         passed = all(math.isfinite(values[stat]) and test(values[stat]) for stat, test in gates.items())
         _line(section, component, metric, "gate", "pass" if passed else "fail", n_bin(len(days)))
+    return shown
 
 
 def _distribution(section, component, metric, values: list) -> Optional[tuple]:
@@ -450,6 +453,10 @@ class H1NotOpened(Exception):
     """h2 opens only after h1 (5.3)."""
 
 
+class NoReadinessAnswer(Exception):
+    """h2 has too few readiness nights for the score's r, rho or kappa: it would be spent without an answer."""
+
+
 def default_ledger() -> Path:
     return Path.home() / "own-scores-ledger.json"
 
@@ -537,10 +544,12 @@ def _v1_v2(conn, scores: Scores, part: str, ledger: Optional[Path]) -> Optional[
         counted = days if kind == "sleep" else [d for d in days if d < OURA_READINESS_CHANGED]
         theirs = oura_scores(conn, table)
         ours = {d: scores.score(kind, d, features) for d in features}
-        _agreement("V1", kind, "score", {d: s for d, (s, _) in ours.items()},
-                   {d: s for d, (s, _) in theirs.items()},
-                   ("r", "rho", "kappa", "bias", "ba_low", "ba_high", "mae_debiased", "within5", "within10"),
-                   gates[kind], counted)
+        shown = _agreement("V1", kind, "score", {d: s for d, (s, _) in ours.items()},
+                           {d: s for d, (s, _) in theirs.items()},
+                           ("r", "rho", "kappa", "bias", "ba_low", "ba_high", "mae_debiased", "within5", "within10"),
+                           gates[kind], counted)
+        if part == "h2" and kind == "readiness" and not gates[kind].keys() <= shown.keys():
+            raise NoReadinessAnswer  # before record(): the ledger keeps h2 unopened
         for key in keys:
             _agreement("V1", kind, key, {d: c.get(key) for d, (_, c) in ours.items()},
                        {d: c.get(key) for d, (_, c) in theirs.items()}, ("r", "rho", "bias", "mae_debiased"),
