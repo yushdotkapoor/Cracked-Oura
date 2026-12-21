@@ -64,6 +64,10 @@ public final class LiveModel: @unchecked Sendable {
     /// LIVE-4: the running session, detached from the caller's task; `stopping` once asked to stop, so a start waits.
     private var runTask: Task<Void, Never>?
     private var stopping = false
+    /// LIVE-4 review, N1 and N2: the heart rate cards on screen, the `stop()` calls so far, the app's phase (`start`).
+    private var present: Set<UUID> = []
+    private var stops = 0
+    private var background = false
     private var heart = HeartRatePage()
     private var motion = MotionPage()
     private var recognizer: MotionRecognizer
@@ -112,33 +116,46 @@ public final class LiveModel: @unchecked Sendable {
     /// Starts a session of `kind` unless one runs; one that is stopping is waited for first. Returns once it has ended.
     /// A cancelled caller starts nothing, and the session runs detached from the caller's task: a cancel reaching RingCore
     /// would end it without its OFF and restore, leaving the ring streaming (LIVE-4 review, F1).
+    ///
+    /// A start that waited begins only if it is still wanted (LIVE-4 review, N1 and N2). Each is checked under the lock,
+    /// after the wait: the app is in front, `owner`'s card is on screen (`appeared`, `stop(owner:)`), and no `stop()` (the
+    /// Stop button, the Motion screen left) came since the start was asked for.
     public func start(_ kind: LiveKind, owner: UUID? = nil) async {
-        while let ending = lock.withLock({ stopping ? runTask : nil }) { _ = await ending.value }
-        let run: Task<Void, Never>? = lock.withLock {
-            guard !Task.isCancelled, running == nil else { return nil }
-            guard let made = make() else {
-                setMessage(kind, "Pair a ring first.")
-                return nil
+        let asked = lock.withLock { stops }
+        while true {
+            let next: Next = lock.withLock {
+                guard !Task.isCancelled, !background, stops == asked, owner.map(present.contains) ?? true else { return .refused }
+                if running != nil { return stopping ? runTask.map(Next.wait) ?? .refused : .refused }
+                guard let made = make() else {
+                    setMessage(kind, "Pair a ring first.")
+                    return .refused
+                }
+                running = kind
+                current = made
+                self.owner = owner
+                recentBeats = []
+                switch kind {
+                case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
+                case .motion: (motion.running, motion.message, motion.trace) = (true, nil, [])
+                }
+                // Its end is handled inside, so once it is done the session has fully ended (a waiting start relies on it).
+                let run = Task {
+                    notify()
+                    let summary = await made.run(kind) { [weak self] event in self?.handle(event) }
+                    finish(kind, summary)
+                }
+                runTask = run
+                return .run(run)
             }
-            running = kind
-            current = made
-            self.owner = owner
-            recentBeats = []
-            switch kind {
-            case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
-            case .motion: (motion.running, motion.message, motion.trace) = (true, nil, [])
+            switch next {
+            case .wait(let ending): await ending.value   // then every check again
+            case .run(let run): return await run.value
+            case .refused: return notify()
             }
-            // Its end is handled inside, so once it is done the session has fully ended (a waiting start relies on it).
-            runTask = Task {
-                notify()
-                let summary = await made.run(kind) { [weak self] event in self?.handle(event) }
-                finish(kind, summary)
-            }
-            return runTask
         }
-        guard let run else { return notify() }
-        await run.value
     }
+
+    private enum Next { case wait(Task<Void, Never>), run(Task<Void, Never>), refused }
 
     private func finish(_ kind: LiveKind, _ summary: LiveSummary) {
         lock.withLock {
@@ -163,12 +180,22 @@ public final class LiveModel: @unchecked Sendable {
         notify()
     }
 
-    /// The Stop button, leaving the screen, the app going to the background.
-    public func stop() { stop { _ in true } }
+    /// The Stop button, leaving the Motion screen: the session stops, and a start still waiting for it begins nothing.
+    public func stop() {
+        lock.withLock { stops += 1 }
+        stop { _ in true }
+    }
 
-    /// LIVE-4: a card going away stops the session only if that card started it: on a tab switch SwiftUI may show the
-    /// other tab's card (which starts its own) before the old one goes.
-    public func stop(owner: UUID) { stop { $0 == owner } }
+    /// LIVE-4: a heart rate card came on screen (`onAppear`); until `stop(owner:)` its starts are accepted.
+    public func appeared(_ owner: UUID) { lock.withLock { _ = present.insert(owner) } }
+
+    /// LIVE-4: a card went away (`onDisappear`). Its session stops, but only if that card started it: on a tab switch
+    /// SwiftUI may show the other tab's card (which starts its own) before the old one goes. A start of its own that has
+    /// not begun yet (waiting, or not yet run) begins nothing.
+    public func stop(owner: UUID) {
+        lock.withLock { _ = present.remove(owner) }
+        stop { $0 == owner }
+    }
 
     private func stop(if mine: (UUID?) -> Bool) {
         lock.withLock { () -> LiveStreaming? in
@@ -178,9 +205,10 @@ public final class LiveModel: @unchecked Sendable {
         }?.stop()
     }
 
-    /// The scene's phase (OuraRingApp): the background stops the session (foreground only).
+    /// The scene's phase (OuraRingApp): the background stops the session and starts none (foreground only).
     public func phaseChanged(background: Bool) {
-        if background { stop() }
+        lock.withLock { self.background = background }
+        if background { stop { _ in true } }
     }
 
     /// The next three motions become the gesture `name`. Needs the Motion session running. A name a built-in or a

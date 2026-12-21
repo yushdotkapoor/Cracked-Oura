@@ -56,6 +56,7 @@ struct LiveHeartRateCard: View {
         }
         .privacySensitive()
         .opacity(scenePhase == .active ? 1 : 0)
+        .onAppear { model.appeared(owner) }
         .task { if startsAtOnce { await model.start(.heartRate, owner: owner) } }
         .onDisappear { model.stop(owner: owner) }
     }
