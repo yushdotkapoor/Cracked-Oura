@@ -1,13 +1,12 @@
 #if canImport(SwiftUI) && canImport(UIKit) && canImport(Charts)
 // LIVE-1: the Ring tab's "Live heart rate" and "Motion" screens, drawn from LiveModel (tested on Linux). LIVE-5: live runs
-// whenever the app is in front (OuraRingApp tells the model the phase); these views only show it, and their Stop and Start
-// hold it and let it go again. The Motion screen takes the ring for motion while it is open. Compiled only with Apple's SDK.
+// whenever the app is in front (OuraRingApp tells the model the phase); these views only show it. The Motion screen takes the ring for motion while it is open. Compiled only with Apple's SDK.
 
 import RingCore
 import SwiftUI
 
 /// LIVE-4: the live heart rate card (LiveCardFace), on the Ring menu's screen and at the top of every heart rate metric
-/// page. Start and Stop, the pulse on each valid beat. Hidden unless the app is in front, so the app switcher's snapshot
+/// page. The pulse on each valid beat; "Try again" only when live will not start again by itself. Hidden unless the app is in front, so the app switcher's snapshot
 /// shows no reading (as the dashboard's screens).
 struct LiveHeartRateCard: View {
     let model: LiveModel
@@ -43,10 +42,8 @@ struct LiveHeartRateCard: View {
                 Text(verbatim: line).font(Theme.Typeface.insight).foregroundStyle(Theme.Palette.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if face.running {
-                Button("Stop") { model.stop() }.buttonStyle(.bordered)
-            } else {
-                Button("Start") { model.resume(.heartRate) }.buttonStyle(.borderedProminent)
+            if let button = face.button {
+                Button { model.resume(.heartRate) } label: { Text(verbatim: button) }.buttonStyle(.borderedProminent)
             }
         }
         .privacySensitive()
@@ -94,9 +91,8 @@ struct MotionView: View {
     @State private var naming = false
     @State private var name = ""
     @State private var lit: String?
-    /// GEST-3: the gesture whose Shortcut is being typed.
-    @State private var mapping: String?
-    @State private var shortcut = ""
+    /// GEST-3: the gesture whose Shortcut is being set.
+    @State private var editing: ShortcutEdit?
 
     init(model: LiveModel) {
         self.model = model
@@ -155,10 +151,7 @@ struct MotionView: View {
                         .animation(.easeOut(duration: 0.3), value: lit)
                         // GEST-3: a tap sets the gesture's Shortcut.
                         .contentShape(Rectangle())
-                        .onTapGesture {
-                            shortcut = row.shortcut ?? ""
-                            mapping = row.name
-                        }
+                        .onTapGesture { editing = ShortcutEdit(row) }
                         .accessibilityElement(children: .combine)
                         .accessibilityAddTraits(.isButton)
                         .accessibilityHint(Text(verbatim: "Sets the Shortcut this gesture runs"))
@@ -181,7 +174,7 @@ struct MotionView: View {
                 }
                 Toggle("Run Shortcuts", isOn: Binding(get: { page.runShortcuts }, set: { model.setRunShortcuts($0) }))
                     .tint(Theme.Palette.accent)
-                Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on, doing that gesture on its own, with the hand still before and after, opens the Shortcut while this screen is open; then the app comes back and the session starts again by itself. Leave it off while trying or teaching gestures.")
+                Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on and this screen open, do the gesture with your hand still before and after. Leave it off while trying or teaching gestures.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(verbatim: "Live while this screen is open; it starts again every 2 minutes. Taught gestures stay on this phone. A snap looks like a tap, and letters drawn in the air can't be told apart.")
@@ -207,17 +200,63 @@ struct MotionView: View {
         } message: {
             Text(verbatim: "Then do it three times, holding still in between.")
         }
-        .alert("Shortcut", isPresented: Binding(get: { mapping != nil }, set: { if !$0 { mapping = nil } })) {
-            TextField("Shortcut name", text: $shortcut)
-            Button("Save") { if let mapping { model.setShortcut(shortcut, for: mapping) } }
-            Button("Clear", role: .destructive) { if let mapping { model.setShortcut("", for: mapping) } }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text(verbatim: "The name of a shortcut in the Shortcuts app, exactly as it is there, for “\(mapping ?? "")”.")
-        }
+        .sheet(item: $editing) { ShortcutSheet(edit: $0, model: model) }
         // LIVE-5: the screen takes the ring for motion while it is open; heart rate comes back when it is left.
         .onAppear { model.motionScreen(open: true) }
         .onDisappear { model.motionScreen(open: false) }
+    }
+}
+
+/// GEST-3: the Shortcut one gesture runs. `edit` holds the gesture's name for as long as the sheet lives.
+private struct ShortcutSheet: View {
+    let edit: ShortcutEdit
+    let model: LiveModel
+    @State private var typed: String
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+
+    init(edit: ShortcutEdit, model: LiveModel) {
+        self.edit = edit
+        self.model = model
+        _typed = State(initialValue: edit.current)
+    }
+
+    var body: some View {
+        let blank = typed.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Shortcut name", text: $typed).autocorrectionDisabled()
+                } footer: {
+                    Text(verbatim: ShortcutEdit.steps)
+                }
+                Section {
+                    Button("Run it now") { model.runShortcut(typed) }.disabled(blank)
+                } footer: {
+                    Text(verbatim: ShortcutEdit.runNote)
+                }
+                if !edit.current.isEmpty {
+                    Button("Clear", role: .destructive) {
+                        edit.save("", to: model)
+                        dismiss()
+                    }
+                }
+            }
+            .privacySensitive()
+            .opacity(scenePhase == .active ? 1 : 0)
+            .navigationTitle(Text(verbatim: edit.title))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        edit.save(typed, to: model)
+                        dismiss()
+                    }
+                    .disabled(blank)
+                }
+            }
+        }
     }
 }
 

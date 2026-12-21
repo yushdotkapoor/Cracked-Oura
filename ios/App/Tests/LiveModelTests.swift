@@ -436,8 +436,8 @@ final class LiveModelTests: XCTestCase {
             return (during, LiveCardFace(model.heartRate))
         }
         let idle = LiveCardFace(LiveModel.HeartRatePage())
-        XCTAssertEqual([idle.title, idle.bpm, idle.line], ["Live heart rate", nil, nil], "before any start: the title and Start")
-        XCTAssertFalse(idle.running)
+        XCTAssertEqual([idle.title, idle.bpm, idle.line], ["Live heart rate", nil, nil], "before any start: the title alone")
+        XCTAssertNil(idle.button, "live starts by itself")
 
         let (starting, stopped) = await face([], waits: true)
         XCTAssertEqual(starting, expected("Live now", "–", "Hold still…", true))
@@ -450,21 +450,23 @@ final class LiveModelTests: XCTestCase {
         XCTAssertEqual(noReading, expected("Live now", "–", "No reading", true))
 
         let (_, cantConnect) = await face([], end: .connectFailed)
-        XCTAssertEqual(cantConnect, expected("Live heart rate", nil, "The ring could not be reached. Keep it near the phone and try again.", false))
+        XCTAssertEqual(cantConnect, expected("Live heart rate", nil, "The ring could not be reached. Keep it near the phone.", false))
         let (_, busy) = await face([], end: .busy)
         XCTAssertEqual(busy, expected("Live heart rate", nil, "The ring is busy syncing.", false))
         let (_, sync) = await face([.beat(LiveBeat(ibiMs: 1000, valid: true))], end: .sync)
         XCTAssertEqual(sync, expected("Live heart rate", nil, "Stopped: a sync needed the ring.", false), "no number left once ended")
         let (_, noRing) = await face([], make: false)
-        XCTAssertEqual(noRing, expected("Live heart rate", nil, "Pair a ring first.", false))
+        XCTAssertEqual(noRing, expected("Live heart rate", nil, "Pair a ring first.", false, tryAgain: true))
     }
 
-    private func expected(_ title: String, _ bpm: String?, _ line: String?, _ running: Bool) -> LiveCardFace {
+    private func expected(_ title: String, _ bpm: String?, _ line: String?, _ running: Bool, tryAgain: Bool = false) -> LiveCardFace {
         var page = LiveModel.HeartRatePage()
         page.running = running
         page.message = line
         page.bpm = bpm.flatMap { Int($0) }
+        page.canTryAgain = tryAgain
         let made = LiveCardFace(page)
+        XCTAssertEqual(made.button, tryAgain ? "Try again" : nil)
         XCTAssertEqual([made.title, made.bpm ?? "nil"], [title, bpm ?? (running ? "–" : "nil")])
         return made
     }
@@ -772,14 +774,15 @@ final class LiveModelTests: XCTestCase {
             return text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
         }
         let views = try source("LiveViews.swift")
-        XCTAssertEqual(views.components(separatedBy: "@Environment(\\.scenePhase) private var scenePhase").count - 1, 2)
+        XCTAssertEqual(views.components(separatedBy: "@Environment(\\.scenePhase) private var scenePhase").count - 1, 3)
+        XCTAssertTrue(views.contains("} .privacySensitive() .opacity(scenePhase == .active ? 1 : 0) .navigationTitle(Text(verbatim: edit.title))"), "the Shortcut sheet")
         XCTAssertEqual(views.components(separatedBy: ".padding(Theme.Space.page) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0) }").count - 1, 1,
                        "Motion's whole content")
         // LIVE-4: the heart rate card hides itself, wherever it is drawn. LIVE-5: it starts and stops nothing as it comes
-        // and goes; its Start lets live go again (`resume`), its Stop holds it.
+        // and goes. UI-FIX-1: it has no Stop, and one button only when the face says so.
         XCTAssertTrue(views.contains(".privacySensitive() .opacity(scenePhase == .active ? 1 : 0) } }"))
-        // Review F4: each Start lets its own kind go again.
-        XCTAssertTrue(views.contains("Button(\"Start\") { model.resume(.heartRate) }.buttonStyle(.borderedProminent) } }"), "the card's")
+        XCTAssertTrue(views.contains("if let button = face.button { Button { model.resume(.heartRate) } label: { Text(verbatim: button) }"), "the card's")
+        XCTAssertEqual(views.components(separatedBy: "Button(\"Stop\") { model.stop() }").count - 1, 1, "Motion's")
         XCTAssertEqual(views.components(separatedBy: "Button(\"Start\") { model.resume(.motion) }").count - 1, 1, "Motion's")
         XCTAssertFalse(views.contains("model.start("), "no view starts a session itself")
         // LIVE-5: the Motion screen takes the ring while it is open.

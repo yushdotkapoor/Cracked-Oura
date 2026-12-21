@@ -538,6 +538,19 @@ final class TodayViewSourceTests: XCTestCase {
         }
     }
 
+    /// UI-FIX-1: a running sync is the pill's round mark, one size in every phase; nothing is filled by the clock.
+    func testTheSyncPillHasARoundMark() throws {
+        let view = try source("TodayView.swift"), shared = try source("Components.swift")
+        XCTAssertTrue(view.contains("StatusPill(text: strip.pill, tone: strip.tone, mark: strip.syncing?.mark) .frame(minHeight: 44)"))
+        XCTAssertTrue(view.contains(".accessibilityLabel(Text(verbatim: strip.text))"))
+        for gone in ["ProgressView(value:", ".progressViewStyle(.linear)", "truncatingRemainder"] {
+            XCTAssertFalse(view.contains(gone) || shared.contains(gone), gone)
+        }
+        XCTAssertTrue(shared.contains("case .spinner: ProgressView().progressViewStyle(.circular)"))
+        XCTAssertTrue(shared.contains("Circle().trim(from: 0, to: share)"))
+        XCTAssertTrue(shared.contains("} .frame(width: 12, height: 12) .accessibilityHidden(true)"))
+    }
+
     /// The one line that draws an own score's "(own)" label and its note.
     func testAScoreTileDrawsItsLabelAndNote() throws {
         let view = try source("TodayView.swift")

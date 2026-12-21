@@ -5,8 +5,9 @@
 // LIVE-5: live runs whenever the app is in front (`phaseChanged`): heart rate, or motion while the Motion screen is open
 // (`motionScreen`). The background stops it; the next return to the front starts it again. An end that can clear by
 // itself is tried again after a back-off while the app is in front (`retries`); one that cannot waits for the next
-// return to the front. Stop holds its kind until then, or until Start (`resume`). A sync that is due always goes first
-// (RingLive), and live comes back at once when the drain ends (`ringFreed`).
+// return to the front, or "Try again" (`resume`). The Motion screen's Stop holds motion until then, its Start, or the
+// screen left; heart rate has no Stop. A sync that is due always goes first (RingLive), and live comes back at once when
+// the drain ends (`ringFreed`).
 
 import Foundation
 import RingCore
@@ -25,6 +26,8 @@ public final class LiveModel: @unchecked Sendable {
         public var pulses = 0
         public var message: String?
         public var running = false
+        /// Not running, and not started again by itself while the app stays in front: the card offers "Try again".
+        public var canTryAgain = false
     }
 
     public struct GestureRow: Equatable, Sendable {
@@ -80,9 +83,9 @@ public final class LiveModel: @unchecked Sendable {
     private var background = false
     /// LIVE-5: the app is in front (from `.active` until the background; `.inactive` on the way changes nothing).
     private var inFront = false
-    /// LIVE-5: the kinds whose Stop was tapped: not started on their own until the next return to the front, or their
-    /// Start (review F4).
-    private var held: Set<LiveKind> = []
+    /// LIVE-5: the Motion screen's Stop was tapped: motion does not start on its own until the next return to the front,
+    /// its Start, or the screen opened again (review F4).
+    private var motionHeld = false
     /// LIVE-5: the Motion screen is open: it takes the ring for motion.
     private var motionOpen = false
     /// LIVE-5: kinds whose last end cannot clear by itself: not started on their own until the next return to the front.
@@ -175,6 +178,7 @@ public final class LiveModel: @unchecked Sendable {
                 if running != nil { return stopping ? runTask.map(Next.wait) ?? .refused : .refused }
                 guard let made = make() else {
                     setMessage(kind, "Pair a ring first.")
+                    if kind == .heartRate { heart.canTryAgain = true }
                     return .refused
                 }
                 running = kind
@@ -221,7 +225,9 @@ public final class LiveModel: @unchecked Sendable {
             let text = Self.text(summary.end, kind) + (retry == nil ? "" : " " + Self.again)
             // Nothing measured stays on the page once the session ended (the app switcher's snapshot too).
             switch kind {
-            case .heartRate: (heart.running, heart.message, heart.bpm) = (false, text, nil)
+            case .heartRate:
+                (heart.running, heart.message, heart.bpm) = (false, text, nil)
+                heart.canTryAgain = blocked.contains(.heartRate)
             case .motion:
                 (motion.running, motion.message, motion.trace) = (false, text, [])
                 if recognizer.teaching != nil {
@@ -247,7 +253,7 @@ public final class LiveModel: @unchecked Sendable {
     /// LIVE-5, under the lock, as a session ends: tried again after the back-off while the app is in front and not
     /// held, if its end can clear by itself (`retries`); else the kind waits for the next return to the front.
     private func plan(_ kind: LiveKind, _ summary: LiveSummary) -> (ms: UInt64, number: Int)? {
-        guard inFront, !background, !held.contains(kind), summary.end != .stopped else { return nil }
+        guard inFront, !background, !holds(kind), summary.end != .stopped else { return nil }
         guard Self.retries(summary.end) else {
             blocked.insert(kind)
             return nil
@@ -269,13 +275,13 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     /// LIVE-5: starts what is wanted now unless it runs: motion while the Motion screen is open, else heart rate. Nothing
-    /// while the app is not in front, after Stop, or for a kind whose last end cannot clear by itself. A session still
+    /// while the app is not in front, for motion after its Stop, or for a kind whose last end cannot clear by itself. A session still
     /// stopping is waited for (`start`).
     private func ensure() {
         let wanted: (kind: LiveKind, asked: Int)? = lock.withLock {
             guard inFront, !background else { return nil }
             let kind: LiveKind = motionOpen ? .motion : .heartRate
-            guard !held.contains(kind), !blocked.contains(kind), running == nil || stopping else { return nil }
+            guard !holds(kind), !blocked.contains(kind), running == nil || stopping else { return nil }
             retryNumber += 1   // a retry planned before does nothing
             return (kind, stops)
         }
@@ -283,19 +289,22 @@ public final class LiveModel: @unchecked Sendable {
         Task { await self.start(wanted.kind, asked: wanted.asked) }
     }
 
-    /// The Stop button (shown while a session runs): the session stops, a start still waiting begins nothing, and its
-    /// kind (else the one wanted now) does not start on its own until the next return to the front or its Start (LIVE-5;
-    /// review F4: per kind, so a Stop of heart rate does not keep the Motion screen from motion, nor the reverse).
+    /// Under the lock.
+    private func holds(_ kind: LiveKind) -> Bool { kind == .motion && motionHeld }
+
+    /// The Motion screen's Stop button (shown while a session runs): the session stops, a start still waiting begins
+    /// nothing, and motion does not start on its own until the next return to the front, its Start or the screen opened
+    /// again (LIVE-5, review F4). Heart rate has no Stop.
     public func stop() {
-        lock.withLock { _ = held.insert(running ?? (motionOpen ? .motion : .heartRate)) }
+        lock.withLock { motionHeld = motionOpen }
         halt()
     }
 
-    /// LIVE-5, the Start button of `kind`'s screen (the heart rate card, the Motion screen): what is wanted starts
-    /// again, also when its last end could not clear by itself.
+    /// LIVE-5, the heart rate card's "Try again" and the Motion screen's Start: what is wanted starts again, also when its
+    /// last end could not clear by itself.
     public func resume(_ kind: LiveKind) {
         lock.withLock {
-            held.remove(kind)
+            if kind == .motion { motionHeld = false }
             blocked.remove(kind)
             failures = 0
         }
@@ -309,13 +318,13 @@ public final class LiveModel: @unchecked Sendable {
         ensure()
     }
 
-    /// LIVE-5: the Motion screen opened (it takes the ring for motion) or was left (heart rate comes back, unless held).
+    /// LIVE-5: the Motion screen opened (it takes the ring for motion) or was left (heart rate comes back).
     /// Review F4: a Stop on the Motion screen holds motion while the screen is open; leaving it lets that go.
     public func motionScreen(open: Bool) {
         let changed: Bool = lock.withLock {
             guard motionOpen != open else { return false }
             motionOpen = open
-            if !open { held.remove(.motion) }
+            motionHeld = false
             failures = 0
             return true
         }
@@ -345,7 +354,7 @@ public final class LiveModel: @unchecked Sendable {
             let front = active && !inFront
             if active { inFront = true }
             if background { inFront = false }
-            if front { (held, blocked, failures) = ([], [], 0) }
+            if front { (motionHeld, blocked, failures) = (false, [], 0) }
             return front
         }
         if background { halt() }
@@ -398,6 +407,14 @@ public final class LiveModel: @unchecked Sendable {
         }
         saveActions()
         notify()
+    }
+
+    /// The sheet's "Run it now": the Shortcut `name` once, through the same URL and opener as a gesture's. The owner's own
+    /// tap, so the switch and the gestures' cooldown do not count. Blank does nothing.
+    public func runShortcut(_ name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = GestureActions.url(running: trimmed) else { return }
+        openURL(url)
     }
 
     /// GEST-3: the "Run Shortcuts" switch: off, gestures are only shown (trying or teaching them runs nothing).
@@ -564,7 +581,7 @@ public final class LiveModel: @unchecked Sendable {
         case .busy: return "The ring is busy syncing."
         case .noRing: return "Pair a ring first."
         case .latched: return "Ring sync is stopped; the Ring tab says why."
-        case .connectFailed: return "The ring could not be reached. Keep it near the phone and try again."
+        case .connectFailed: return "The ring could not be reached. Keep it near the phone."
         case .authFailed: return "The ring did not accept this phone's key."
         case .guardRefused: return "The app refused to send a command to the ring."
         case .stateFailed: return "The app could not save its state, so nothing was started."
@@ -572,21 +589,39 @@ public final class LiveModel: @unchecked Sendable {
     }
 }
 
+/// The sheet a tap on a gesture opens (LiveViews.swift `ShortcutSheet`). It owns the gesture's name, so Save has it in
+/// whatever order SwiftUI dismisses; the alert before read it from a state its own dismissal cleared.
+public struct ShortcutEdit: Identifiable, Equatable, Sendable {
+    public let gesture: String
+    /// The Shortcut it has now, "" for none: what the field starts with.
+    public let current: String
+    public var id: String { gesture }
+
+    public init(_ row: LiveModel.GestureRow) { (gesture, current) = (row.name, row.shortcut ?? "") }
+
+    public var title: String { "Shortcut for \(gesture)" }
+    public static let steps = "First make the shortcut in Apple's Shortcuts app. Then type its exact name here. Your gestures do not appear in the Shortcuts app."
+    public static let runNote = "Runs the shortcut with the name above, so you can check it. To run it by gesture, save it and turn on Run Shortcuts on the Motion screen."
+
+    /// Blank clears it.
+    public func save(_ typed: String, to model: LiveModel) { model.setShortcut(typed, for: gesture) }
+}
+
 /// LIVE-4: what the live heart rate card says (LiveViews.swift `LiveHeartRateCard`), on the Ring menu's screen and at the
 /// top of every heart rate metric page.
 public struct LiveCardFace: Equatable, Sendable {
     /// "Live now" while a session runs, so the number is never taken for the day's value.
     public let title: String
-    /// The rate, "–" before there is one; nil while no session runs: the card is then one quiet line and Start.
+    /// The rate, "–" before there is one; nil while no session runs: the card is then one quiet line.
     public let bpm: String?
     public let line: String?
-    /// Stop while true, else Start.
-    public let running: Bool
+    /// The card's one button: only when live does not run and will not start again by itself. Never a Stop.
+    public let button: String?
 
     public init(_ page: LiveModel.HeartRatePage) {
-        running = page.running
-        title = running ? "Live now" : "Live heart rate"
-        bpm = running ? page.bpm.map { "\($0)" } ?? "–" : nil
+        title = page.running ? "Live now" : "Live heart rate"
+        button = !page.running && page.canTryAgain ? "Try again" : nil
+        bpm = page.running ? page.bpm.map { "\($0)" } ?? "–" : nil
         line = page.message
     }
 

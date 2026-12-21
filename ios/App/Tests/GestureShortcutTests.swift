@@ -75,6 +75,55 @@ final class GestureShortcutTests: XCTestCase {
         XCTAssertEqual(GestureStore(files: files).loadActions(), GestureActions())
     }
 
+    /// UI-FIX-1: the sheet owns its gesture's name, so what it saves reaches that gesture alone, whatever the screen's own
+    /// state is by then (the alert read the name from a state its dismissal cleared).
+    func testTheSheetSavesForItsOwnGesture() throws {
+        let files = LiveMemoryFiles()
+        let model = LiveModel(make: { nil }, store: GestureStore(files: files))
+        var editing: ShortcutEdit? = ShortcutEdit(model.motionPage.gestures.first { $0.name == Gestures.flick }!)
+        let sheet = try XCTUnwrap(editing)
+        editing = nil   // dismissed first, then the button's action
+        XCTAssertNil(editing)
+        XCTAssertEqual([sheet.title, sheet.current], ["Shortcut for \(Gestures.flick)", ""])
+        sheet.save(" Lights & Music ", to: model)
+        XCTAssertEqual(GestureStore(files: files).loadActions().shortcuts, [Gestures.flick: "Lights & Music"])
+        let again = ShortcutEdit(model.motionPage.gestures.first { $0.name == Gestures.flick }!)
+        XCTAssertEqual(again.current, "Lights & Music", "the field starts with it")
+        again.save("", to: model)
+        XCTAssertEqual(GestureStore(files: files).loadActions().shortcuts, [:])
+
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/UI/LiveViews.swift")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { throw XCTSkip("LiveViews.swift is not readable here") }
+        let views = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        XCTAssertTrue(views.contains(".onTapGesture { editing = ShortcutEdit(row) }"))
+        XCTAssertTrue(views.contains(".sheet(item: $editing) { ShortcutSheet(edit: $0, model: model) }"))
+        XCTAssertTrue(views.contains("Button(\"Save\") { edit.save(typed, to: model) dismiss() }"))
+        XCTAssertTrue(views.contains("Button(\"Run it now\") { model.runShortcut(typed) }"))
+        XCTAssertFalse(views.contains(".alert(\"Shortcut\""))
+        // "Name the gesture" reads the typed name from a state its dismissal does not clear.
+        XCTAssertTrue(views.contains(".alert(\"Name the gesture\", isPresented: $naming) { TextField(\"Name\", text: $name) Button(\"Teach\") { model.teach(name) }"))
+    }
+
+    /// UI-FIX-1: "Run it now" opens the typed name once per tap, with the switch off, nothing saved and no session, and
+    /// also right after a gesture's open (its cooldown is the gestures').
+    func testRunItNowOpensOneURLWithTheSwitchOff() async {
+        let opened = Opened(), files = LiveMemoryFiles()
+        let model = LiveModel(make: { nil }, store: GestureStore(files: files), openURL: { opened.open($0) }, now: { opened.now })
+        model.runShortcut("  ")
+        XCTAssertEqual(opened.urls, [], "blank")
+        model.runShortcut(" Lights & Music ")
+        XCTAssertEqual(opened.urls, [Self.expected])
+        XCTAssertFalse(model.motionPage.runShortcuts)
+        XCTAssertEqual(GestureStore(files: files).loadActions(), GestureActions(), "it saves nothing")
+        await running { r in
+            r.fake.send(Self.still(3.5) + Self.doubleTap + Self.still(1))
+            XCTAssertEqual(r.opened.urls.count, 1)
+            r.model.runShortcut("Lights & Music")
+            XCTAssertEqual(r.opened.urls, [Self.expected, Self.expected], "inside the cooldown")
+            XCTAssertTrue(r.log.lines.allSatisfy { !$0.contains("Lights") })
+        }
+    }
+
     /// Forgetting a taught gesture drops its Shortcut: a gesture taught later under the name does not inherit it.
     func testForgettingATaughtGestureDropsItsShortcut() throws {
         let files = LiveMemoryFiles()
