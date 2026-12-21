@@ -35,7 +35,7 @@ struct MetricView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.gap) {
                 // LIVE-4: the ring's live heart rate above the day's, started as the page opens (LiveViews.swift).
-                if LiveCardFace.offered(route) { LiveHeartRateCard(model: live).task { await live.start(.heartRate) } }
+                if LiveCardFace.offered(route) { LiveHeartRateCard(model: live, startsAtOnce: true) }
                 DetailSection(face: face, dashboard: dashboard, perform: { dashboard.perform($0, paths: paths, connect: connect) }) {
                     if let metric = face.metric.map({ MetricFace($0) }) { MetricContent(metric: metric, days: $days) }
                 }

@@ -59,6 +59,8 @@ public final class LiveModel: @unchecked Sendable {
     private var canSave: Bool
     private var current: LiveStreaming?
     private var running: LiveKind?
+    /// LIVE-4: the card that started the running session, so another card leaving does not stop it (`stop(owner:)`).
+    private var owner: UUID?
     private var heart = HeartRatePage()
     private var motion = MotionPage()
     private var recognizer: MotionRecognizer
@@ -87,7 +89,7 @@ public final class LiveModel: @unchecked Sendable {
     public var isRunning: Bool { lock.withLock { running != nil } }
 
     /// Starts a session of `kind` unless one runs. Returns once it has ended.
-    public func start(_ kind: LiveKind) async {
+    public func start(_ kind: LiveKind, owner: UUID? = nil) async {
         let session: LiveStreaming? = lock.withLock {
             guard running == nil else { return nil }
             guard let made = make() else {
@@ -96,6 +98,7 @@ public final class LiveModel: @unchecked Sendable {
             }
             running = kind
             current = made
+            self.owner = owner
             recentBeats = []
             switch kind {
             case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
@@ -109,6 +112,7 @@ public final class LiveModel: @unchecked Sendable {
         lock.withLock {
             running = nil
             current = nil
+            self.owner = nil
             recentBeats = []
             let text = Self.text(summary.end, kind)
             // Nothing measured stays on the page once the session ended (the app switcher's snapshot too).
@@ -128,6 +132,12 @@ public final class LiveModel: @unchecked Sendable {
     /// The Stop button, leaving the screen, the app going to the background.
     public func stop() {
         lock.withLock { current }?.stop()
+    }
+
+    /// LIVE-4: a card going away stops the session only if that card started it: on a tab switch SwiftUI may show the
+    /// other tab's card (which starts its own) before the old one goes.
+    public func stop(owner: UUID) {
+        lock.withLock { self.owner == owner ? current : nil }?.stop()
     }
 
     /// The scene's phase (OuraRingApp): the background stops the session (foreground only).

@@ -8,15 +8,19 @@ import RingCore
 import SwiftUI
 
 /// LIVE-4: the live heart rate card (LiveCardFace), on the Ring menu's screen and at the top of every heart rate metric
-/// page. Start and Stop, the pulse on each valid beat; the session stops when the card goes. Hidden unless the app is in
+/// page. Start and Stop, the pulse on each valid beat; the session this card started stops when it goes. Hidden unless the app is in
 /// front, so the app switcher's snapshot shows no reading (as the dashboard's screens).
 struct LiveHeartRateCard: View {
     let model: LiveModel
+    /// A metric page's card starts the session as it opens; the Ring menu's waits for Start.
+    let startsAtOnce: Bool
+    @State private var owner = UUID()
     @StateObject private var redraw: Redraw
     @Environment(\.scenePhase) private var scenePhase
 
-    init(model: LiveModel) {
+    init(model: LiveModel, startsAtOnce: Bool = false) {
         self.model = model
+        self.startsAtOnce = startsAtOnce
         _redraw = StateObject(wrappedValue: Redraw(model.onChange))
     }
 
@@ -47,12 +51,13 @@ struct LiveHeartRateCard: View {
             if face.running {
                 Button("Stop") { model.stop() }.buttonStyle(.bordered)
             } else {
-                Button("Start") { Task { await model.start(.heartRate) } }.buttonStyle(.borderedProminent)
+                Button("Start") { Task { await model.start(.heartRate, owner: owner) } }.buttonStyle(.borderedProminent)
             }
         }
         .privacySensitive()
         .opacity(scenePhase == .active ? 1 : 0)
-        .onDisappear { model.stop() }
+        .task { if startsAtOnce { await model.start(.heartRate, owner: owner) } }
+        .onDisappear { model.stop(owner: owner) }
     }
 }
 

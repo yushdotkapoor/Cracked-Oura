@@ -429,6 +429,24 @@ final class LiveModelTests: XCTestCase {
         return made
     }
 
+    /// LIVE-4: a card leaving stops only the session it started; the other tab's card, shown first, keeps its own.
+    func testACardLeavingStopsOnlyItsOwnSession() async {
+        let fake = FakeLive(waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let metricPage = UUID(), ringScreen = UUID()
+        let run = Task { await model.start(.heartRate, owner: metricPage) }
+        while !fake.played { await Task.yield() }
+        await model.start(.heartRate, owner: ringScreen)   // refused at once: one session at a time
+        model.stop(owner: ringScreen)
+        XCTAssertEqual(fake.stops, 0, "the other card's session goes on")
+        model.stop(owner: metricPage)
+        await run.value
+        XCTAssertEqual(fake.stops, 1)
+        model.stop(owner: metricPage)   // after its end: nothing to stop
+        XCTAssertEqual(fake.stops, 1)
+        XCTAssertEqual(LiveCardFace(model.heartRate), expected("Live heart rate", nil, "Stopped.", false))
+    }
+
     /// LIVE-4: the Ring tab's screen and a metric page's card both redraw: every observer is told.
     func testEveryObserverIsTold() async {
         let fake = FakeLive(waitsForStop: true)
@@ -601,10 +619,12 @@ final class LiveModelTests: XCTestCase {
         XCTAssertEqual(views.components(separatedBy: ".padding(Theme.Space.page) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0) }").count - 1, 1,
                        "Motion's whole content")
         // LIVE-4: the heart rate card hides itself, wherever it is drawn, and stops the session when it goes.
-        XCTAssertTrue(views.contains(".privacySensitive() .opacity(scenePhase == .active ? 1 : 0) .onDisappear { model.stop() } } }"))
-        XCTAssertTrue(views.contains("VStack(alignment: .leading, spacing: Theme.Space.l) { LiveHeartRateCard(model: model)"), "the Ring menu's screen")
+        XCTAssertTrue(views.contains(".privacySensitive() .opacity(scenePhase == .active ? 1 : 0) "
+            + ".task { if startsAtOnce { await model.start(.heartRate, owner: owner) } } .onDisappear { model.stop(owner: owner) } } }"))
+        XCTAssertTrue(views.contains("Button(\"Start\") { Task { await model.start(.heartRate, owner: owner) } }"))
+        XCTAssertTrue(views.contains("VStack(alignment: .leading, spacing: Theme.Space.l) { LiveHeartRateCard(model: model) Text("), "the Ring menu's screen, Start only")
         XCTAssertTrue(try source("MetricView.swift").contains(
-            "if LiveCardFace.offered(route) { LiveHeartRateCard(model: live).task { await live.start(.heartRate) } } DetailSection("), "above the hero")
+            "if LiveCardFace.offered(route) { LiveHeartRateCard(model: live, startsAtOnce: true) } DetailSection("), "above the hero")
         XCTAssertTrue(try source("OuraRingApp.swift").contains("screens.live.phaseChanged(background: phase == .background)"))
     }
 
