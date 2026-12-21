@@ -71,36 +71,43 @@ final class GestureSegmentationTests: XCTestCase {
         XCTAssertEqual(seen, [], "nothing at or before the cap")
         XCTAssertEqual(r.stats.capped, 1)
         XCTAssertEqual(r.stats.ended, 0)
-        let swinging = Self.turn(1) { _ in 0 } + Self.turn(20) { u in 25 * sin(2 * .pi * 20 * u) }   // ±25 degrees at 1 Hz
+        // ±25 degrees at 1 Hz, then still: its tail after the last cap is the same activity.
+        let swinging = Self.turn(1) { _ in 0 } + Self.turn(20) { u in 25 * sin(2 * .pi * 20 * u) } + Self.turn(2) { _ in 0 }
         XCTAssertEqual(detections(swinging, &r), [], "an arm swing")
+        XCTAssertGreaterThan(r.stats.ended, 0, "it stopped")
     }
 
-    /// Walking: 2 Hz along x at 0.35 and 0.5 g for 20 s, from every phase of a cycle. No gesture; each motion is
-    /// capped, and the gravity estimate after a cap is the low-pass alone (a cap's quiet tail of 1-11 samples is no
-    /// held pose to snap to).
+    /// Walking: 2 Hz along x at 0.35 and 0.5 g for 20, 10 and 6 s, from every phase of a cycle, then 2 s still. No
+    /// gesture: the capped motions give none, nor does the tail after the last cap that ends when the owner stops. The
+    /// gravity estimate after a cap is the low-pass alone (a cap's quiet tail of 1-11 samples is no held pose). A real
+    /// wave once the owner stood still is a Wave.
     func testWalkingIsNoGestureAndACapLeavesGravityTheLowPass() throws {
-        for amplitude in [0.35, 0.5] {
-            for delay in 0 ..< 25 {
-                let n = Int(20 * Self.hz)
-                let samples = [AcmSample](repeating: Self.pose(0), count: Int(Self.hz) + delay) + (0 ..< n).map { i in
-                    AcmSample(x: Int16((amplitude * sin(2 * .pi * 2 * Double(i) / Self.hz) * 1000).rounded()), y: 0, z: 1000)
-                }
-                var r = MotionRecognizer()
-                var lowPass: Vec3?
-                var caps = 0
-                for sample in samples {
-                    let g = Vec3(Double(sample.x), Double(sample.y), Double(sample.z)) / 1000
-                    let before = lowPass ?? g
-                    lowPass = before + (g - before) * 0.02
-                    if case .detected(let d)? = r.add(sample) { XCTFail("\(amplitude) g, delay \(delay): \(d.name)") }
-                    if r.stats.capped > caps {
-                        caps = r.stats.capped
-                        let off = try XCTUnwrap(r.gravity) - XCTUnwrap(lowPass)
-                        XCTAssertLessThan((off * off).sum().squareRoot(), 1e-9, "\(amplitude) g, delay \(delay), cap \(caps)")
+        for seconds in [20.0, 10, 6] {
+            for amplitude in [0.35, 0.5] {
+                for delay in 0 ..< 25 {
+                    let what = "\(seconds) s at \(amplitude) g, delay \(delay)"
+                    let n = Int(seconds * Self.hz)
+                    let samples = [AcmSample](repeating: Self.pose(0), count: Int(Self.hz) + delay) + (0 ..< n).map { i in
+                        AcmSample(x: Int16((amplitude * sin(2 * .pi * 2 * Double(i) / Self.hz) * 1000).rounded()), y: 0, z: 1000)
+                    } + Self.turn(2) { _ in 0 }
+                    var r = MotionRecognizer()
+                    var lowPass: Vec3?
+                    var caps = 0
+                    for sample in samples {
+                        let g = Vec3(Double(sample.x), Double(sample.y), Double(sample.z)) / 1000
+                        let before = lowPass ?? g
+                        lowPass = before + (g - before) * 0.02
+                        if case .detected(let d)? = r.add(sample) { XCTFail("\(what): \(d.name)") }
+                        if r.stats.capped > caps {
+                            caps = r.stats.capped
+                            let off = try XCTUnwrap(r.gravity) - XCTUnwrap(lowPass)
+                            XCTAssertLessThan((off * off).sum().squareRoot(), 1e-9, "\(what), cap \(caps)")
+                        }
                     }
+                    XCTAssertEqual(caps, n / MotionRecognizer.longest, what)
+                    XCTAssertEqual(r.stats.ended, 1, "\(what): the tail ended when the walking stopped")
+                    XCTAssertEqual(detections(Self.wave(endingOff: 0), &r), [Gestures.wave], "\(what): a wave after standing still")
                 }
-                XCTAssertGreaterThanOrEqual(caps, 4, "\(amplitude) g, delay \(delay)")
-                XCTAssertEqual(r.stats.ended, 0, "\(amplitude) g, delay \(delay)")
             }
         }
     }

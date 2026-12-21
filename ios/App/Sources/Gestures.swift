@@ -2,12 +2,13 @@
 //
 // The stream is cut into motions: a motion starts when the movement (the sample minus a slow gravity estimate) passes
 // 0.15 g and ends after 240 ms below it (or back at the pose it started from), or is cut at 4 s with no gesture (that
-// is walking or an arm swing). GEST-0: the gravity estimate is a low-pass (~1 s) updated on every sample, so a hand
-// that ends in another pose than it started makes that pose the new rest and the motion ends; before, it followed only
-// while still, and a motion ending ~9 degrees off never ended and was thrown away at 4 s. Each motion is then, in this order: a taught gesture
-// when its DTW distance to one of the gesture's recordings is within the gesture's threshold (the closest one wins);
-// a double tap (two spikes over 1 g, 80-450 ms apart); a wave (at least four swings over ±0.3 g on its main axis); a
-// flick (one spike over 1.5 g in a short motion). A snap is not told from a tap, and letters drawn in the air need a gyroscope.
+// is walking or an arm swing; so is the motion straight after the cut, up to the next 240 ms still). GEST-0: the
+// gravity estimate is a low-pass (~1 s) updated on every sample, so a hand that ends in another pose than it started
+// makes that pose the new rest and the motion ends; before, it followed only while still, and a motion ending ~9
+// degrees off never ended and was thrown away at 4 s. Each motion is then, in this order: a taught gesture when its DTW
+// distance to one of the gesture's recordings is within the gesture's threshold (the closest one wins); a double tap
+// (two spikes over 1 g, 80-450 ms apart); a wave (at least four swings over ±0.3 g on its main axis); a flick (one
+// spike over 1.5 g in a short motion). A snap is not told from a tap, and letters drawn in the air need a gyroscope.
 //
 // shortcut: the built-in thresholds are from the literature, not from a Ring 5; tune them from the owner's first sessions.
 
@@ -133,6 +134,8 @@ public struct MotionRecognizer: Sendable {
     private var quiet = 0
     /// The gravity estimate when the motion began.
     private var rest = Vec3.zero
+    /// A motion was capped and no full quiet run has come since: what follows is the same activity.
+    private var afterCap = false
     /// GEST-0: the session's evidence (`Stats.line`); LiveModel starts each Motion session with a new recognizer.
     public var stats = Stats()
 
@@ -180,7 +183,7 @@ public struct MotionRecognizer: Sendable {
             // Too long for one gesture: continuous activity (walking, an arm swing), no gesture. The next motion starts
             // afresh; the gravity estimate stays the low-pass, a short quiet tail is no held pose.
             if motion.count >= Self.longest {
-                (motion, dynamic, quiet) = ([], [], 0)
+                (motion, dynamic, quiet, afterCap) = ([], [], 0, true)
                 stats.capped += 1
             }
             return nil
@@ -190,6 +193,10 @@ public struct MotionRecognizer: Sendable {
         (motion, dynamic, quiet) = ([], [], 0)
         stats.ended += 1
         stats.peaks.append(doneDynamic.map { ($0 * $0).sum().squareRoot() }.max() ?? 0)
+        if afterCap {   // the tail of capped activity (the owner stopping walking): no gesture, no recording
+            afterCap = false
+            return nil
+        }
         let output = finish(done, doneDynamic)
         if case .detected(let found)? = output { stats.detections[found.confidence == nil ? found.name : Stats.taught, default: 0] += 1 }
         return output
