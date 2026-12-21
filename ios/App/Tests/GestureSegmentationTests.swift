@@ -143,14 +143,16 @@ final class GestureSegmentationTests: XCTestCase {
         final class Fakes: @unchecked Sendable {
             private let lock = NSLock()
             private var all: [FakeLive] = []
+            var count: Int { lock.withLock { all.count } }
             var last: FakeLive? { lock.withLock { all.last } }
             func make() -> FakeLive { lock.withLock { all.append(FakeLive(waitsForStop: true)); return all.last! } }
         }
         let fakes = Fakes(), log = RecordingLog()
         let model = LiveModel(make: { fakes.make() }, store: GestureStore(files: LiveMemoryFiles()), log: log)
         func session(_ samples: [AcmSample]) async {
+            let made = fakes.count
             let run = Task { await model.start(.motion) }
-            while !(fakes.last?.played ?? false) { await Task.yield() }
+            while fakes.count == made || !(fakes.last?.played ?? false) { await Task.yield() }   // this session's fake
             fakes.last?.send(samples)
             model.stop()
             await run.value
