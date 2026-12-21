@@ -225,18 +225,20 @@ final class GestureRecorderTests: XCTestCase {
 
     /// The screen left and opened again while the old session is still ending: motion comes next, not heart rate.
     func testOpenedAgainAtOnceItStillGetsMotion() async throws {
-        let w = World()
-        await w.open()
-        let old = try XCTUnwrap(w.lives.last), before = w.lives.count
-        old.stopsSlowly = true
-        w.recorder.close()
-        w.recorder.open()
-        for _ in 0 ..< 2000 { await Task.yield() }
-        old.stopsSlowly = false
-        old.stop()
-        await waitUntil("the next session") { w.lives.count > before && w.lives.last?.played == true }
-        XCTAssertEqual(w.lives.last?.runs, [.motion])
-        await w.end()
+        for _ in 0 ..< 25 {   // which of two waiting starts goes first is the scheduler's choice
+            let w = World()
+            await w.open()
+            let old = try XCTUnwrap(w.lives.last), before = w.lives.count
+            old.stopsSlowly = true
+            w.recorder.close()
+            w.recorder.open()
+            for _ in 0 ..< 200 { await Task.yield() }
+            old.stopsSlowly = false
+            old.stop()
+            await waitUntil("the next session") { w.lives.count > before && w.lives.last?.played == true }
+            XCTAssertEqual(w.lives.last?.runs, [.motion])
+            await w.end()
+        }
     }
 
     /// Any one step fits a session with the margin.
