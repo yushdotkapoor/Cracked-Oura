@@ -33,6 +33,9 @@ Ring upload (design B1, C and A5):
                                                          Record a reset ring for one phone to set up again
     python -m backend.src.cli ring diag [<device>] [--delete]  Print (or delete) the sync log a phone sent
                                                          (exit 3: no log, or no such device)
+    python -m backend.src.cli ring export-gestures <file>      Write the gesture recordings to a new private file
+    python -m backend.src.cli ring delete-gestures             Delete them, after a typed confirmation
+                                                         (both exit 3: no recordings)
 
 Import an Oura export ZIP, and the failed imports kept for retry (through the running service):
     python -m backend.src.cli import <path-to-zip> [--url URL] [--password-stdin]
@@ -76,6 +79,7 @@ from urllib.parse import urlsplit
 from backend.src.api import auth
 from backend.src.ring import devices as ring_devices
 from backend.src.ring import keys as ring_keys
+from backend.src.ring import recordings
 from backend.src.ring import role as ring_role
 from backend.src.ring import synclog
 
@@ -127,7 +131,7 @@ def _cmd_status(_args: argparse.Namespace) -> int:
 # --- Ring upload: role, device tokens, ring keys (design B1, B2, C, A5; WP2k) -------------------
 #
 # Exit codes: 0 done; 1 refused or failed (the message says why, on stderr); 3 `revoke-device` or `diag` found no
-# device of that name, or `diag` no log; 130 cancelled at a prompt. A ring key is printed by `show-key` only,
+# device of that name, `diag` no log, or `export-gestures` or `delete-gestures` no recordings; 130 cancelled at a prompt. A ring key is printed by `show-key` only,
 # after the owner typed the serial; it is read at no-echo prompts only, and no message ever contains it. No
 # file lock is held while a prompt waits for the owner: the commands ask first and write afterwards.
 
@@ -1399,6 +1403,72 @@ def _delete_sync_logs(device_id: Optional[str]) -> int:
     return 0
 
 
+_NO_RECORDINGS = "No gesture recordings are stored. On the phone: Ring, Motion, Record gestures, then Send."
+
+
+def _in_git_repository(path: Path) -> bool:
+    """Whether `path`, its links followed, lies under a directory with a `.git` (a worktree's is a file)."""
+    return any(os.path.lexists(parent / ".git") for parent in path.resolve().parents)
+
+
+def _cmd_ring_export_gestures(args: argparse.Namespace) -> int:
+    if _refuse_root("export-gestures"):
+        return 1
+    out = Path(args.file)
+    if _in_git_repository(out):
+        return _error(f"{out} lies inside a git repository. The recordings must never be committed: name a file "
+                      "outside it.")
+    try:
+        found = recordings.stored()
+    except ValueError:
+        return _error("A stored recording is damaged; nothing was written. `ring delete-gestures` can delete it.")
+    except OSError as e:
+        return _error(f"The recordings could not be read ({e.__class__.__name__}).")
+    if not found:
+        print(_NO_RECORDINGS, file=sys.stderr)
+        return EXIT_NO_SUCH_DEVICE
+    text = json.dumps({"v": recordings.VERSION,
+                       "recordings": [{"received_at_ms": r.received_at_ms, "steps": r.steps} for r in found]},
+                      separators=(",", ":"))
+    try:
+        _write_new_private_file(out, text + "\n")
+    except FileExistsError:
+        return _error(f"{out} already exists; nothing was written.")
+    except OSError as e:
+        return _error(f"The recordings could not be written to {out} ({e.__class__.__name__}).")
+    print(f"{len(found)} recording{'' if len(found) == 1 else 's'} written to {out} (mode 0600). Delete the file, and "
+          "the server's copy with `ring delete-gestures`, once the gestures are tuned.")
+    return 0
+
+
+def _cmd_ring_delete_gestures(_args: argparse.Namespace) -> int:
+    if _refuse_root("delete-gestures"):
+        return 1
+    try:
+        files = recordings.files()
+        try:
+            steps = {r.name: r for r in recordings.stored()}
+        except ValueError:  # a damaged one is deleted too, shown by its size only
+            steps = {}
+        if not files:
+            print(_NO_RECORDINGS, file=sys.stderr)
+            return EXIT_NO_SUCH_DEVICE
+        print("These gesture recordings will be deleted:")
+        for name, size in files.items():
+            shown = steps.get(name)
+            what = (f"received {_when(shown.received_at_ms)}: {', '.join(s['label'] for s in shown.steps)}"
+                    if shown else "steps not read")
+            print(f"  {what} ({size:,} bytes)")
+        if _ask("Type delete to delete them: ").strip() != "delete":
+            return _error("Not confirmed; nothing was deleted.")
+        count = recordings.delete(list(files))
+    except OSError as e:
+        return _error(f"The recordings could not be read or deleted ({e.__class__.__name__}).")
+    print(f"Deleted {count} file{'' if count == 1 else 's'}. Backups never held them. A file made by "
+          "`ring export-gestures` is yours to delete.")
+    return 0
+
+
 def _printable(text: str) -> str:
     """`text` with each C0 or C1 control character and DEL shown as \\xNN, so an attribute a device sent at
     registration cannot drive the owner's terminal (final audit server-upload-2)."""
@@ -1968,6 +2038,15 @@ def _add_ring_commands(commands) -> None:
                       help="the phone's name in `ring list-devices` (default: the newest log of a phone not revoked)")
     diag.add_argument("--delete", action="store_true", help="delete that phone's log, or every log without a name")
     diag.set_defaults(func=_cmd_ring_diag)
+
+    export_gestures = ring_commands.add_parser(
+        "export-gestures", help="write the gesture recordings to a new private file (exit code 3: none)")
+    export_gestures.add_argument("file", help="a file that does not exist yet, outside every git repository")
+    export_gestures.set_defaults(func=_cmd_ring_export_gestures)
+
+    delete_gestures = ring_commands.add_parser(
+        "delete-gestures", help="show and delete the gesture recordings, after a typed confirmation (exit code 3: none)")
+    delete_gestures.set_defaults(func=_cmd_ring_delete_gestures)
 
 
 def _add_import_command(commands) -> None:
