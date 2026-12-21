@@ -24,7 +24,7 @@ from .devtools.score_agreement import MAIN_NIGHTS
 from .ring.intervals import first_cutover_local, intervals
 from .scores import constants as c
 from .scores.night import lookback
-from .scores.readiness import deviation
+from .scores.readiness import deviation, low_to_wake
 
 SCORED = ("sleep", "readiness")
 COMPONENTS = (*SCORED, "activity")  # activity: measurements only, its score waits for its gate (3.8, D2)
@@ -37,8 +37,8 @@ _NIGHTS = f"SELECT * FROM ({MAIN_NIGHTS}) WHERE day BETWEEN ? AND ?"
 LABELS = {
     "total_sleep": "Total sleep", "efficiency": "Efficiency", "latency": "Latency", "restfulness": "Restfulness",
     "timing": "Timing", "resting_heart_rate": "Resting heart rate", "hrv_balance": "HRV balance",
-    "body_temperature": "Body temperature", "early_hrv": "Early-night HRV", "sleep_balance": "Sleep balance",
-    "previous_night": "Previous night",
+    "body_temperature": "Body temperature", "early_hrv": "Early-night HRV", "recovery_index": "Recovery index",
+    "sleep_balance": "Sleep balance", "previous_night": "Previous night",
 }
 REQUIRED = {"sleep": ("total_sleep",), "readiness": c.READINESS_REQUIRED}
 NO_NIGHT = "No night recorded"
@@ -111,11 +111,12 @@ def _inputs(kind: str, day: date, found: dict) -> dict:
         return {"total_sleep": (_round(n.get("tst_s")), "s"), "efficiency": (_round(n.get("efficiency"), 1), "%"),
                 "latency": (_round(n.get("latency_s")), "s"), "restfulness": (_round(n.get("waso_s")), "s"),
                 "timing": (mid.strftime("%H:%M") if mid else None, "clock")}
-    ln, early = n.get("ln_rmssd"), n.get("early_ln_rmssd")
+    ln, early, recovery = n.get("ln_rmssd"), n.get("early_ln_rmssd"), low_to_wake(n)
     return {"resting_heart_rate": (_round(n.get("lowest_hr")), "bpm"),
             "hrv_balance": (_round(math.exp(ln)) if ln is not None else None, "ms"),
             "body_temperature": (_round(deviation(day, found), 2), "°C"),
             "early_hrv": (_round(math.exp(early)) if early is not None else None, "ms"),
+            "recovery_index": (_round(recovery.total_seconds()) if recovery is not None else None, "s"),
             "sleep_balance": (None, None), "previous_night": (None, None)}
 
 

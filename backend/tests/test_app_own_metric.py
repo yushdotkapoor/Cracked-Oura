@@ -77,9 +77,9 @@ def test_the_page_is_ours_with_our_usual_range(bodies):
     assert (page["id"], page["label"], page["description"], page["category"], page["higher_is_better"]) == (
         m.id, m.label, m.description, "own", True)
     assert "not Oura's" in page["description"]
-    # The own usual range Today's verdict pins (test_app_today: 97 against 93, 85.8-96, above).
+    # The own usual range Today's verdict pins (test_app_today: 98 against 94, 88.5-97, above).
     cur = page["current"]
-    assert (cur["value"], cur["baseline"], cur["low"], cur["high"], cur["vs_usual"]) == (97, 93, 85.8, 96, "above")
+    assert (cur["value"], cur["baseline"], cur["low"], cur["high"], cur["vs_usual"]) == (98, 94, 88.5, 97, "above")
     sleep = bodies[(BOTH, f"/metric/own.sleep_score?end={RING_LAST}")][1]["current"]
     assert (sleep["value"], sleep["baseline"], sleep["low"], sleep["high"], sleep["vs_usual"]) == (
         100, 100, 100, 100, "within")
@@ -98,8 +98,8 @@ def test_best_average_worst_come_from_the_own_history(bodies):
 def test_the_contributors_are_the_own_score_s_with_not_counted_marked(bodies):
     page = bodies[(BOTH, PAGE)][1]
     by_id = {c["id"]: c for c in page["contributors"]}
-    assert list(by_id) == ["resting_heart_rate", "hrv_balance", "body_temperature", "early_hrv", "sleep_balance",
-                           "previous_night"]
+    assert list(by_id) == ["resting_heart_rate", "hrv_balance", "body_temperature", "early_hrv", "recovery_index",
+                           "sleep_balance", "previous_night"]
     assert [c["id"] for c in page["contributors"] if c["label"].endswith(" (not counted)")] == ["early_hrv"]
     for c in page["contributors"]:
         assert c["display"] == ("–" if c["value"] is None else str(round(c["value"])))

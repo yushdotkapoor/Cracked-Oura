@@ -12,7 +12,8 @@ Oura-era slots vs Oura's values; stages are stubbed) on one part of the Oura-era
 `development`, then `h1` (20 %) and `h2` (the newest 20 %). h1 and h2 are held out: each opens once, and the
 ledger (--ledger, default ~/own-scores-ledger.json, mode 0600, never inside the repository) records the opening
 once the run has succeeded and before anything is printed; a failed run (DatabaseChanged included) leaves the
-ledger as it was, so it can be run again. h2 opens only after h1.
+ledger as it was, so it can be run again. h2 opens only after h1. V1 readiness statistics leave out nights from
+2026-12-01 on (OURA_READINESS_CHANGED); the split does not.
 `ring` runs V3 (the same quantities in both eras: the last 60 Oura nights vs the first 28·k ring nights) and,
 with --diary, V4 (the candidate's TST and latency vs a morning diary). Both report only at 28·k nights. `ring`
 neither reads nor writes a ledger and prints no Oura score, contributor or agreement statistic.
@@ -52,8 +53,11 @@ SECTIONS = {"V1", "V2", "V3", "V4", "meta", "anchors"}
 CANDIDATES = ("items-motion-1", "own-sw-1")
 COMPONENTS = {None, "sleep", "readiness", "activity", "stages", "oura_era", "ring_era", *CANDIDATES}
 SLEEP_CONTRIBUTORS = ("total_sleep", "efficiency", "latency", "restfulness", "timing")
-READINESS_CONTRIBUTORS = ("resting_heart_rate", "hrv_balance", "body_temperature", "early_hrv", "sleep_balance",
-                          "previous_night")
+READINESS_CONTRIBUTORS = ("resting_heart_rate", "hrv_balance", "body_temperature", "early_hrv", "recovery_index",
+                          "sleep_balance", "previous_night")
+# Oura redefined its readiness score in December 2026: V1 readiness leaves out nights from this day on. The split and
+# the ledger boundaries keep every night.
+OURA_READINESS_CHANGED = date(2026, 12, 1)
 ACTIVITY_CONTRIBUTORS = ("meet_daily_targets", "move_every_hour", "stay_active")
 V2_METRICS = ("tst", "efficiency", "latency", "waso")
 V3_SLEEP = ("moving_share", "tst", "efficiency")
@@ -530,16 +534,17 @@ def _v1_v2(conn, scores: Scores, part: str, ledger: Optional[Path]) -> Optional[
              "readiness": {"r": lambda v: v >= 0.6, "rho": lambda v: v >= 0.6, "kappa": lambda v: v >= 0.4}}
     for kind, table, keys in (("sleep", "sleep", SLEEP_CONTRIBUTORS),
                               ("readiness", "readiness", READINESS_CONTRIBUTORS)):
+        counted = days if kind == "sleep" else [d for d in days if d < OURA_READINESS_CHANGED]
         theirs = oura_scores(conn, table)
         ours = {d: scores.score(kind, d, features) for d in features}
         _agreement("V1", kind, "score", {d: s for d, (s, _) in ours.items()},
                    {d: s for d, (s, _) in theirs.items()},
                    ("r", "rho", "kappa", "bias", "ba_low", "ba_high", "mae_debiased", "within5", "within10"),
-                   gates[kind], days)
+                   gates[kind], counted)
         for key in keys:
             _agreement("V1", kind, key, {d: c.get(key) for d, (_, c) in ours.items()},
                        {d: c.get(key) for d, (_, c) in theirs.items()}, ("r", "rho", "bias", "mae_debiased"),
-                       days=days)
+                       days=counted)
 
     # V2 (approximate): both candidates on Oura-era slots vs Oura's own values. Stages: stubbed (WP-OS8).
     for name in CANDIDATES:

@@ -1,4 +1,5 @@
-"""Readiness (3.7): resting HR, HRV balance, body temperature, early HRV, sleep balance, previous night."""
+"""Readiness (3.7): resting HR, HRV balance, body temperature, recovery index, sleep balance, previous night;
+early HRV for information only (weight 0)."""
 
 from __future__ import annotations
 
@@ -65,6 +66,22 @@ def early_hrv(day: date, nights: dict) -> Optional[float]:
     return None if e is None or base is None else band((e - base.centre) / base.spread)
 
 
+def low_to_wake(night: dict) -> Optional[timedelta]:
+    """Elapsed time from the start of the first 5-min HR window at the night's minimum HR to the final wake; None
+    with fewer than 6 HR values or no final wake.
+    shortcut: ring HR stamps are wall-clock, so on a ring night with a clock change this can be an hour off; upgrade
+    when the stored series carry a UTC offset. Oura-era stamps are start + elapsed, so they are exact."""
+    hr, wake = night.get("hr") or [], night.get("final_wake")
+    if len(hr) < c.HR_RULE_MIN_VALUES or wake is None:
+        return None
+    return wake - min(hr, key=lambda window: window[1])[0]  # min keeps the first of equal values
+
+
+def recovery_index(day: date, nights: dict) -> Optional[float]:
+    x = low_to_wake(nights[day])
+    return None if x is None else knots(x / timedelta(hours=1), c.RECOVERY_INDEX_KNOTS)
+
+
 def sleep_balance(day: date, nights: dict) -> Optional[float]:
     """Debt = (14 / n) x sum(max(0, 7 h - TST)) over D-13 ... D, n >= 10 nights with a TST."""
     tst = lookback(nights, day, c.SLEEP_BALANCE_DAYS - 1, 0, "tst_s", nights[day]["era"])
@@ -80,7 +97,8 @@ def score(day: date, nights: dict) -> tuple:
         return None, {}
     values = {"resting_heart_rate": resting_heart_rate(day, nights), "hrv_balance": hrv_balance(day, nights),
               "body_temperature": body_temperature(day, nights), "early_hrv": early_hrv(day, nights),
-              "sleep_balance": sleep_balance(day, nights), "previous_night": sleep.score(day, nights)[0]}
+              "recovery_index": recovery_index(day, nights), "sleep_balance": sleep_balance(day, nights),
+              "previous_night": sleep.score(day, nights)[0]}
     rounded = {k: None if v is None else half_up(v) for k, v in values.items()}
     if any(values[k] is None for k in c.READINESS_REQUIRED):
         return None, rounded

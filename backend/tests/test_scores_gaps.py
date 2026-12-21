@@ -52,7 +52,7 @@ def test_temperature_baseline_is_28_days():
     assert readiness.deviation(D, by_back({**six, 29: {"skin_plateau": 34.0}, **tonight})) is None
 
 
-def test_readiness_weights_all_six_contributors():
+def test_readiness_weights_all_contributors():
     n = by_back({b: {"lowest_hr": v, "skin_plateau": 34.0, "early_ln_rmssd": 3.0}
                  for b, v in zip(range(1, 8), (48, 49, 50, 50, 50, 51, 52))})
     for b in range(8, 15):
@@ -63,11 +63,12 @@ def test_readiness_weights_all_six_contributors():
         n.setdefault(D - timedelta(days=b), {"era": "ring"}).update({"tst_s": 6.5 * 3600})
         if b < 5:
             n[D - timedelta(days=b)]["ln_rmssd"] = 2.95
-    n[D].update({"lowest_hr": 50, "skin_plateau": 34.15, "early_ln_rmssd": 2.9, "efficiency": 85, "latency_s": 600})
-    # own-2: early HRV (35) is reported but weighs 0: 90, 65, 50, 60, 92: 357 / 5 = 71.4 (own-1, all six: 65)
-    assert scores.score("readiness", D, n) == (71, {"resting_heart_rate": 90, "hrv_balance": 65,
-                                                    "body_temperature": 50, "early_hrv": 35, "sleep_balance": 60,
-                                                    "previous_night": 92})
+    n[D].update({"lowest_hr": 50, "skin_plateau": 34.15, "early_ln_rmssd": 2.9, "efficiency": 85, "latency_s": 600,
+                 "hr": [(at(5 * k), 50.0) for k in range(6)], "final_wake": at(144)})
+    # early HRV (35) is reported but weighs 0: 90, 65, 50, 60, 92 and recovery 2.4 h -> 40: 397 / 6 = 66.2
+    assert scores.score("readiness", D, n) == (66, {"resting_heart_rate": 90, "hrv_balance": 65,
+                                                    "body_temperature": 50, "early_hrv": 35, "recovery_index": 40,
+                                                    "sleep_balance": 60, "previous_night": 92})
 
 
 # --- night ---
@@ -238,7 +239,7 @@ def test_sleep_balance_reads_its_own_era_only():
 
 def _required(monkeypatch, rhr, hrv):
     for name, value in (("resting_heart_rate", rhr), ("hrv_balance", hrv), ("body_temperature", 80),
-                        ("early_hrv", 80), ("sleep_balance", 80)):
+                        ("early_hrv", 80), ("recovery_index", 80), ("sleep_balance", 80)):
         monkeypatch.setattr(readiness, name, lambda day, nights, v=value: v)
     monkeypatch.setattr(sleep, "raw_score", lambda day, nights: (None, {}))
 
@@ -273,11 +274,12 @@ def test_previous_night_is_rounded_before_the_unrounded_contributors_are_weighte
     """S49 (choice 7: the rounded own sleep score) and S57 (weights act on unrounded contributors):
     (70.4 + 70.4 + 71) / 3 = 70.6 -> 71; with the sleep score unrounded 70.47 -> 70; all rounded 70.33 -> 70."""
     for name, value in (("resting_heart_rate", 70.4), ("hrv_balance", 70.4), ("body_temperature", None),
-                        ("early_hrv", None), ("sleep_balance", None)):
+                        ("early_hrv", None), ("recovery_index", None), ("sleep_balance", None)):
         monkeypatch.setattr(readiness, name, lambda day, nights, v=value: v)
     monkeypatch.setattr(sleep, "raw_score", lambda day, nights: (70.6, {}))
     assert readiness.score(D, {D: {"era": "ring"}}) == (71, {"resting_heart_rate": 70, "hrv_balance": 70,
                                                              "body_temperature": None, "early_hrv": None,
+                                                             "recovery_index": None,
                                                              "sleep_balance": None, "previous_night": 71})
 
 

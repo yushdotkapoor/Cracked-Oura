@@ -65,7 +65,7 @@ def test_v1_v2_v3_run_on_both_eras(both_eras, capsys):
     assert ("sleep", "score") in v1 and ("readiness", "score") in v1
     v2 = {(line["component"], line["metric"]) for line in lines if line["section"] == "V2"}
     assert {("items-motion-1", "tst"), ("own-sw-1", "tst")} <= v2
-    assert {"value": "own-2", "statistic": "version"}.items() <= next(
+    assert {"value": "own-3", "statistic": "version"}.items() <= next(
         line for line in lines if line["statistic"] == "version").items()
 
     for candidate in sa.CANDIDATES:
@@ -76,12 +76,12 @@ def test_v1_v2_v3_run_on_both_eras(both_eras, capsys):
         assert not [line for line in lines if line["statistic"] == "error"]
 
 
-# --- Activity (own-activity-1): its own subcommand; sleep and readiness byte-identical to own-2 ---
+# --- Activity (own-activity-1): its own subcommand; what own-3 left alone byte-identical to own-2 ---
 
-# The digest below of every sleep and readiness score and contributor, both eras, and of the `oura --part
-# development` output without its meta lines, on this fixture's data. It was computed without activity (own-2, on
-# both main and the commit the activity branch started from) and is unchanged by it: it pins sleep and readiness.
-SLEEP_READINESS_SHA256 = "302416ca6f9dfb542a9fd5e9798090c1bfbdc1d86b0a6cd755d86a40633a90f6"
+# The digest below of every sleep score, every sleep and readiness contributor, both eras, and of the `oura --part
+# development` output without its meta lines, on this fixture's data; without the readiness score and recovery_index,
+# the two things own-3 changes. It was computed on own-2, before own-3, and pins the rest.
+SLEEP_READINESS_SHA256 = "565cb7254a02a8ae6e9461c3df6350a58646b5d82d09668530679a11bbc5ec75"
 
 
 def sleep_readiness_digest(capsys) -> str:
@@ -96,20 +96,24 @@ def sleep_readiness_digest(capsys) -> str:
         for era, nights in sa.main_nights(conn).items():
             features = {d: scores.features(conn, row, era) for d, row in nights.items()}
             for kind in ("sleep", "readiness"):
-                out += [[era, kind, d.isoformat(), *scores.score(kind, d, features)] for d in sorted(features)]
+                for d in sorted(features):
+                    total, parts = scores.score(kind, d, features)
+                    parts.pop("recovery_index", None)
+                    out.append([era, kind, d.isoformat(), total if kind == "sleep" else None, parts])
     finally:
         conn.close()
     assert len(out) > 400 and any(x[3] is not None for x in out if x[0] == "ring")
-    lines = [x for x in run(capsys, "oura", "--part", "development") if x["section"] != "meta"]
+    lines = [x for x in run(capsys, "oura", "--part", "development") if x["section"] != "meta"
+             and (x["component"], x["metric"]) not in {("readiness", "score"), ("readiness", "recovery_index")}]
     assert len(lines) > 50
     body = json.dumps([out, lines], sort_keys=True).encode()
     return hashlib.sha256(body).hexdigest()
 
 
-def test_sleep_and_readiness_are_byte_identical_to_own_2(both_eras, capsys):
+def test_sleep_and_the_other_readiness_contributors_are_byte_identical_to_own_2(both_eras, capsys):
     assert sleep_readiness_digest(capsys) == SLEEP_READINESS_SHA256
     meta = {x["statistic"]: x["value"] for x in run(capsys, "oura", "--part", "development") if x["section"] == "meta"}
-    assert meta["version"] == "own-2"
+    assert meta["version"] == "own-3"
 
 
 def test_activity_runs_on_both_eras_and_prints_only_activity_lines(both_eras, capsys):
