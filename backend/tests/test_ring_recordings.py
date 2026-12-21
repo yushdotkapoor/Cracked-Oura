@@ -88,6 +88,7 @@ def test_only_a_ring_token_with_its_certificate_may_send(api):
     assert_error(_send(api.device("bare", None)[1]), 401, "bad_token")
     api.role(None)
     assert_error(_send(client), 503, "role_not_set")
+    assert_error(_send(api.owner()), 403, "scope")  # by the middleware: the route's own checks would answer 503
     assert not _dir().exists()
 
 
