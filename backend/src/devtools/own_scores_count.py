@@ -435,7 +435,7 @@ def statement7_lines(conn: sqlite3.Connection) -> list[tuple[str, ...]]:
     n = len(cycles)
     q = {name: _q3(values) for name, values in metrics.items()}
     shown = {name: float(_f4(values[1])) if values[1] is not None else 0 for name, values in q.items()}
-    # The bars compare the p50 as printed (4 decimals), so the printed value and the verdict always agree.
+    # The bars and the motion line compare the p50 as printed (4 decimals): what is shown and decided agree.
     fails = [name for name, ok in (("nights", n >= S7_NIGHTS_MIN),
                                    ("kept", shown["kept_beat_share"] >= S7_KEPT_MIN),
                                    ("coverage", shown["epoch_coverage"] >= S7_COVERAGE_MIN)) if not ok]
@@ -447,7 +447,7 @@ def statement7_lines(conn: sqlite3.Connection) -> list[tuple[str, ...]]:
             *((name, *(_f4(v) for v in values)) for name, values in q.items()),
             ("cycle_in_band", str(in_band), str(n), _f4(in_band / n if n else None)),
             ("verdict", "FAIL" if fails else "PASS", ",".join(fails) or "none"),
-            ("motion", "KEEP" if clamp is not None and clamp <= S7_MOTION_MAX else "DROP")]
+            ("motion", "KEEP" if clamp is not None and float(_f4(clamp)) <= S7_MOTION_MAX else "DROP")]
 
 
 def run(db_path: Path) -> list[str]:

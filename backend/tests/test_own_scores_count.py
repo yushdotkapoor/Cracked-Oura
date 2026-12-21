@@ -849,3 +849,13 @@ def test_statement_1_decoded_list_is_decode_records_tags():
     sql = own_scores_count.statements(own_scores_count.SQL_PATH.read_text())[0]
     listed = re.search(r"WHEN r\.tag IN \(([^)]*)\) THEN 'decoded'", sql).group(1)
     assert {int(t, 16) for t in listed.split(", ")} | {0x61} == set(ring_layouts.DECODED_TAGS)
+
+
+@pytest.mark.parametrize("block, shown, motion", [(0.80004, "0.8000", "KEEP"), (0.80006, "0.8001", "DROP")])
+def test_statement_7_motion_reads_the_printed_p50(pipeline_env, monkeypatch, block, shown, motion):  # noqa: F811
+    from backend.src.ring import stage_features
+
+    db = _stage_ring(5)
+    monkeypatch.setattr(stage_features, "clamp_block", lambda *a: block)
+    lines = _block7(own_scores_count.run(db))
+    assert lines[5] == f"v1_clamp_block\t{shown}\t{shown}\t{shown}" and lines[9] == f"motion\t{motion}"
