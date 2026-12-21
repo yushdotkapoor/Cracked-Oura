@@ -152,7 +152,7 @@ private struct RootView: View {
     private var dashboard: DashboardModel { screens.today.dashboard }
 
     private func metric(_ route: MetricRoute) -> some View {
-        MetricView(route: route, dashboard: dashboard, connect: { navigation.showServer() })
+        MetricView(route: route, dashboard: dashboard, live: screens.live, connect: { navigation.showServer() })
     }
 }
 

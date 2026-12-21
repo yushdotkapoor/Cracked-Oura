@@ -63,7 +63,8 @@ public final class LiveModel: @unchecked Sendable {
     private var motion = MotionPage()
     private var recognizer: MotionRecognizer
     private var recentBeats: [LiveBeat] = []
-    private var changed: @Sendable () -> Void = {}
+    /// LIVE-4: one per drawn card or screen; the Ring tab's and a metric page's can both be alive in their tabs.
+    private var changed: [@Sendable () -> Void] = []
     private var framesSinceRedraw = 0
 
     /// `make`: nil while no ring is paired. `onDetect`: the haptic.
@@ -78,8 +79,8 @@ public final class LiveModel: @unchecked Sendable {
         motion.gestures = rows()
     }
 
-    public func onChange(_ body: @escaping @Sendable () -> Void) { lock.withLock { changed = body } }
-    private func notify() { lock.withLock { changed }() }
+    public func onChange(_ body: @escaping @Sendable () -> Void) { lock.withLock { changed.append(body) } }
+    private func notify() { for body in lock.withLock({ changed }) { body() } }
 
     public var heartRate: HeartRatePage { lock.withLock { heart } }
     public var motionPage: MotionPage { lock.withLock { motion } }
@@ -292,6 +293,28 @@ public final class LiveModel: @unchecked Sendable {
         case .stateFailed: return "The app could not save its state, so nothing was started."
         }
     }
+}
+
+/// LIVE-4: what the live heart rate card says (LiveViews.swift `LiveHeartRateCard`), on the Ring menu's screen and at the
+/// top of every heart rate metric page.
+public struct LiveCardFace: Equatable, Sendable {
+    /// "Live now" while a session runs, so the number is never taken for the day's value.
+    public let title: String
+    /// The rate, "–" before there is one; nil while no session runs: the card is then one quiet line and Start.
+    public let bpm: String?
+    public let line: String?
+    /// Stop while true, else Start.
+    public let running: Bool
+
+    public init(_ page: LiveModel.HeartRatePage) {
+        running = page.running
+        title = running ? "Live now" : "Live heart rate"
+        bpm = running ? page.bpm.map { "\($0)" } ?? "–" : nil
+        line = page.message
+    }
+
+    /// The metric pages that get the card: those drawn as heart rate.
+    public static func offered(_ route: MetricRoute) -> Bool { MetricFace.signal(route.id.text) == .heartRate }
 }
 
 /// The paired ring's live session in the app: the ring's pending connect is cancelled once the session holds the

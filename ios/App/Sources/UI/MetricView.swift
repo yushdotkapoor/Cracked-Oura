@@ -1,8 +1,8 @@
 // The metric screen, pushed over Today, Sleep or Trends: a hero (a score's ring, or the value) with the server's
 // sentence, the 30, 90 or 365 days under it, the days in the signal's colour over the usual band (a finger reads a day),
 // a score's contributors weakest first, and best, average and worst, on the shared dashboard's lock and states. It holds
-// no logic of its own: MetricFace (DashboardDetailScreens.swift) computes what is drawn. Compiled only with Apple's
-// SDK; not built on Linux.
+// no logic of its own: MetricFace (DashboardDetailScreens.swift) computes what is drawn. A heart rate page has the
+// ring's live heart rate on top (LIVE-4, LiveCardFace). Compiled only with Apple's SDK; not built on Linux.
 //
 // Nothing of the metric shows unless the app is in front, so the app switcher's snapshot holds no health value.
 
@@ -14,14 +14,16 @@ import UIKit
 struct MetricView: View {
     let route: MetricRoute
     let dashboard: DashboardModel
+    let live: LiveModel
     let connect: () -> Void
     @State private var days = MetricDays.thirty
     @StateObject private var redraw: Redraw
     @Environment(\.scenePhase) private var scenePhase
 
-    init(route: MetricRoute, dashboard: DashboardModel, connect: @escaping () -> Void) {
+    init(route: MetricRoute, dashboard: DashboardModel, live: LiveModel, connect: @escaping () -> Void) {
         self.route = route
         self.dashboard = dashboard
+        self.live = live
         self.connect = connect
         _redraw = StateObject(wrappedValue: Redraw(dashboard.onChange))
     }
@@ -32,6 +34,8 @@ struct MetricView: View {
         let face = dashboard.face(path)
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.gap) {
+                // LIVE-4: the ring's live heart rate above the day's, started as the page opens (LiveViews.swift).
+                if LiveCardFace.offered(route) { LiveHeartRateCard(model: live).task { await live.start(.heartRate) } }
                 DetailSection(face: face, dashboard: dashboard, perform: { dashboard.perform($0, paths: paths, connect: connect) }) {
                     if let metric = face.metric.map({ MetricFace($0) }) { MetricContent(metric: metric, days: $days) }
                 }

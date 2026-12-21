@@ -373,6 +373,78 @@ final class LiveModelTests: XCTestCase {
         await run.value
     }
 
+    /// LIVE-4: the card is offered on heart rate pages only.
+    func testTheLiveCardIsOfferedOnHeartRatePagesOnly() throws {
+        let day = try XCTUnwrap(DashboardDay("2026-12-20"))
+        func offered(_ id: String) throws -> Bool { LiveCardFace.offered(try XCTUnwrap(MetricRoute(id, end: day), id)) }
+        for id in ["night.lowest_heart_rate", "night.average_heart_rate", "night.lowest_hr_raw"] { XCTAssertTrue(try offered(id), id) }
+        for id in ["night.average_hrv", "sleep.score", "readiness.score", "own.readiness_score", "night.total_sleep", "activity.steps"] {
+            XCTAssertFalse(try offered(id), id)
+        }
+    }
+
+    /// LIVE-4: the card's words in each state, as the model leaves the page.
+    func testTheLiveCardSaysWhatIsHappening() async {
+        func face(_ events: [LiveEvent], end: LiveEnd = .stopped, waits: Bool = false, make: Bool = true) async -> (LiveCardFace, LiveCardFace) {
+            let fake = FakeLive(events: events, end: end, waitsForStop: waits)
+            let model = LiveModel(make: { make ? fake : nil }, store: GestureStore(files: LiveMemoryFiles()))
+            let run = Task { await model.start(.heartRate) }
+            if waits { while !fake.played { await Task.yield() } } else { await run.value }
+            let during = LiveCardFace(model.heartRate)
+            model.stop()
+            await run.value
+            return (during, LiveCardFace(model.heartRate))
+        }
+        let idle = LiveCardFace(LiveModel.HeartRatePage())
+        XCTAssertEqual([idle.title, idle.bpm, idle.line], ["Live heart rate", nil, nil], "before any start: the title and Start")
+        XCTAssertFalse(idle.running)
+
+        let (starting, stopped) = await face([], waits: true)
+        XCTAssertEqual(starting, expected("Live now", "–", "Hold still…", true))
+        XCTAssertEqual(stopped, expected("Live heart rate", nil, "Stopped.", false))
+
+        let (showing, _) = await face((0 ..< 5).map { _ in .beat(LiveBeat(ibiMs: 1000, valid: true)) }, waits: true)
+        XCTAssertEqual(showing, expected("Live now", "60", nil, true))
+
+        let (noReading, _) = await face((0 ..< 5).map { _ in .beat(LiveBeat(ibiMs: 1000, valid: false)) }, waits: true)
+        XCTAssertEqual(noReading, expected("Live now", "–", "No reading", true))
+
+        let (_, cantConnect) = await face([], end: .connectFailed)
+        XCTAssertEqual(cantConnect, expected("Live heart rate", nil, "The ring could not be reached. Keep it near the phone and try again.", false))
+        let (_, busy) = await face([], end: .busy)
+        XCTAssertEqual(busy, expected("Live heart rate", nil, "The ring is busy syncing. Try again in a minute.", false))
+        let (_, sync) = await face([.beat(LiveBeat(ibiMs: 1000, valid: true))], end: .sync)
+        XCTAssertEqual(sync, expected("Live heart rate", nil, "Stopped: a sync needed the ring.", false), "no number left once ended")
+        let (_, noRing) = await face([], make: false)
+        XCTAssertEqual(noRing, expected("Live heart rate", nil, "Pair a ring first.", false))
+    }
+
+    private func expected(_ title: String, _ bpm: String?, _ line: String?, _ running: Bool) -> LiveCardFace {
+        var page = LiveModel.HeartRatePage()
+        page.running = running
+        page.message = line
+        page.bpm = bpm.flatMap { Int($0) }
+        let made = LiveCardFace(page)
+        XCTAssertEqual([made.title, made.bpm ?? "nil"], [title, bpm ?? (running ? "–" : "nil")])
+        return made
+    }
+
+    /// LIVE-4: the Ring tab's screen and a metric page's card both redraw: every observer is told.
+    func testEveryObserverIsTold() async {
+        let fake = FakeLive(waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let first = LiveCollected<Int>(), second = LiveCollected<Int>()
+        model.onChange { first.add(1) }
+        model.onChange { second.add(1) }
+        let run = Task { await model.start(.heartRate) }
+        while !fake.played { await Task.yield() }
+        fake.push(.beat(LiveBeat(ibiMs: 1000, valid: true)))
+        model.stop()
+        await run.value
+        XCTAssertEqual(first.items.count, second.items.count)
+        XCTAssertGreaterThanOrEqual(first.items.count, 3, "start, the beat, the end")
+    }
+
     /// Beats that stop after valid ones (RingCore's `.beatsStopped`, 5 s after the last): the rate is hidden and the page
     /// says so while the session goes on; the next valid beat shows a rate of the new beats only.
     func testBeatsThatStopHideTheRate() async {
@@ -526,8 +598,13 @@ final class LiveModelTests: XCTestCase {
         }
         let views = try source("LiveViews.swift")
         XCTAssertEqual(views.components(separatedBy: "@Environment(\\.scenePhase) private var scenePhase").count - 1, 2)
-        XCTAssertEqual(views.components(separatedBy: ".padding(Theme.Space.page) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0) }").count - 1, 2,
-                       "each screen's whole content")
+        XCTAssertEqual(views.components(separatedBy: ".padding(Theme.Space.page) .privacySensitive() .opacity(scenePhase == .active ? 1 : 0) }").count - 1, 1,
+                       "Motion's whole content")
+        // LIVE-4: the heart rate card hides itself, wherever it is drawn, and stops the session when it goes.
+        XCTAssertTrue(views.contains(".privacySensitive() .opacity(scenePhase == .active ? 1 : 0) .onDisappear { model.stop() } } }"))
+        XCTAssertTrue(views.contains("VStack(alignment: .leading, spacing: Theme.Space.l) { LiveHeartRateCard(model: model)"), "the Ring menu's screen")
+        XCTAssertTrue(try source("MetricView.swift").contains(
+            "if LiveCardFace.offered(route) { LiveHeartRateCard(model: live).task { await live.start(.heartRate) } } DetailSection("), "above the hero")
         XCTAssertTrue(try source("OuraRingApp.swift").contains("screens.live.phaseChanged(background: phase == .background)"))
     }
 

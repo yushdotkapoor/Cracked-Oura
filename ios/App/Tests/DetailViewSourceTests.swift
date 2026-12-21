@@ -113,7 +113,7 @@ final class DetailViewSourceTests: XCTestCase {
             ".tag(AppNavigation.Pane.sleep)",
             "NavigationStack(path: $navigation.trendsPath) { TrendsView(dashboard: dashboard, weekEnd: $navigation.weekEnd,",
             ".tag(AppNavigation.Pane.trends)",
-            "MetricView(route: route, dashboard: dashboard, connect: { navigation.showServer() })",
+            "MetricView(route: route, dashboard: dashboard, live: screens.live, connect: { navigation.showServer() })",
             "private var dashboard: DashboardModel { screens.today.dashboard }",
         ] { XCTAssertTrue(app.contains(expected), expected) }
         XCTAssertEqual(app.components(separatedBy: ".navigationDestination(for: MetricRoute.self) { metric($0) }").count - 1, 3)
