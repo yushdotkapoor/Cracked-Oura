@@ -102,15 +102,32 @@ final class LiveParseTests: XCTestCase {
         XCTAssertEqual(summary.line(), "live motion: 120 s, ended: stopped; rate byte 50, 8 frames, 8 samples, 3 seq jumps; "
                        + "off acked, restore status 00")
         var heart = LiveSummary(kind: .heartRate, end: .busy)
-        XCTAssertEqual(heart.line(), "live heart rate: 0 s, ended: a sync or ring setup held the ring; start status none, valid share none"
+        XCTAssertEqual(heart.line(), "live heart rate: 0 s, ended: a sync or ring setup held the ring; start status none, valid share none, jump share none"
                        + ", subscription status none, tags none, 2f28 ring 5 valid share none, beats from none")
         heart.count(LiveBeat(ibiMs: 857, valid: true))
         heart.count(LiveBeat(ibiMs: 857, valid: false))
         XCTAssertEqual([heart.beats, heart.validBeats], [2, 1])
         heart.count(LiveBeat(ibiMs: 857, valid: false))
         XCTAssertTrue(heart.line().contains("valid share 0.3,"), "1 of 3, one decimal, no counts: \(heart.line())")
-        XCTAssertEqual(heart.line(), "live heart rate: 0 s, ended: a sync or ring setup held the ring; start status none, valid share 0.3"
+        XCTAssertEqual(heart.line(), "live heart rate: 0 s, ended: a sync or ring setup held the ring; start status none, valid share 0.3, jump share none"
                        + ", subscription status none, tags none, 2f28 ring 5 valid share none, beats from none", "no counts")
+    }
+
+    /// LIVE-3: the share of pairs of consecutive valid beats that differ by more than 30 % of the earlier interval.
+    func testTheJumpShare() {
+        func line(_ beats: [(Int, Bool)], hidden: Set<Int> = []) -> String {
+            var summary = LiveSummary(kind: .heartRate, end: .stopped)
+            for (i, b) in beats.enumerated() { summary.count(LiveBeat(ibiMs: b.0, valid: b.1), shown: !hidden.contains(i)) }
+            return summary.line()
+        }
+        XCTAssertTrue(line([(1000, true)]).contains(", jump share none,"), "one beat, no pair")
+        XCTAssertTrue(line([(1000, true), (400, false), (500, true)]).contains(", jump share none,"), "an invalid beat breaks the pair")
+        XCTAssertTrue(line([(1000, true), (1300, true), (910, true)]).contains(", jump share 0.0,"), "30 % exactly is no jump")
+        XCTAssertTrue(line([(1000, true), (1301, true)]).contains(", jump share 1.0,"))
+        XCTAssertTrue(line([(1000, true), (699, true)]).contains(", jump share 1.0,"))
+        XCTAssertTrue(line([(1000, true), (1000, true), (500, true), (1000, true), (1000, true)]).contains(", jump share 0.5,"),
+                      "one misread beat: two of four pairs")
+        XCTAssertTrue(line([(1000, true), (500, true), (1000, true)], hidden: [1]).contains(", jump share 0.0,"), "a beat not shown is in no pair")
     }
 }
 
@@ -227,7 +244,7 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, subscribe, unsubscribe, off, restore])
         XCTAssertFalse(w.ring.heartRateLive, "AUTOMATIC again")
         XCTAssertFalse(w.ring.subscribed, "the subscription back to 0")
-        XCTAssertEqual(w.log.count(containing: "ble: live heart rate: 300 s, ended: time limit; start status 00, valid share 1.0, subscription status 00, "
+        XCTAssertEqual(w.log.count(containing: "ble: live heart rate: 300 s, ended: time limit; start status 00, valid share 1.0, jump share 0.0, subscription status 00, "
                                    + "tags 2f23 few, 2f27 few, 2f28 hundreds, 2f28 ring 5 valid share 0.0, beats from 2f28; off acked, restore status 00, "
                                    + "unsubscribe status 00"), 1,
                        w.log.lines.joined(separator: "\n"))
@@ -381,7 +398,7 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertEqual(summary.validBeats, summary.beats)
         XCTAssertEqual(summary.beatSources, ["80"])
         XCTAssertFalse(w.ring.subscribed)
-        XCTAssertEqual(w.log.count(containing: "ble: live heart rate: 30 s, ended: time limit; start status 00, valid share 1.0, subscription status 00, "
+        XCTAssertEqual(w.log.count(containing: "ble: live heart rate: 30 s, ended: time limit; start status 00, valid share 1.0, jump share 0.0, subscription status 00, "
                                    + "tags 2f23 few, 2f27 few, 80 tens, 2f28 ring 5 valid share none, beats from 80; off acked, restore status 00, "
                                    + "unsubscribe status 00"), 1, w.log.lines.joined(separator: "\n"))
         // Without a reply to the subscription the session goes on, and says so.
@@ -496,6 +513,7 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertGreaterThan(first80, 0, "a 2f28 beat before the first 0x80 one is shown")
         XCTAssertFalse(shown[first80...].contains(.beat(LiveBeat(ibiMs: 500, valid: true))))
         XCTAssertGreaterThan(summary.words28, 10, "still counted")
+        XCTAssertEqual(summary.jumps, 1, "500 to 857, both shown; the hidden ones are in no pair")
         XCTAssertEqual(summary.beatSources, ["80", "2f28"])
     }
 

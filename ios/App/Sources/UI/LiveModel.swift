@@ -14,7 +14,7 @@ public protocol LiveStreaming: Sendable {
 
 public final class LiveModel: @unchecked Sendable {
     public struct HeartRatePage: Equatable, Sendable {
-        /// From the last few valid beats; nil before the first.
+        /// From the median of the recent valid beats; nil until there are `fewestValid`.
         public var bpm: Int?
         /// Moves on with every valid beat, for the pulse.
         public var pulses = 0
@@ -44,8 +44,11 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     static let traceLength = 100
-    /// Beats averaged for the shown rate.
-    static let smoothing = 5
+    /// LIVE-3: the shown rate is that of the median valid interval among this many beats, once `fewestValid` are in.
+    static let window = 15
+    static let fewestValid = 5
+    /// This many beats in a row with none valid are "No reading".
+    static let invalidRun = 5
 
     private let make: @Sendable () -> LiveStreaming?
     private let store: GestureStore
@@ -178,14 +181,14 @@ public final class LiveModel: @unchecked Sendable {
                 (heart.bpm, heart.message, recentBeats) = (nil, "No reading", [])
             case .beat(let beat):
                 redraw = true
-                recentBeats = Array((recentBeats + [beat]).suffix(Self.smoothing))
-                let valid = recentBeats.filter(\.valid)
+                recentBeats = Array((recentBeats + [beat]).suffix(Self.window))
                 if beat.valid {
-                    heart.bpm = 60_000 * valid.count / valid.map(\.ibiMs).reduce(0, +)
+                    heart.bpm = Self.rate(recentBeats)
                     heart.pulses += 1
-                    heart.message = nil
+                    heart.message = heart.bpm == nil ? "Hold still…" : nil
                 } else {
-                    heart.message = valid.isEmpty && recentBeats.count >= Self.smoothing ? "No reading" : "Hold still…"
+                    let last = recentBeats.suffix(Self.invalidRun)
+                    heart.message = last.count == Self.invalidRun && !last.contains(where: \.valid) ? "No reading" : "Hold still…"
                 }
             case .motion(let samples):
                 for sample in samples {
@@ -222,6 +225,13 @@ public final class LiveModel: @unchecked Sendable {
         if taught { save() }
         if detected { onDetect() }
         if redraw || detected { notify() }
+    }
+
+    private static func rate(_ beats: [LiveBeat]) -> Int? {
+        let sorted = beats.filter(\.valid).map(\.ibiMs).sorted()
+        guard sorted.count >= fewestValid else { return nil }
+        let median = Double(sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
+        return Int((60_000 / median).rounded())
     }
 
     /// Under the lock.
