@@ -150,6 +150,8 @@ public struct MotionRecognizer: Sendable {
     public mutating func teach(_ name: String) { teaching = (name, []) }
     public mutating func cancelTeaching() { teaching = nil }
     public mutating func forget(_ name: String) { templates.removeAll { $0.name == name } }
+    /// In a motion (GestureTrigger's calm before and after).
+    var moving: Bool { !motion.isEmpty }
 
     public enum Output: Equatable, Sendable {
         case detected(GestureDetection)
@@ -239,20 +241,78 @@ extension MotionRecognizer {
         /// The peak dynamic |a| in g of each motion that ended (not capped).
         var peaks: [Double] = []
         var detections: [String: Int] = [:]
+        /// GEST-3: Shortcuts opened (LiveModel); the count only, never a name.
+        var actionsRun = 0
 
         public init() {}
 
         /// "motion gestures: still median 1003 counts; motions 5 started, 4 ended, 1 capped; ended peak g p50 0.84
-        /// max 2.31; Wave 2, Flick 0, Double tap 1, taught 0"
+        /// max 2.31; Wave 2, Flick 0, Double tap 1, taught 0; actions run 1"
         public func line() -> String {
             func median<T: Comparable>(_ values: [T]) -> T? { values.isEmpty ? nil : values.sorted()[values.count / 2] }
             let scale = median(still).map { "\($0) counts" } ?? "none"
             let peak = median(peaks).map { String(format: "p50 %.2f max %.2f", $0, peaks.max()!) } ?? "none"
             let seen = (Gestures.builtIn + [Self.taught]).map { "\($0) \(detections[$0, default: 0])" }.joined(separator: ", ")
             return "motion gestures: still median \(scale); motions \(started) started, \(ended) ended, \(capped) capped"
-                + "; ended peak g \(peak); \(seen)"
+                + "; ended peak g \(peak); \(seen); actions run \(actionsRun)"
         }
     }
+}
+
+/// GEST-3: which detections may run their gesture's Shortcut: one on its own, so that a gesture inside other movement
+/// does not fire. Fed every sample of a Motion session (a new one per session); counts samples (~49 Hz), so the time is
+/// the ring's streaming time, not the time the session took to connect.
+/// - Nothing in the first `settle` samples (3 s): the gravity estimate starts at the first sample and its low-pass
+///   (τ ~1 s) needs ~3τ; and the hand is still moving from tapping Start or coming back from Shortcuts.
+/// - The motion began after `calmBefore` samples (1 s) with no motion, and no motion begins within `calmAfter` samples
+///   (0.5 s, after the 240 ms of stillness that end it). Typing gives Double taps inside bursts of taps; a double tap
+///   with a gap over ~245 ms is two Flicks, the first followed and the second preceded by the other.
+///
+/// shortcut: a short walk after a pause can still give an isolated Wave; map Wave only if that is acceptable, or
+/// raise the calm from the owner's sessions.
+struct GestureTrigger: Sendable {
+    static let settle = 147, calmBefore = 49, calmAfter = 25
+    private var samples = 0
+    /// Samples in a row outside a motion, and how many came before the motion now running or last ended.
+    private var idle = 0, idleBefore = 0
+    private var pending: String?
+
+    /// One sample's step: `moving` the recognizer is in a motion after it, `detected` the gesture it gave. Returns a
+    /// gesture once it has stood alone for `calmAfter` samples.
+    mutating func step(moving: Bool, detected: String?) -> String? {
+        samples += 1
+        if moving {
+            if idle > 0 { idleBefore = idle }
+            (idle, pending) = (0, nil)
+            return nil
+        }
+        idle += 1
+        if let detected { pending = samples > Self.settle && idleBefore >= Self.calmBefore ? detected : nil }
+        guard let found = pending, idle >= Self.calmAfter else { return nil }
+        pending = nil
+        return found
+    }
+}
+
+/// GEST-3: the Shortcut the owner gave each gesture, by the gesture's name, and the "Run Shortcuts" switch (off until
+/// turned on). Beside the taught gestures on the phone; never uploaded or logged: the names are the owner's.
+public struct GestureActions: Codable, Equatable, Sendable {
+    public var run = false
+    public var shortcuts: [String: String] = [:]
+
+    public init(run: Bool = false, shortcuts: [String: String] = [:]) { (self.run, self.shortcuts) = (run, shortcuts) }
+
+    /// Shortcuts' x-callback URL to run `shortcut`, back to this app when it is done. Every character outside RFC 3986's
+    /// unreserved set is percent-encoded (UTF-8): "&", "?", "#", "+" and "=" in a name cannot end it or add a parameter.
+    public static func url(running shortcut: String) -> URL? {
+        let unreserved = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+        guard let name = shortcut.addingPercentEncoding(withAllowedCharacters: unreserved),
+              let back = (returnScheme + "://").addingPercentEncoding(withAllowedCharacters: unreserved) else { return nil }
+        return URL(string: "shortcuts://x-callback-url/run-shortcut?name=\(name)&x-success=\(back)")
+    }
+
+    /// ios/project.yml's CFBundleURLTypes. Opening it only brings the app to the front (AppScreens.open).
+    public static let returnScheme = "crackedoura"
 }
 
 /// The taught gestures on the phone (the app's own storage, never uploaded).
@@ -304,5 +364,19 @@ public struct GestureStore: Sendable {
 
     public func save(_ templates: [GestureTemplate]) throws {
         try files.writeDurably(Self.path, Array(try JSONEncoder().encode(templates)))
+    }
+
+    static let actionsPath = "Gestures/actions.json"
+
+    /// GEST-3: the gestures' Shortcuts. A file that cannot be read is none, with the switch off: nothing runs.
+    /// shortcut: the next save replaces an unreadable file (the owner types the names again); keep it aside as the
+    /// templates are if that ever happens.
+    public func loadActions() -> GestureActions {
+        guard let bytes = try? files.read(Self.actionsPath) else { return GestureActions() }
+        return (try? JSONDecoder().decode(GestureActions.self, from: Data(bytes))) ?? GestureActions()
+    }
+
+    public func saveActions(_ actions: GestureActions) throws {
+        try files.writeDurably(Self.actionsPath, Array(try JSONEncoder().encode(actions)))
     }
 }
