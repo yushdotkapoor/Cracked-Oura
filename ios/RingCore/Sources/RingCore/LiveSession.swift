@@ -374,11 +374,12 @@ public final class LiveSession: @unchecked Sendable {
             summary.end = .noRing
             return summary
         }
+        // LIVE-5 review F1: before the check, as the app's `prepare` yields the ring to a sync that is due by now.
+        prepare()
         if let asked, !summary.cleanup {   // audit A, nit 6: a stop before the connect connects nothing
             summary.end = asked
             return summary
         }
-        prepare()
         let authed = summary
         let opened = await RingLink.withConnection(transport: deps.transport, clock: deps.clock,
                                                    connectTimeoutMs: Self.connectTimeoutMs, sender: sender) { link in

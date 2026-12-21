@@ -639,12 +639,12 @@ final class LiveModelTests: XCTestCase {
         await run.value
     }
 
-    /// Foreground only: the app going to the background stops the session; so does leaving the screen (the views'
-    /// `.onDisappear { model.stop() }`, which is `stop`), and the Stop button.
+    /// Foreground only: the app going to the background stops the session; so does the Stop button.
     func testBackgroundAndExitStopTheSession() async {
         for path in ["background", "exit"] {
             let fake = FakeLive(waitsForStop: true)
             let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+            model.motionScreen(open: true)   // LIVE-5: where motion's Stop is
             let run = Task { await model.start(.motion) }
             while !fake.played { await Task.yield() }
             XCTAssertTrue(model.isRunning)
@@ -778,8 +778,9 @@ final class LiveModelTests: XCTestCase {
         // LIVE-4: the heart rate card hides itself, wherever it is drawn. LIVE-5: it starts and stops nothing as it comes
         // and goes; its Start lets live go again (`resume`), its Stop holds it.
         XCTAssertTrue(views.contains(".privacySensitive() .opacity(scenePhase == .active ? 1 : 0) } }"))
-        XCTAssertTrue(views.contains("Button(\"Start\") { model.resume() }.buttonStyle(.borderedProminent) } }"), "the card's")
-        XCTAssertEqual(views.components(separatedBy: "Button(\"Start\") { model.resume() }").count - 1, 2, "the card's and Motion's")
+        // Review F4: each Start lets its own kind go again.
+        XCTAssertTrue(views.contains("Button(\"Start\") { model.resume(.heartRate) }.buttonStyle(.borderedProminent) } }"), "the card's")
+        XCTAssertEqual(views.components(separatedBy: "Button(\"Start\") { model.resume(.motion) }").count - 1, 1, "Motion's")
         XCTAssertFalse(views.contains("model.start("), "no view starts a session itself")
         // LIVE-5: the Motion screen takes the ring while it is open.
         XCTAssertTrue(views.contains(".onAppear { model.motionScreen(open: true) } .onDisappear { model.motionScreen(open: false) } } }"))
@@ -788,7 +789,10 @@ final class LiveModelTests: XCTestCase {
         XCTAssertTrue(try source("LiveModel.swift").contains(
             "let run = Task { notify() let summary = await made.run(kind) { [weak self] event in self?.handle(event) } finish(kind, summary) } runTask = run"))
         XCTAssertTrue(views.contains("_redraw = StateObject(wrappedValue: Redraw(owned: model.onChange(for:_:)))"))
-        XCTAssertTrue(views.contains("VStack(alignment: .leading, spacing: Theme.Space.l) { LiveHeartRateCard(model: model) Text("), "the Ring menu's screen")
+        // Review F5: the Ring menu's screen shows the card only while the dashboard is unlocked, as the pages do.
+        XCTAssertTrue(views.contains("VStack(alignment: .leading, spacing: Theme.Space.l) { if LiveCardFace.unlocked(dashboard.state) { LiveHeartRateCard(model: model) } else { Text(verbatim: LiveCardFace.lockedLine)"), "the Ring menu's screen")
+        XCTAssertTrue(views.contains("_redraw = StateObject(wrappedValue: Redraw(dashboard.onChange))"), "it redraws as the lock changes")
+        XCTAssertTrue(try source("OuraRingApp.swift").contains("case .liveHeartRate: LiveHeartRateView(model: screens.live, dashboard: dashboard)"))
         // LIVE-5: above the hero, never while the dashboard is locked (LiveCardFace.unlocked).
         XCTAssertTrue(try source("MetricView.swift").contains(
             "if LiveCardFace.offered(route), LiveCardFace.unlocked(dashboard.state) { LiveHeartRateCard(model: live) } DetailSection("), "above the hero")

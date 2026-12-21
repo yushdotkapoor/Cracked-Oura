@@ -46,7 +46,7 @@ struct LiveHeartRateCard: View {
             if face.running {
                 Button("Stop") { model.stop() }.buttonStyle(.bordered)
             } else {
-                Button("Start") { model.resume() }.buttonStyle(.borderedProminent)
+                Button("Start") { model.resume(.heartRate) }.buttonStyle(.borderedProminent)
             }
         }
         .privacySensitive()
@@ -54,13 +54,28 @@ struct LiveHeartRateCard: View {
     }
 }
 
+/// The Ring menu's "Live heart rate" screen. LIVE-5 review F5: the card shows only while the dashboard is unlocked, as
+/// on Today and the heart rate metric pages (`LiveCardFace.unlocked`).
 struct LiveHeartRateView: View {
     let model: LiveModel
+    let dashboard: DashboardModel
+    @StateObject private var redraw: Redraw
+
+    init(model: LiveModel, dashboard: DashboardModel) {
+        self.model = model
+        self.dashboard = dashboard
+        _redraw = StateObject(wrappedValue: Redraw(dashboard.onChange))
+    }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.l) {
-                LiveHeartRateCard(model: model)
+                if LiveCardFace.unlocked(dashboard.state) {
+                    LiveHeartRateCard(model: model)
+                } else {
+                    Text(verbatim: LiveCardFace.lockedLine).font(Theme.Typeface.insight).foregroundStyle(Theme.Palette.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 Text(verbatim: "Live while the app is open. The ring sends one beat at a time; nothing is stored.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
@@ -114,7 +129,7 @@ struct MotionView: View {
                 if page.running {
                     Button("Stop") { model.stop() }.buttonStyle(.bordered)
                 } else {
-                    Button("Start") { model.resume() }.buttonStyle(.borderedProminent)
+                    Button("Start") { model.resume(.motion) }.buttonStyle(.borderedProminent)
                 }
                 SectionHeader("Gestures")
                 GlowCard {
@@ -166,10 +181,10 @@ struct MotionView: View {
                 }
                 Toggle("Run Shortcuts", isOn: Binding(get: { page.runShortcuts }, set: { model.setRunShortcuts($0) }))
                     .tint(Theme.Palette.accent)
-                Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on, doing that gesture on its own, with the hand still before and after, opens the Shortcut while this screen is open. Leave it off while trying or teaching gestures.")
+                Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on, doing that gesture on its own, with the hand still before and after, opens the Shortcut while this screen is open; then the app comes back and the session starts again by itself. Leave it off while trying or teaching gestures.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(verbatim: "Up to 2 minutes, while this screen is open. Taught gestures stay on this phone. A snap looks like a tap, and letters drawn in the air can't be told apart.")
+                Text(verbatim: "Live while this screen is open; it starts again every 2 minutes. Taught gestures stay on this phone. A snap looks like a tap, and letters drawn in the air can't be told apart.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
             }

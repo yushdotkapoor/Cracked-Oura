@@ -125,7 +125,7 @@ private struct RootView: View {
                         switch page {
                         case .server: ServerView(model: screens.server).navigationTitle("Server").navigationBarTitleDisplayMode(.inline)
                         case .setup: WizardView(model: screens.wizard).navigationTitle("Ring setup").navigationBarTitleDisplayMode(.inline)
-                        case .liveHeartRate: LiveHeartRateView(model: screens.live).navigationTitle("Live heart rate").navigationBarTitleDisplayMode(.inline)
+                        case .liveHeartRate: LiveHeartRateView(model: screens.live, dashboard: dashboard).navigationTitle("Live heart rate").navigationBarTitleDisplayMode(.inline)
                         case .motion: MotionView(model: screens.live).navigationTitle("Motion").navigationBarTitleDisplayMode(.inline)
                         }
                     }

@@ -906,6 +906,47 @@ final class BLETransportTests: XCTestCase {
         XCTAssertEqual(sink.lines.map(\.category), ["ble", "ble", "ble"])
         XCTAssertEqual(sink.lines.map(\.message), ["ready", "att error 15", "link ended"])
     }
+
+    /// LIVE-5 review F2 (ii): a late answer to an earlier cancel that comes while a new connect holds the peripheral
+    /// is one line in fixed words, so the phone's sync log shows whether it happens; it ends nothing, and the connect
+    /// goes on. One reported for an attempt that is over is not logged.
+    func testALateCancelAnswerIsLoggedAndEndsNothing() async throws {
+        let driver = FakeDriver()
+        let sink = RecordingSink()
+        let transport = BLECentral(driver: driver).transport(peripheralId: Self.ringId, log: SystemLog(sink: sink))
+        let done = Flag()
+        let task = Task {
+            try await transport.connect()
+            done.set()
+        }
+        await waitUntil("start") { driver.starts.count == 1 }
+        driver.emit(.lateCancelAnswer)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        XCTAssertFalse(done.isSet, "it ended nothing")
+        driver.emit(.ready(peripheralId: Self.ringId))
+        try await awaitedValue(of: task)
+        transport.handle(attempt: driver.lastAttempt + 7, event: .lateCancelAnswer)
+        XCTAssertEqual(sink.lines.map(\.message), ["a late answer to an earlier cancel: not this connect's end", "ready"])
+        await transport.disconnect()
+    }
+
+    /// LIVE-5 review F2 (i): CoreBluetooth's "failed to connect" for a peripheral whose cancel is still owed is that
+    /// cancel's answer too, as "disconnected" is (testACancelledPendingConnectsLateCallbackIsNotTheNewAttemptFailing).
+    /// The driver is iOS only, so its callbacks are read here: both ask `ownCancelAnswered` first, which takes the
+    /// owed record inside its limit and reports `lateCancelAnswer` when a new attempt holds the peripheral.
+    func testBothLateCallbacksOfACancelAreTheCancels() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/BLETransport.swift")
+        guard let read = try? String(contentsOf: file, encoding: .utf8) else { throw XCTSkip("BLETransport.swift is not readable here") }
+        let text = read.split(whereSeparator: \.isWhitespace).joined(separator: " ")
+        XCTAssertTrue(text.contains("didFailToConnect failed: CBPeripheral, error: Error?) { if ownCancelAnswered(failed) { return } guard failed === peripheral else { return } fail(.connectFailed) }"))
+        XCTAssertTrue(text.contains("error: Error?) { if ownCancelAnswered(gone) { return } guard gone === peripheral else { return }"))
+        XCTAssertTrue(text.contains("guard pendingCancels.disconnectArrived(p.identifier.uuidString, at: Self.now()) else { return false } if active, p === peripheral { emit(.lateCancelAnswer) }"))
+        // Bounded as before: an answer after the limit is a real one.
+        var cancels = PendingCancels(limit: 10)
+        cancels.cancelled("ring", linkExisted: true, at: 100)
+        XCTAssertFalse(cancels.disconnectArrived("ring", at: 110), "at the limit: the new attempt's own failure")
+    }
 }
 
 final class Flag: @unchecked Sendable {

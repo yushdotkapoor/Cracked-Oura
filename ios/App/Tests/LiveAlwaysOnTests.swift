@@ -228,7 +228,7 @@ final class LiveAlwaysOnTests: XCTestCase {
             back(live)
             front(live)
             await waitUntil("\(end): the next front") { ring.runs.count == 2 && !live.isRunning }
-            live.resume()
+            live.resume(.heartRate)
             await waitUntil("\(end): Start") { ring.streaming }
             XCTAssertEqual(ring.runs.count, 3, "\(end)")
             back(live)
@@ -249,7 +249,7 @@ final class LiveAlwaysOnTests: XCTestCase {
         await settle()
         XCTAssertEqual(ring.runs.count, 1, "held")
         XCTAssertEqual(sleeper.asked, [])
-        live.resume()
+        live.resume(.heartRate)
         await waitUntil("Start") { ring.runs.count == 2 && ring.streaming }
         live.stop()
         await waitUntil("stopped") { !live.isRunning }
@@ -285,8 +285,8 @@ final class LiveAlwaysOnTests: XCTestCase {
         await waitUntil("stopped") { !live.isRunning }
     }
 
-    /// (e) A motion session at its 2-minute limit begins again while the screen is open; Stop holds motion as it does
-    /// heart rate.
+    /// (e) A motion session at its 2-minute limit begins again while the screen is open; Stop holds motion while the
+    /// screen is open (an inactive moment does not let it go), and leaving the screen brings heart rate back (review F4).
     func testMotionBeginsAgainAtItsLimitAndStopHoldsIt() async {
         let ring = ScriptRing([.timeLimit]), sleeper = TestSleeper()
         let live = model(ring, sleeper)
@@ -299,15 +299,111 @@ final class LiveAlwaysOnTests: XCTestCase {
         XCTAssertEqual(ring.runs, [.motion, .motion])
         live.stop()
         await waitUntil("stopped") { !live.isRunning }
-        live.motionScreen(open: false)
-        await settle()
-        XCTAssertEqual(ring.runs.count, 2, "held: leaving the screen starts nothing")
-        back(live)
+        live.phaseChanged(active: false, background: false)
         front(live)
-        await waitUntil("heart rate at the next front") { ring.runs.count == 3 && ring.streaming }
+        await settle()
+        XCTAssertEqual(ring.runs.count, 2, "held while the screen is open")
+        XCTAssertEqual(sleeper.asked, [2_000])
+        live.motionScreen(open: false)
+        await waitUntil("heart rate, as the screen is left") { ring.runs.count == 3 && ring.streaming }
         XCTAssertEqual(ring.runs.last, .heartRate)
         back(live)
         await waitUntil("stopped") { !live.isRunning }
+    }
+
+    /// Review F4: Stop holds its own kind only. A Stop of heart rate does not keep the Motion screen from motion, and
+    /// leaving that screen then starts nothing until heart rate's Start; a Stop of motion is let go as the screen is left,
+    /// so opening it again starts motion. The next return to the front lets every hold go.
+    func testAStopHoldsOnlyItsOwnKind() async {
+        let ring = ScriptRing(), sleeper = TestSleeper()
+        let live = model(ring, sleeper)
+        front(live)
+        await waitUntil("heart rate") { ring.streaming }
+        live.stop()
+        await waitUntil("stopped") { !live.isRunning }
+        live.motionScreen(open: true)
+        await waitUntil("motion, heart rate held") { ring.runs.count == 2 && ring.streaming }
+        XCTAssertEqual(ring.runs.last, .motion)
+        live.motionScreen(open: false)
+        await waitUntil("motion stopped") { !live.isRunning }
+        await settle()
+        XCTAssertEqual(ring.runs.count, 2, "heart rate is still held")
+        live.resume(.heartRate)
+        await waitUntil("heart rate's Start") { ring.runs.count == 3 && ring.streaming }
+        XCTAssertEqual(ring.runs.last, .heartRate)
+
+        live.motionScreen(open: true)
+        await waitUntil("motion") { ring.runs.count == 4 && ring.streaming }
+        live.stop()
+        await waitUntil("stopped") { !live.isRunning }
+        live.resume(.heartRate)   // another kind's Start lets motion's hold be
+        await settle()
+        XCTAssertEqual(ring.runs.count, 4, "motion held while its screen is open")
+        live.motionScreen(open: false)
+        await waitUntil("heart rate back, not held") { ring.runs.count == 5 && ring.streaming }
+        XCTAssertEqual(ring.runs.last, .heartRate)
+        live.motionScreen(open: true)
+        await waitUntil("motion again: its hold went with the screen") { ring.runs.count == 6 && ring.streaming }
+        XCTAssertEqual(ring.runs.last, .motion)
+
+        live.motionScreen(open: false)
+        await waitUntil("heart rate") { ring.runs.count == 7 && ring.streaming }
+        live.stop()
+        await waitUntil("stopped") { !live.isRunning }
+        back(live)
+        front(live)
+        await waitUntil("the next front lets heart rate's hold go") { ring.runs.count == 8 && ring.streaming }
+        back(live)
+        await waitUntil("stopped") { !live.isRunning }
+    }
+
+    /// Review F6: a drain's end brings live back at once with the back-off started over, not after the wait its
+    /// `busy` ends stepped it to; a retry planned before does nothing. Nothing while Stop holds it.
+    func testADrainsEndBringsLiveBackAtOnce() async {
+        let ring = ScriptRing([.busy, .busy, .busy, .busy]), sleeper = TestSleeper()
+        let live = model(ring, sleeper)
+        front(live)
+        for tries in 1 ... 2 {
+            await waitUntil("wait \(tries)") { sleeper.waiting == 1 }
+            sleeper.wake()
+        }
+        await waitUntil("the 15 s wait") { sleeper.waiting == 1 && ring.runs.count == 3 }
+        live.ringFreed()
+        await waitUntil("at once, its wait not over") { ring.runs.count == 4 && sleeper.waiting == 2 }
+        XCTAssertEqual(sleeper.asked, [2_000, 5_000, 15_000, 2_000], "started over")
+        sleeper.wake()   // the old wait does nothing, the new one starts the fifth
+        await waitUntil("the fifth streams") { ring.streaming }
+        await settle()
+        XCTAssertEqual(ring.runs.count, 5)
+        live.stop()
+        await waitUntil("stopped") { !live.isRunning }
+        live.ringFreed()
+        await settle()
+        XCTAssertEqual(ring.runs.count, 5, "held")
+        back(live)
+        await settle()
+    }
+
+    /// Review F6: the coordinator tells of each drain's end, whatever its outcome.
+    func testTheCoordinatorTellsOfADrainsEnd() async throws {
+        let w = try BackgroundWorld()
+        try w.addRing("RINGA")
+        let ended = LiveCollected<String>()
+        let coordinator = BackgroundCoordinator(state: w.store, gate: w.gate, links: w.links, clock: w.clock, log: w.log,
+                                                sessions: { [w] serial in w.session(serial) },
+                                                drainEnded: { ended.add($0) }, wake: w.timers.wake)
+        w.links.coordinator = coordinator
+        w.okRings = ["RINGA"]
+        coordinator.start()
+        w.links.seen("RINGA")
+        await coordinator.idle()
+        XCTAssertEqual(ended.items, ["RINGA"])
+        XCTAssertEqual(coordinator.debugCounters.sessionsOk, 1)
+        // The app's: AppServices passes it on to the live model.
+        let screens = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/UI/AppScreens.swift")
+        guard let text = try? String(contentsOf: screens, encoding: .utf8) else { throw XCTSkip("AppScreens.swift is not readable here") }
+        XCTAssertTrue(text.contains("services.setDrainEnded { _ in live.ringFreed() }"))
     }
 
     /// (g) Live shows on Today and the heart rate pages only while the dashboard is unlocked, and on Today only while a
@@ -405,6 +501,28 @@ final class LiveAlwaysOnTests: XCTestCase {
         await waitUntil("ended") { !live.isRunning }
     }
 
+    /// Review F3: a connect armed for now goes first too (`links.pending`), with the ring not due: the coordinator's
+    /// timer armed it, or a skipped-early connect armed one more.
+    func testAConnectArmedForNowGoesBeforeLive() async throws {
+        let w = try UIAppScreensTests.World()
+        try w.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+        try synced(w, "RINGB")
+        w.services.links.arm(serial: "RINGB", peripheralId: BackgroundLinksTests.ringB, afterMs: 0)
+        XCTAssertEqual(w.services.links.pending, ["RINGB"])
+        await waitUntil("its connect") { w.driver.starts.count == 1 }
+        let starts = w.driver.starts.count
+        let stream = try XCTUnwrap(w.services.liveStream())
+        let ended = LiveCollected<LiveSummary>()
+        let run = Task { ended.add(await stream.run(.heartRate) { _ in }) }
+        await waitUntil("returned at once") { !ended.items.isEmpty }
+        if ended.items.isEmpty { w.driver.emit(.failed(.connectFailed)) }   // failed above: end its connect, not hang
+        await run.value
+        XCTAssertEqual(ended.items.first?.end, .busy)
+        XCTAssertEqual(w.driver.starts.count, starts, "no connect of its own")
+        XCTAssertEqual(w.services.links.pending, ["RINGB"], "the armed connect stands")
+        XCTAssertFalse(w.log.lines.contains { $0.contains("live heart rate") }, "nothing logged")
+    }
+
     /// A sync that is due goes first: the app's live session touches nothing and logs nothing, and is tried again later.
     func testADueSyncGoesBeforeLive() async throws {
         let w = try UIAppScreensTests.World()
@@ -443,5 +561,89 @@ final class LiveAlwaysOnTests: XCTestCase {
         XCTAssertFalse(LiveModel.retries(.stopped))
         await waitUntil("the sync's connect") { w.driver.starts.count == 2 }
         XCTAssertEqual(w.driver.starts.last?.afterMs, 0, "armed for now")
+    }
+
+    /// Review F1, the reviewer's probe flipped: the ring synced 3 h ahead has its delayed connect armed; live starts
+    /// and cancels it. With no arming moment after (no recheckArming), the clock reaching the ring's next attempt takes
+    /// the ring from live (the subscription's 0, OFF and restore, ended as `.sync`), and the drain connects and runs.
+    /// The clock is moved to 10 s before while nothing runs, so none of live's own timers (no beat in 40 s, its 5-minute
+    /// limit) ends it first.
+    func testASyncFallingDueWhileLiveStreamsTakesTheRingAtItsTime() async throws {
+        let w = try UIAppScreensTests.World()
+        try w.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+        try synced(w, "RINGB")
+        let next = try XCTUnwrap(try w.services.state.read().rings["RINGB"]?.nextAttemptMs)
+        w.services.coordinator.recheckArming()   // the launch's arming: a delayed connect for the next attempt
+        XCTAssertEqual(w.services.links.delayed, ["RINGB"])
+        w.clock.set(next - 10_000)
+        let stream = try XCTUnwrap(w.services.liveStream())
+        let ended = LiveCollected<LiveSummary>()
+        let run = Task { ended.add(await stream.run(.heartRate) { _ in }) }
+        await waitUntil("the live session connects") { w.driver.starts.filter { $0.afterMs == 0 }.count == 1 }
+        XCTAssertEqual(w.services.links.delayed, [], "live cancelled the delayed connect")
+        await streamHeartRate(w, from: 1)
+        XCTAssertTrue(ended.items.isEmpty)
+        w.clock.pass(10_000)
+        await stopsHeartRate(w, from: 5)
+        await waitUntil("live yielded") { !ended.items.isEmpty }
+        guard !ended.items.isEmpty else { return }   // failed above; `run` is left waiting, not awaited
+        await run.value
+        XCTAssertEqual(ended.items.first?.end, .sync)
+        await waitUntil("the sync's connect") { w.driver.starts.filter { $0.afterMs == 0 }.count == 2 }
+        guard w.driver.starts.filter({ $0.afterMs == 0 }).count == 2 else { return }
+        w.driver.emit(.ready(peripheralId: BackgroundLinksTests.ringB))
+        await waitUntil("the drain runs") { w.log.lines.contains { $0.hasSuffix("connected: session started") } }
+        w.driver.emit(.disconnected)   // the drain ends on a lost link
+    }
+
+    /// Review F1, the race: RingLive's check passed, then a timer armed a connect for now before live took the slot,
+    /// and live's start cancels that connect. The sync still comes at once: live gives the ring back before it connects
+    /// (`.sync`, no connect, nothing to restore), and the drain's connect is armed again.
+    func testAConnectArmedAsLiveTakesTheRingStillGoesFirst() async throws {
+        let between = BetweenHook()
+        let w = try UIAppScreensTests.World(runTime: { _ in
+            between.run()
+            return {}
+        })
+        try w.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+        try synced(w, "RINGB")
+        between.set { [w] in
+            let now = w.clock.nowMs()
+            try? w.services.state.update { $0.rings["RINGB"]!.nextAttemptMs = now }   // its time came
+            w.services.coordinator.recheckArming()   // the timer: a connect for now
+        }
+        let stream = try XCTUnwrap(w.services.liveStream())
+        let ended = LiveCollected<LiveSummary>()
+        let run = Task { ended.add(await stream.run(.heartRate) { _ in }) }
+        await waitUntil("live gave the ring back") { !ended.items.isEmpty }
+        if ended.items.isEmpty { w.driver.emit(.failed(.connectFailed)) }   // failed above: end its connect, not hang
+        await run.value
+        XCTAssertEqual(ended.items.first?.end, .sync)
+        XCTAssertEqual(w.driver.writes.count, 0, "live never connected")
+        XCTAssertTrue(w.log.lines.contains { $0.contains("live heart rate: 0 s, ended: a sync needed the ring;") }, "\(w.log.lines)")
+        // The drain's connect is armed for now again and runs. The timer's may have been cancelled before it reached the
+        // driver, so the ring is answered at whichever attempt is the latest until the drain's session starts (a ready
+        // for an attempt that is over is ignored).
+        XCTAssertEqual(w.services.links.pending, ["RINGB"])
+        await waitUntil("the drain runs") {
+            w.driver.emit(.ready(peripheralId: BackgroundLinksTests.ringB))
+            return w.log.lines.contains { $0.hasSuffix("connected: session started") }
+        }
+        XCTAssertEqual(w.driver.starts.last?.afterMs, 0, "armed for now")
+        w.driver.emit(.disconnected)   // the drain ends on a lost link
+    }
+}
+
+/// Runs its body once, when RingLive's background task begins: after its sync check, before the session's slot.
+final class BetweenHook: @unchecked Sendable {
+    private let lock = NSLock()
+    private var body: (@Sendable () -> Void)?
+    func set(_ body: @escaping @Sendable () -> Void) { lock.withLock { self.body = body } }
+    func run() {
+        let once: (@Sendable () -> Void)? = lock.withLock {
+            defer { body = nil }
+            return body
+        }
+        once?()
     }
 }

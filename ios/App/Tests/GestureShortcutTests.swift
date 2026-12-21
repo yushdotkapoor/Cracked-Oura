@@ -206,6 +206,122 @@ final class GestureShortcutTests: XCTestCase {
         }
     }
 
+    // MARK: GEST-3 review (M1, M9): across teaching, sessions and the background
+
+    /// A new FakeLive for each session, as the app makes a new session for each start.
+    final class Lives: @unchecked Sendable {
+        private let lock = NSLock()
+        private var made: [FakeLive] = []
+        func make() -> LiveStreaming {
+            lock.withLock {
+                let fake = FakeLive(waitsForStop: true)
+                made.append(fake)
+                return fake
+            }
+        }
+        var count: Int { lock.withLock { made.count } }
+        var last: FakeLive? { lock.withLock { made.last } }
+    }
+
+    private func mapped(_ lives: Lives, _ opened: Opened) -> LiveModel {
+        let model = LiveModel(make: { lives.make() }, store: GestureStore(files: LiveMemoryFiles()), openURL: { opened.open($0) },
+                              now: { opened.now })
+        model.setShortcut("Lights & Music", for: Gestures.doubleTap)
+        model.setRunShortcuts(true)
+        return model
+    }
+
+    /// Starts a Motion session and returns once its fake runs.
+    private func session(_ model: LiveModel, _ lives: Lives) async -> (Task<Void, Never>, FakeLive) {
+        let before = lives.count
+        let task = Task { await model.start(.motion) }
+        while lives.count == before || lives.last?.played != true { await Task.yield() }
+        return (task, lives.last!)
+    }
+
+    /// M1: a gesture detected, then Teach tapped before its 0.5 s calm after: the open it was waiting for does not come
+    /// (no Shortcut runs while teaching). Once teaching is cancelled, the next one does.
+    func testTeachingBeforeTheCalmAfterOpensNothing() async {
+        await running { r in
+            r.fake.send(Self.still(3.5) + [Self.spike] + [AcmSample](repeating: Self.rest, count: 9) + [Self.spike])
+            var calm = 0
+            while r.model.motionPage.gestures.first(where: { $0.name == Gestures.doubleTap })?.seen != 1, calm < Self.hz {
+                r.fake.send([Self.rest])
+                calm += 1
+            }
+            XCTAssertEqual(r.model.motionPage.gestures.first { $0.name == Gestures.doubleTap }?.seen, 1, "detected")
+            XCTAssertLessThan(calm, GestureTrigger.calmAfter, "before its calm after")
+            XCTAssertEqual(r.opened.urls, [])
+            r.model.teach("Knock")
+            r.fake.send(Self.still(1))
+            XCTAssertEqual(r.opened.urls, [], "teaching began: nothing opens")
+            r.model.cancelTeaching()
+            r.fake.send(Self.still(1) + Self.doubleTap + Self.still(1))
+            XCTAssertEqual(r.opened.urls, [Self.expected], "teaching cancelled: the next one opens")
+        }
+    }
+
+    /// M9: each session settles anew. Two sessions on one model, Stop then Start: a double tap less than 3 s into the
+    /// second opens nothing, however long the first ran; one after its first 3 s does.
+    func testEachSessionSettlesAnew() async {
+        let lives = Lives(), opened = Opened()
+        let model = mapped(lives, opened)
+        let (first, one) = await session(model, lives)
+        one.send(Self.still(3.5))
+        model.stop()
+        await first.value
+        opened.advance(60)
+        let (second, two) = await session(model, lives)
+        two.send(Self.still(1) + Self.doubleTap)
+        XCTAssertEqual(opened.urls, [], "inside the second session's first 3 s")
+        two.send(Self.still(2) + Self.doubleTap)
+        XCTAssertEqual(opened.urls, [Self.expected])
+        model.stop()
+        await second.value
+    }
+
+    /// The 5 s after an open hold across Stop and Start (the clock, not the session).
+    func testTheCooldownHoldsAcrossStopAndStart() async {
+        let lives = Lives(), opened = Opened()
+        let model = mapped(lives, opened)
+        let (first, one) = await session(model, lives)
+        one.send(Self.still(3.5) + Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 1)
+        model.stop()
+        await first.value
+        opened.advance(1)
+        let (second, two) = await session(model, lives)
+        two.send(Self.still(3.5) + Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 1, "1 s after the open, in a new session")
+        opened.advance(4.1)
+        two.send(Self.still(1.5) + Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 2, "5.1 s after")
+        model.stop()
+        await second.value
+    }
+
+    /// The app back from the background (from Shortcuts) with the Motion screen open: motion starts again by itself
+    /// (LIVE-5), with a fresh 3 s settle.
+    func testAReturnFromTheBackgroundRestartsMotionWithAFreshSettle() async {
+        let lives = Lives(), opened = Opened()
+        let model = mapped(lives, opened)
+        model.motionScreen(open: true)
+        model.phaseChanged(active: true, background: false)
+        await waitUntil("motion runs") { lives.count == 1 && lives.last?.played == true }
+        lives.last?.send(Self.still(3.5))
+        model.phaseChanged(active: false, background: true)
+        await waitUntil("stopped") { !model.isRunning }
+        model.phaseChanged(active: true, background: false)
+        await waitUntil("motion again") { lives.count == 2 && lives.last?.played == true }
+        XCTAssertEqual(lives.last?.runs, [.motion])
+        lives.last?.send(Self.still(1) + Self.doubleTap)
+        XCTAssertEqual(opened.urls, [], "a fresh settle")
+        lives.last?.send(Self.still(2) + Self.doubleTap)
+        XCTAssertEqual(opened.urls, [Self.expected])
+        model.phaseChanged(active: false, background: true)
+        await waitUntil("stopped") { !model.isRunning }
+    }
+
     /// Any app or web page can open the return scheme: it brings the app up and changes nothing. A file is still a
     /// pairing bundle for the Server screen.
     func testAnIncomingURLOnOurSchemeChangesNothing() throws {

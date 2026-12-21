@@ -95,6 +95,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     private let runTime: @Sendable (_ onExpiry: @escaping @Sendable () -> Void) async -> @Sendable () async -> Void
     private let retryPending: @Sendable (String) async -> Void
     private let upload: @Sendable () async -> Void
+    private let drainEnded: @Sendable (String) -> Void
     /// The serial executor of T rule 10. Lock order: this one, then the gate's, the store's, the links'.
     private let lock = NSLock()
     // All below is guarded by `lock`.
@@ -117,6 +118,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     /// `sessions` gives a ring's session runner (nil: the ring cannot sync, and its link is cancelled).
     /// `runTime` begins a background task and returns, once it has begun, its end (`RunTime.begin`); its
     /// `onExpiry` runs if the task's time runs out first.
+    /// `drainEnded`: a session of the ring has ended and its slot is free (LIVE-5 review F6: live tries again at once).
     /// `retryPending` is `PairingFlow.retryPending` (R11 and R15 retries), run after each session that was
     /// not skipped. `upload` is one upload pass (`Uploader.uploadPass`), run after them in the same background
     /// task. `wake` defaults to a task sleeping on `clock`.
@@ -125,6 +127,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
                 runTime: @escaping @Sendable (_ onExpiry: @escaping @Sendable () -> Void) async -> @Sendable () async -> Void = { _ in {} },
                 retryPending: @escaping @Sendable (String) async -> Void = { _ in },
                 upload: @escaping @Sendable () async -> Void = {},
+                drainEnded: @escaping @Sendable (String) -> Void = { _ in },
                 wake: Wake? = nil) {
         self.state = state
         self.gate = gate
@@ -135,6 +138,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
         self.runTime = runTime
         self.retryPending = retryPending
         self.upload = upload
+        self.drainEnded = drainEnded
         self.wake = wake ?? { ms, fire in Task { await clock.sleep(ms: ms); fire() } }
     }
 
@@ -168,6 +172,18 @@ public final class BackgroundCoordinator: @unchecked Sendable {
     /// wait calls no observer; A28 section 7 point 11).
     public func recheckArming() {
         lock.withLock { armAll() }
+    }
+
+    /// LIVE-5 review F1: a live session took the ring's slot and cancelled its connect (RingLive), which was the one wake
+    /// at the ring's next attempt while the app is in front. A sync due now takes the ring back at once (`arm` yields
+    /// live: also when a connect for now was armed between RingLive's check and the slot); else a timer re-checks at
+    /// the next attempt and does then. So live never delays a drain beyond the moment it falls due.
+    public func liveTookRing(serial: String) {
+        lock.withLock {
+            guard let state = try? state.read() else { return }
+            arm(serial, state)
+            setTimer(serial)
+        }
     }
 
     /// The earliest next attempt of the rings: when the background refresh task should next run. A
@@ -271,6 +287,7 @@ public final class BackgroundCoordinator: @unchecked Sendable {
             log.note("background", running ? "expiry: the session will finish at the next safe point" : "expiry: no session was running")
         }
         await runOnce(serial, session, task: id)
+        drainEnded(serial)
         await upload()
         await endRunTime()
         lock.withLock {
@@ -908,6 +925,7 @@ public final class AppServices: @unchecked Sendable {
     private let lock = NSLock()
     private var engines: [String: (transport: LinkedTransport, engine: DrainEngine)] = [:]
     private var pairingRetry: (@Sendable (String) async -> Void)?
+    private var drainEndedHook: (@Sendable (String) -> Void)?
 
     private static let made = NSLock()
     nonisolated(unsafe) private static var instance: AppServices?
@@ -940,7 +958,8 @@ public final class AppServices: @unchecked Sendable {
                 progress.beginUpload()
                 _ = await self?.uploader.uploadPass()
                 progress.endUpload()
-            })
+            },
+            drainEnded: { [weak self] serial in self?.drainEnded(serial) })
         links.report(to: coordinator)
     }
 
@@ -972,6 +991,15 @@ public final class AppServices: @unchecked Sendable {
     /// `PairingFlow.retryPending(serial:)`, run after each background session (C3-G5). Set by WP6c.
     public func setRetryPending(_ retry: @escaping @Sendable (String) async -> Void) {
         lock.withLock { pairingRetry = retry }
+    }
+
+    /// LIVE-5 review F6: told when a background drain has ended (LiveModel.ringFreed, set by AppScreens).
+    public func setDrainEnded(_ ended: @escaping @Sendable (String) -> Void) {
+        lock.withLock { drainEndedHook = ended }
+    }
+
+    private func drainEnded(_ serial: String) {
+        lock.withLock { drainEndedHook }?(serial)
     }
 
     private func retryPending(_ serial: String) async {

@@ -91,6 +91,9 @@ public enum BLEEvent: Equatable, Sendable {
     /// Bluetooth reached poweredOn. Not an event of an attempt: the driver reports it with attempt 0, and
     /// the central passes it to `onPoweredOn` (an arming moment of the app, amendment 1 G5-1; WP6d).
     case poweredOn
+    /// LIVE-5 review F2: a late answer to the driver's own cancel came while this attempt held the peripheral, and was
+    /// not taken as this attempt's end. Logged only, so the phone's sync log shows whether it happens.
+    case lateCancelAnswer
 }
 
 /// The Bluetooth calls, without any policy. The handler is set once, before any other call. A driver
@@ -457,6 +460,8 @@ public final class BLETransport: RingTransport, @unchecked Sendable {
             end(attempt: eventAttempt, error: BLEError.linkLost)
         case .poweredOn:
             break   // the central's, never routed to a transport
+        case .lateCancelAnswer:
+            if lock.withLock({ eventAttempt == attempt }) { log?.note("ble", "a late answer to an earlier cancel: not this connect's end") }
         }
     }
 
@@ -749,6 +754,22 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
         }
     }
 
+    /// Whether a "disconnected" or "failed to connect" callback for `p` answers the driver's own cancel (`PendingCancels`):
+    /// then it is not an event of the current attempt, also when that attempt has taken the peripheral already (LIVE-5;
+    /// review F2 for "failed to connect", which iOS may send for a cancelled pending connect). That attempt's connect
+    /// request stands; were the callback its own after all, its connect timeout ends it (30 s for live, the next arming
+    /// moment for a background connect). An attempt that waited for it goes on now (a scan is started again so that the
+    /// ring is reported again).
+    private func ownCancelAnswered(_ p: CBPeripheral) -> Bool {
+        guard pendingCancels.disconnectArrived(p.identifier.uuidString, at: Self.now()) else { return false }
+        if active, p === peripheral { emit(.lateCancelAnswer) }
+        if active, peripheral == nil {
+            if central?.isScanning == true { central?.stopScan() }
+            proceed()
+        }
+        return true
+    }
+
     /// An attempt that waited for the callback of an earlier cancel, once that callback is overdue.
     private func recheck(attempt waiting: UInt64) {
         guard attempt == waiting, active, peripheral == nil else { return }
@@ -796,22 +817,14 @@ public final class CoreBluetoothDriver: NSObject, BLEDriver, CBCentralManagerDel
     }
 
     public func centralManager(_ central: CBCentralManager, didFailToConnect failed: CBPeripheral, error: Error?) {
+        if ownCancelAnswered(failed) { return }
         guard failed === peripheral else { return }
         fail(.connectFailed)
     }
 
     public func centralManager(_ central: CBCentralManager, didDisconnectPeripheral gone: CBPeripheral,
                                error: Error?) {
-        if pendingCancels.disconnectArrived(gone.identifier.uuidString, at: Self.now()) {
-            // The answer to our own cancel, not an event of the current attempt, also when that attempt has
-            // taken the peripheral already (LIVE-5). An attempt that waited for it goes on now (a scan is
-            // started again so that the ring is reported again).
-            if active, peripheral == nil {
-                if central.isScanning { central.stopScan() }
-                proceed()
-            }
-            return
-        }
+        if ownCancelAnswered(gone) { return }
         guard gone === peripheral else { return }
         let wasReady = announcedReady
         let attempt = self.attempt

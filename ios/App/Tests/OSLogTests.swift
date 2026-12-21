@@ -1636,7 +1636,7 @@ final class OSLogTests: XCTestCase {
         // On the tree merged with main at 8409f86 (WP5b, WP5c, WP6b, WP6d), 100 calls give 27,091 messages.
         // The drain and the wizard write a reply's code, not its bytes (`session ended: latched (the ring
         // refused a command, code 01)`), as the Project Agent ruled, so rule 3 takes none of them.
-        XCTAssertTrue(Set(["ready", "link ended", "att error 13", "session ended: latched (the ring refused a command, code 01)",
+        XCTAssertTrue(Set(["ready", "link ended", "att error 13", "a late answer to an earlier cancel: not this connect's end", "session ended: latched (the ring refused a command, code 01)",
                            "link cancelled after a skipped session", "skipped: no drain engine for this ring",
                            "gate set: 0 pending connects cancelled",
                            "R9 probe after install code 01: keyed", "r4 nonce request refused, code 02",
