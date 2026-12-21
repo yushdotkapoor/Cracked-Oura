@@ -305,6 +305,7 @@ final class LiveModelTests: XCTestCase {
 
         let step = await shownRates([Int](repeating: 1000, count: 20) + [Int](repeating: 750, count: 10))
         XCTAssertEqual(step[19], 60)
+        XCTAssertEqual([step[26], step[27]], [60, 80], "with the eighth of 15 beats")
         XCTAssertTrue((78 ... 82).contains(step[29] ?? 0), "\(step)")
     }
 
