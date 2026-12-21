@@ -60,11 +60,24 @@ public final class LiveModel: @unchecked Sendable {
     private var canSave: Bool
     private var current: LiveStreaming?
     private var running: LiveKind?
+    /// LIVE-4: the card that started the running session, so another card leaving does not stop it (`stop(owner:)`).
+    private var owner: UUID?
+    /// LIVE-4: the running session, detached from the caller's task; `stopping` once asked to stop, so a start waits.
+    private var runTask: Task<Void, Never>?
+    private var stopping = false
+    /// LIVE-4 review, N1 and N2: the heart rate cards on screen, the `stop()` calls so far, the app's phase (`start`).
+    private var present: Set<UUID> = []
+    private var stops = 0
+    private var background = false
     private var heart = HeartRatePage()
     private var motion = MotionPage()
     private var recognizer: MotionRecognizer
     private var recentBeats: [LiveBeat] = []
+    /// The Motion screen's observer, replaced by the next (as before LIVE-4).
     private var changed: @Sendable () -> Void = {}
+    /// LIVE-4: one per heart rate card, dropped once its owner is gone; the Ring tab's and a metric page's can both be alive.
+    private var observers: [(owner: Weak, body: @Sendable () -> Void)] = []
+    private struct Weak { weak var object: AnyObject? }
     private var framesSinceRedraw = 0
 
     /// `make`: nil while no ring is paired. `onDetect`: the haptic. `log`: the Motion session's gesture line (GEST-0).
@@ -82,41 +95,84 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     public func onChange(_ body: @escaping @Sendable () -> Void) { lock.withLock { changed = body } }
-    private func notify() { lock.withLock { changed }() }
+
+    /// LIVE-4: `body` is called on each change while `owner` lives.
+    public func onChange(for owner: AnyObject, _ body: @escaping @Sendable () -> Void) {
+        lock.withLock {
+            observers.removeAll { $0.owner.object == nil }
+            observers.append((Weak(object: owner), body))
+        }
+    }
+
+    private func notify() {
+        let bodies = lock.withLock {
+            observers.removeAll { $0.owner.object == nil }
+            return [changed] + observers.map(\.body)
+        }
+        for body in bodies { body() }
+    }
 
     public var heartRate: HeartRatePage { lock.withLock { heart } }
     public var motionPage: MotionPage { lock.withLock { motion } }
     public var isRunning: Bool { lock.withLock { running != nil } }
 
-    /// Starts a session of `kind` unless one runs. Returns once it has ended.
-    public func start(_ kind: LiveKind) async {
-        let session: LiveStreaming? = lock.withLock {
-            guard running == nil else { return nil }
-            guard let made = make() else {
-                setMessage(kind, "Pair a ring first.")
-                return nil
+    /// Starts a session of `kind` unless one runs; one that is stopping is waited for first. Returns once it has ended.
+    /// A cancelled caller starts nothing, and the session runs detached from the caller's task: a cancel reaching RingCore
+    /// would end it without its OFF and restore, leaving the ring streaming (LIVE-4 review, F1).
+    ///
+    /// A start that waited begins only if it is still wanted (LIVE-4 review, N1 and N2). Each is checked under the lock,
+    /// after the wait: the app is in front, `owner`'s card is on screen (`appeared`, `stop(owner:)`), and no `stop()` (the
+    /// Stop button, the Motion screen left) came since the start was asked for.
+    public func start(_ kind: LiveKind, owner: UUID? = nil) async {
+        let asked = lock.withLock { stops }
+        while true {
+            let next: Next = lock.withLock {
+                guard !Task.isCancelled, !background, stops == asked, owner.map(present.contains) ?? true else { return .refused }
+                if running != nil { return stopping ? runTask.map(Next.wait) ?? .refused : .refused }
+                guard let made = make() else {
+                    setMessage(kind, "Pair a ring first.")
+                    return .refused
+                }
+                running = kind
+                current = made
+                self.owner = owner
+                recentBeats = []
+                switch kind {
+                case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
+                case .motion:
+                    (motion.running, motion.message, motion.trace) = (true, nil, [])
+                    // No motion or stats of the last session. Teach can be tapped before Start: its name stays (no
+                    // recording is made outside a session).
+                    let teaching = recognizer.teaching?.name
+                    recognizer = MotionRecognizer(templates: recognizer.templates)
+                    if let teaching { recognizer.teach(teaching) }
+                }
+                // Its end is handled inside, so once it is done the session has fully ended (a waiting start relies on it).
+                let run = Task {
+                    notify()
+                    let summary = await made.run(kind) { [weak self] event in self?.handle(event) }
+                    finish(kind, summary)
+                }
+                runTask = run
+                return .run(run)
             }
-            running = kind
-            current = made
-            recentBeats = []
-            switch kind {
-            case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
-            case .motion:
-                (motion.running, motion.message, motion.trace) = (true, nil, [])
-                // No motion or stats of the last session. Teach can be tapped before Start: its name stays (no
-                // recording is made outside a session).
-                let teaching = recognizer.teaching?.name
-                recognizer = MotionRecognizer(templates: recognizer.templates)
-                if let teaching { recognizer.teach(teaching) }
+            switch next {
+            case .wait(let ending): await ending.value   // then every check again
+            case .run(let run): return await run.value
+            case .refused: return notify()
             }
-            return made
         }
-        notify()
-        guard let session else { return }
-        let summary = await session.run(kind) { [weak self] event in self?.handle(event) }
+    }
+
+    private enum Next { case wait(Task<Void, Never>), run(Task<Void, Never>), refused }
+
+    private func finish(_ kind: LiveKind, _ summary: LiveSummary) {
         let gestures: String? = lock.withLock {
             running = nil
             current = nil
+            self.owner = nil
+            runTask = nil
+            stopping = false
             recentBeats = []
             let text = Self.text(summary.end, kind)
             // Nothing measured stays on the page once the session ended (the app switcher's snapshot too).
@@ -135,14 +191,35 @@ public final class LiveModel: @unchecked Sendable {
         notify()
     }
 
-    /// The Stop button, leaving the screen, the app going to the background.
+    /// The Stop button, leaving the Motion screen: the session stops, and a start still waiting for it begins nothing.
     public func stop() {
-        lock.withLock { current }?.stop()
+        lock.withLock { stops += 1 }
+        stop { _ in true }
     }
 
-    /// The scene's phase (OuraRingApp): the background stops the session (foreground only).
+    /// LIVE-4: a heart rate card came on screen (`onAppear`); until `stop(owner:)` its starts are accepted.
+    public func appeared(_ owner: UUID) { lock.withLock { _ = present.insert(owner) } }
+
+    /// LIVE-4: a card went away (`onDisappear`). Its session stops, but only if that card started it: on a tab switch
+    /// SwiftUI may show the other tab's card (which starts its own) before the old one goes. A start of its own that has
+    /// not begun yet (waiting, or not yet run) begins nothing.
+    public func stop(owner: UUID) {
+        lock.withLock { _ = present.remove(owner) }
+        stop { $0 == owner }
+    }
+
+    private func stop(if mine: (UUID?) -> Bool) {
+        lock.withLock { () -> LiveStreaming? in
+            guard let current, mine(owner) else { return nil }
+            stopping = true
+            return current
+        }?.stop()
+    }
+
+    /// The scene's phase (OuraRingApp): the background stops the session and starts none (foreground only).
     public func phaseChanged(background: Bool) {
-        if background { stop() }
+        lock.withLock { self.background = background }
+        if background { stop { _ in true } }
     }
 
     /// The next three motions become the gesture `name`. Needs the Motion session running. A name a built-in or a
@@ -303,6 +380,28 @@ public final class LiveModel: @unchecked Sendable {
         case .stateFailed: return "The app could not save its state, so nothing was started."
         }
     }
+}
+
+/// LIVE-4: what the live heart rate card says (LiveViews.swift `LiveHeartRateCard`), on the Ring menu's screen and at the
+/// top of every heart rate metric page.
+public struct LiveCardFace: Equatable, Sendable {
+    /// "Live now" while a session runs, so the number is never taken for the day's value.
+    public let title: String
+    /// The rate, "–" before there is one; nil while no session runs: the card is then one quiet line and Start.
+    public let bpm: String?
+    public let line: String?
+    /// Stop while true, else Start.
+    public let running: Bool
+
+    public init(_ page: LiveModel.HeartRatePage) {
+        running = page.running
+        title = running ? "Live now" : "Live heart rate"
+        bpm = running ? page.bpm.map { "\($0)" } ?? "–" : nil
+        line = page.message
+    }
+
+    /// The metric pages that get the card: those drawn as heart rate.
+    public static func offered(_ route: MetricRoute) -> Bool { MetricFace.signal(route.id.text) == .heartRate }
 }
 
 /// The paired ring's live session in the app: the ring's pending connect is cancelled once the session holds the

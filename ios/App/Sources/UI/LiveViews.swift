@@ -1,60 +1,81 @@
 #if canImport(SwiftUI) && canImport(UIKit) && canImport(Charts)
 // LIVE-1: the Ring tab's "Live heart rate" and "Motion" screens, drawn from LiveModel (tested on Linux). Each runs a live
-// session only after a tap on Start, and stops it when the screen is left; OuraRingApp stops it when the app goes to the
+// session only after a tap on Start, and stops it when the screen is left; LIVE-4's card, on the heart rate screen and
+// on every heart rate metric page (which starts it as it opens), stops it when the card goes; OuraRingApp stops it when the app goes to the
 // background. Compiled only with Apple's SDK.
 
 import RingCore
 import SwiftUI
 
-struct LiveHeartRateView: View {
+/// LIVE-4: the live heart rate card (LiveCardFace), on the Ring menu's screen and at the top of every heart rate metric
+/// page. Start and Stop, the pulse on each valid beat; the session this card started stops when it goes. Hidden unless the app is in
+/// front, so the app switcher's snapshot shows no reading (as the dashboard's screens).
+struct LiveHeartRateCard: View {
     let model: LiveModel
+    /// A metric page's card starts the session as it opens; the Ring menu's waits for Start.
+    let startsAtOnce: Bool
+    @State private var owner = UUID()
     @StateObject private var redraw: Redraw
-    /// Hidden unless the app is in front, so the app switcher's snapshot shows no reading (as the dashboard's screens).
     @Environment(\.scenePhase) private var scenePhase
 
-    init(model: LiveModel) {
+    init(model: LiveModel, startsAtOnce: Bool = false) {
         self.model = model
-        _redraw = StateObject(wrappedValue: Redraw(model.onChange))
+        self.startsAtOnce = startsAtOnce
+        _redraw = StateObject(wrappedValue: Redraw(owned: model.onChange(for:_:)))
     }
 
     var body: some View {
         let page = model.heartRate
+        let face = LiveCardFace(page)
+        GlowCard(tone: Theme.Palette.hr, hero: true) {
+            Text(verbatim: face.title).font(Theme.Typeface.label).foregroundStyle(Theme.Palette.textMuted)
+            if let bpm = face.bpm {
+                HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
+                    Image(systemName: "heart.fill")
+                        .font(.title)
+                        .foregroundStyle(Theme.Palette.hr)
+                        .scaleEffect(page.pulses % 2 == 0 ? 1 : 1.2)
+                        .animation(.easeOut(duration: 0.15), value: page.pulses)
+                        .accessibilityHidden(true)
+                    Text(verbatim: bpm)
+                        .font(Theme.Typeface.valueLarge)
+                        .foregroundStyle(Theme.Palette.text)
+                    Text(verbatim: "bpm").font(Theme.Typeface.label).foregroundStyle(Theme.Palette.textMuted)
+                }
+                .accessibilityElement(children: .combine)
+            }
+            if let line = face.line {
+                Text(verbatim: line).font(Theme.Typeface.insight).foregroundStyle(Theme.Palette.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if face.running {
+                Button("Stop") { model.stop() }.buttonStyle(.bordered)
+            } else {
+                Button("Start") { Task { await model.start(.heartRate, owner: owner) } }.buttonStyle(.borderedProminent)
+            }
+        }
+        .privacySensitive()
+        .opacity(scenePhase == .active ? 1 : 0)
+        .onAppear { model.appeared(owner) }
+        .task { if startsAtOnce { await model.start(.heartRate, owner: owner) } }
+        .onDisappear { model.stop(owner: owner) }
+    }
+}
+
+struct LiveHeartRateView: View {
+    let model: LiveModel
+
+    var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.l) {
-                GlowCard(tone: Theme.Palette.hr, hero: true) {
-                    HStack(alignment: .firstTextBaseline, spacing: Theme.Space.s) {
-                        Image(systemName: "heart.fill")
-                            .font(.title)
-                            .foregroundStyle(Theme.Palette.hr)
-                            .scaleEffect(page.pulses % 2 == 0 ? 1 : 1.2)
-                            .animation(.easeOut(duration: 0.15), value: page.pulses)
-                            .accessibilityHidden(true)
-                        Text(verbatim: page.bpm.map { "\($0)" } ?? "–")
-                            .font(Theme.Typeface.valueLarge)
-                            .foregroundStyle(Theme.Palette.text)
-                        Text(verbatim: "bpm").font(Theme.Typeface.label).foregroundStyle(Theme.Palette.textMuted)
-                    }
-                    .accessibilityElement(children: .combine)
-                    if let message = page.message {
-                        Text(verbatim: message).font(Theme.Typeface.insight).foregroundStyle(Theme.Palette.textMuted)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                }
-                if page.running {
-                    Button("Stop") { model.stop() }.buttonStyle(.bordered)
-                } else {
-                    Button("Start") { Task { await model.start(.heartRate) } }.buttonStyle(.borderedProminent)
-                }
+                LiveHeartRateCard(model: model)
                 Text(verbatim: "Up to 5 minutes, while this screen is open. The ring sends one beat at a time; nothing is stored.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
             }
             .padding(Theme.Space.page)
-            .privacySensitive()
-            .opacity(scenePhase == .active ? 1 : 0)
         }
         .background(Theme.Palette.background)
-        .onDisappear { model.stop() }
     }
 }
 

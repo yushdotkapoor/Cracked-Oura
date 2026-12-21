@@ -152,7 +152,7 @@ private struct RootView: View {
     private var dashboard: DashboardModel { screens.today.dashboard }
 
     private func metric(_ route: MetricRoute) -> some View {
-        MetricView(route: route, dashboard: dashboard, connect: { navigation.showServer() })
+        MetricView(route: route, dashboard: dashboard, live: screens.live, connect: { navigation.showServer() })
     }
 }
 
@@ -203,6 +203,11 @@ private struct RingMenu: ViewModifier {
 @MainActor final class Redraw: ObservableObject {
     init(_ hook: (@escaping @Sendable () -> Void) -> Void) {
         hook { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
+    }
+
+    /// LIVE-4: for a model that drops an observer once its Redraw is gone (LiveModel).
+    init(owned hook: (AnyObject, @escaping @Sendable () -> Void) -> Void) {
+        hook(self) { [weak self] in Task { @MainActor in self?.objectWillChange.send() } }
     }
 }
 
