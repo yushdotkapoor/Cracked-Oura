@@ -163,6 +163,7 @@ final class LiveAlwaysOnTests: XCTestCase {
                 await waitUntil("\(end): wait \(tries)") { sleeper.waiting == 1 }
                 XCTAssertEqual(ring.runs.count, tries, "\(end)")
                 XCTAssertTrue(live.heartRate.message?.hasSuffix("Live starts again by itself.") == true, "\(end): \(live.heartRate.message ?? "nil")")
+                XCTAssertNil(LiveCardFace(live.heartRate).button, "\(end): it starts by itself")
                 sleeper.wake()
             }
             await waitUntil("\(end): the sixth streams") { ring.streaming }
@@ -212,7 +213,7 @@ final class LiveAlwaysOnTests: XCTestCase {
     }
 
     /// (c) Ends that cannot clear by themselves are not tried again until the next return to the front (an inactive
-    /// moment is not one), or Start.
+    /// moment is not one), or "Try again", which the card offers only then.
     func testEndsThatCannotClearWaitForTheNextFront() async {
         for end in [LiveEnd.noBeats, .refused, .noRing, .latched, .authFailed, .guardRefused, .stateFailed] {
             let ring = ScriptRing([end, end]), sleeper = TestSleeper()
@@ -225,21 +226,24 @@ final class LiveAlwaysOnTests: XCTestCase {
             XCTAssertEqual(ring.runs.count, 1, "\(end)")
             XCTAssertEqual(sleeper.asked, [], "\(end)")
             XCTAssertEqual(live.heartRate.message, LiveModel.text(end, .heartRate), "\(end): no promise to start again")
+            XCTAssertEqual(LiveCardFace(live.heartRate).button, "Try again", "\(end)")
             back(live)
             front(live)
             await waitUntil("\(end): the next front") { ring.runs.count == 2 && !live.isRunning }
             live.resume(.heartRate)
-            await waitUntil("\(end): Start") { ring.streaming }
+            await waitUntil("\(end): Try again") { ring.streaming }
+            XCTAssertNil(LiveCardFace(live.heartRate).button, "\(end): no Stop while it runs")
             XCTAssertEqual(ring.runs.count, 3, "\(end)")
             back(live)
             await waitUntil("\(end): stopped") { !live.isRunning }
         }
     }
 
-    /// (d) Stop holds until the next return to the front (not an inactive moment), or Start.
-    func testStopHoldsUntilTheNextFront() async {
+    /// (d) The Motion screen's Stop holds motion until the next return to the front (not an inactive moment), or Start.
+    func testStopHoldsMotionUntilTheNextFront() async {
         let ring = ScriptRing(), sleeper = TestSleeper()
         let live = model(ring, sleeper)
+        live.motionScreen(open: true)
         front(live)
         await waitUntil("streams") { ring.streaming }
         live.stop()
@@ -249,13 +253,17 @@ final class LiveAlwaysOnTests: XCTestCase {
         await settle()
         XCTAssertEqual(ring.runs.count, 1, "held")
         XCTAssertEqual(sleeper.asked, [])
-        live.resume(.heartRate)
+        live.resume(.heartRate)   // the card's button lets motion's hold be
+        await settle()
+        XCTAssertEqual(ring.runs.count, 1, "still held")
+        live.resume(.motion)
         await waitUntil("Start") { ring.runs.count == 2 && ring.streaming }
         live.stop()
         await waitUntil("stopped") { !live.isRunning }
         back(live)
         front(live)
         await waitUntil("the next front") { ring.runs.count == 3 && ring.streaming }
+        XCTAssertEqual(ring.runs, [.motion, .motion, .motion])
         back(live)
         await waitUntil("stopped") { !live.isRunning }
     }
@@ -311,48 +319,22 @@ final class LiveAlwaysOnTests: XCTestCase {
         await waitUntil("stopped") { !live.isRunning }
     }
 
-    /// Review F4: Stop holds its own kind only. A Stop of heart rate does not keep the Motion screen from motion, and
-    /// leaving that screen then starts nothing until heart rate's Start; a Stop of motion is let go as the screen is left,
-    /// so opening it again starts motion. The next return to the front lets every hold go.
-    func testAStopHoldsOnlyItsOwnKind() async {
+    /// Review F4: a Stop on the Motion screen never holds heart rate, and goes with the screen: leaving it brings heart
+    /// rate back, and opening it again starts motion.
+    func testMotionsStopGoesWithItsScreen() async {
         let ring = ScriptRing(), sleeper = TestSleeper()
         let live = model(ring, sleeper)
         front(live)
         await waitUntil("heart rate") { ring.streaming }
+        live.motionScreen(open: true)
+        await waitUntil("motion") { ring.runs.count == 2 && ring.streaming }
         live.stop()
         await waitUntil("stopped") { !live.isRunning }
-        live.motionScreen(open: true)
-        await waitUntil("motion, heart rate held") { ring.runs.count == 2 && ring.streaming }
-        XCTAssertEqual(ring.runs.last, .motion)
         live.motionScreen(open: false)
-        await waitUntil("motion stopped") { !live.isRunning }
-        await settle()
-        XCTAssertEqual(ring.runs.count, 2, "heart rate is still held")
-        live.resume(.heartRate)
-        await waitUntil("heart rate's Start") { ring.runs.count == 3 && ring.streaming }
-        XCTAssertEqual(ring.runs.last, .heartRate)
-
+        await waitUntil("heart rate back, not held") { ring.runs.count == 3 && ring.streaming }
         live.motionScreen(open: true)
-        await waitUntil("motion") { ring.runs.count == 4 && ring.streaming }
-        live.stop()
-        await waitUntil("stopped") { !live.isRunning }
-        live.resume(.heartRate)   // another kind's Start lets motion's hold be
-        await settle()
-        XCTAssertEqual(ring.runs.count, 4, "motion held while its screen is open")
-        live.motionScreen(open: false)
-        await waitUntil("heart rate back, not held") { ring.runs.count == 5 && ring.streaming }
-        XCTAssertEqual(ring.runs.last, .heartRate)
-        live.motionScreen(open: true)
-        await waitUntil("motion again: its hold went with the screen") { ring.runs.count == 6 && ring.streaming }
-        XCTAssertEqual(ring.runs.last, .motion)
-
-        live.motionScreen(open: false)
-        await waitUntil("heart rate") { ring.runs.count == 7 && ring.streaming }
-        live.stop()
-        await waitUntil("stopped") { !live.isRunning }
-        back(live)
-        front(live)
-        await waitUntil("the next front lets heart rate's hold go") { ring.runs.count == 8 && ring.streaming }
+        await waitUntil("motion again: its hold went with the screen") { ring.runs.count == 4 && ring.streaming }
+        XCTAssertEqual(ring.runs, [.heartRate, .motion, .heartRate, .motion])
         back(live)
         await waitUntil("stopped") { !live.isRunning }
     }
@@ -375,11 +357,13 @@ final class LiveAlwaysOnTests: XCTestCase {
         await waitUntil("the fifth streams") { ring.streaming }
         await settle()
         XCTAssertEqual(ring.runs.count, 5)
+        live.motionScreen(open: true)
+        await waitUntil("motion") { ring.runs.count == 6 && ring.streaming }
         live.stop()
         await waitUntil("stopped") { !live.isRunning }
         live.ringFreed()
         await settle()
-        XCTAssertEqual(ring.runs.count, 5, "held")
+        XCTAssertEqual(ring.runs.count, 6, "held")
         back(live)
         await settle()
     }

@@ -146,6 +146,23 @@ final class DashboardSyncStripTests: XCTestCase {
         }
     }
 
+    /// UI-FIX-1: the pill's mark is a ring only while a share is known, else the spinner (a share kept from the reading is
+    /// not drawn in another phase); within a session the ring never goes back.
+    func testTheMarkIsARingOnlyWithAKnownShare() {
+        for phase in [SyncProgress.Phase.connecting, .unlocking, .preparing, .uploading] {
+            XCTAssertEqual(syncing(SyncProgress(phase: phase)).syncing?.mark, .spinner, "\(phase)")
+            XCTAssertEqual(syncing(SyncProgress(phase: phase, readFraction: 0.4)).syncing?.mark, .spinner, "\(phase)")
+        }
+        XCTAssertEqual(syncing(SyncProgress(phase: .reading)).syncing?.mark, .spinner, "no share known")
+        let board = SyncProgressBoard()
+        board.set(.connecting)
+        let shown = [0.1, 0.4, 0.2, nil, 0.5].map { (share: Double?) -> SyncProgress.Mark? in
+            board.read(share)
+            return board.current?.mark
+        }
+        XCTAssertEqual(shown, [.ring(0.1), .ring(0.4), .ring(0.4), .ring(0.4), .ring(0.5)])
+    }
+
     /// The batch files the upload pass will try, while it runs: not one waiting out its back-off, nor a pending ring's.
     func testUploadCount() {
         var state = self.state()
