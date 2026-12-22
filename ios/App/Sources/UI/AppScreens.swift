@@ -99,7 +99,7 @@ public final class AppScreens: @unchecked Sendable {
         today = TodayScreen(dashboard: dashboard, status: status, state: services.state, clock: parts.clock,
                             progress: services.progress)
         live = LiveModel(make: { services.liveStream() }, store: GestureStore(files: parts.files), onDetect: haptic, log: parts.log,
-                         openURL: openURL)
+                         openURL: openURL, unlocked: { LiveCardFace.unlocked(dashboard.state) })
         let live = live
         recorder = GestureRecorder(live: live, files: parts.files,
                                    upload: GestureRecorder.uploading(credentials: credentials, connections: parts.connections, log: parts.log),

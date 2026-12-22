@@ -607,7 +607,12 @@ final class LiveModelTests: XCTestCase {
         let heart = Task { await model.start(.heartRate) }
         while ring.runs < 1 { await Task.yield() }
         model.stop()   // still stopping until released
-        let tapped = Task { await model.start(.motion) }
+        let begun = Counter()
+        let tapped = Task {
+            begun.add()
+            await model.start(.motion)
+        }
+        while begun.value < 1 { await Task.yield() }   // asked for before the stop, however busy the machine
         for _ in 0 ..< 1000 { await Task.yield() }
         model.stop()   // the Motion screen left
         ring.release()
@@ -699,6 +704,7 @@ final class LiveModelTests: XCTestCase {
         let haptics = LiveCollected<Int>()
         let model = LiveModel(make: { teachRun }, store: GestureStore(files: files), onDetect: { haptics.add(1) })
         XCTAssertEqual(model.motionPage.gestures.map(\.name), Gestures.builtIn)
+        model.motionScreen(open: true)
         let run = Task { await model.start(.motion) }
         while !teachRun.played { await Task.yield() }
         model.teach("  Circle ")
@@ -825,6 +831,9 @@ final class LiveModelTests: XCTestCase {
         XCTAssertFalse(views.contains("model.start("), "no view starts a session itself")
         // LIVE-5: the Motion screen takes the ring while it is open.
         XCTAssertTrue(views.contains(".onAppear { model.motionScreen(open: true) } .onDisappear { model.motionScreen(open: false) } } }"))
+        // GEST-6: the "Live heart rate" screen says when it is open, and gestures ask the dashboard's lock.
+        XCTAssertTrue(views.contains(".onAppear { model.heartRateScreen(open: true) } .onDisappear { model.heartRateScreen(open: false) } } }"))
+        XCTAssertFalse(views.contains("and this screen open") || views.contains("every 2 minutes"))
         // LIVE-4 review: LiveModel runs the session in its own task, so no caller's cancel reaches RingCore
         // (testACancelledCallerDoesNotCancelTheSession), and a card's observer goes with it (testAGoneCardIsNoLongerTold).
         XCTAssertTrue(try source("LiveModel.swift").contains(
@@ -844,7 +853,7 @@ final class LiveModelTests: XCTestCase {
         XCTAssertTrue(today.contains("TodayLiveLine(live: live, state: screen.dashboard.state) if let page = face.page {"))
         XCTAssertTrue(today.contains("if let bpm = LiveCardFace.today(live.heartRate, state) {"))
         XCTAssertTrue(today.contains("Text(verbatim: \"Live now\")"))
-        XCTAssertTrue(today.contains(".privacySensitive() .opacity(scenePhase == .active ? 1 : 0) } } }"))
+        XCTAssertTrue(today.contains(".privacySensitive() .opacity(scenePhase == .active ? 1 : 0) } else if let note = LiveCardFace.todayNote(live.heartRate, state) {"))
         XCTAssertTrue(try source("OuraRingApp.swift").contains("go: { navigation.go($0) }, live: screens.live)"))
     }
 

@@ -322,6 +322,9 @@ private struct TodayLiveLine: View {
             }
             .privacySensitive()
             .opacity(scenePhase == .active ? 1 : 0)
+        } else if let note = LiveCardFace.todayNote(live.heartRate, state) {
+            Text(verbatim: note).font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

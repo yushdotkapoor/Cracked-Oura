@@ -1,6 +1,6 @@
 #if canImport(SwiftUI) && canImport(UIKit) && canImport(Charts)
 // LIVE-1: the Ring tab's "Live heart rate" and "Motion" screens, drawn from LiveModel (tested on Linux). LIVE-5: live runs
-// whenever the app is in front (OuraRingApp tells the model the phase); these views only show it. The Motion screen takes the ring for motion while it is open. Compiled only with Apple's SDK.
+// whenever the app is in front (OuraRingApp tells the model the phase); these views only show it and say which of them is open. Compiled only with Apple's SDK.
 
 import RingCore
 import SwiftUI
@@ -80,6 +80,9 @@ struct LiveHeartRateView: View {
             .padding(Theme.Space.page)
         }
         .background(Theme.Palette.background)
+        // GEST-6: heart rate goes first here if the ring sends one stream at a time.
+        .onAppear { model.heartRateScreen(open: true) }
+        .onDisappear { model.heartRateScreen(open: false) }
     }
 }
 
@@ -175,17 +178,20 @@ struct MotionView: View {
                 NavigationLink("Record gestures", value: AppNavigation.RingPage.recordGestures)   // GEST-1
                 Toggle("Run Shortcuts", isOn: Binding(get: { page.runShortcuts }, set: { model.setRunShortcuts($0) }))
                     .tint(Theme.Palette.accent)
-                if page.running, page.runShortcuts {
+                if let problem = page.notWorking {   // GEST-6
+                    Text(verbatim: problem).font(Theme.Typeface.label).foregroundStyle(Theme.Palette.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if page.running, page.runShortcuts {
                     Text(verbatim: page.ready ? "Ready for a gesture." : "Not ready: hold your hand still for a moment.")
                         .font(Theme.Typeface.label).foregroundStyle(page.ready ? Theme.Palette.accent : Theme.Palette.textMuted)
                 }
                 Text(verbatim: "Wave: swing your hand from side to side, firmly, at least three times each way. Flick: from rest, one hard, sharp flick. Double tap: two firm taps on a table, about a quarter second apart. Twist: turn your wrist over and back, as if turning a key. Double clap and Double snap: two quick ones, as you normally would.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on and this screen open, do the gesture with your hand still before and after. Leave it off while trying or teaching gestures. Turning your hand over and back in daily movement may count as a Twist, and so may a short, gentle wave: give Twist a Shortcut that does no harm if it runs by mistake.")
+                Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on, gestures work on every screen while the app is open and the dashboard is unlocked. Do the gesture with your hand still before and after. Leave it off while trying or teaching gestures. Turning your hand over and back in daily movement may count as a Twist, and so may a short, gentle wave: give Twist a Shortcut that does no harm if it runs by mistake.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(verbatim: "Live while this screen is open; it starts again every 2 minutes. Taught gestures stay on this phone. A built-in gesture is not taken for a taught one, unless you taught that same movement. One taught in an earlier version still can be: forget it and teach it again. A single clap or snap usually runs nothing, but a snap can count as a Flick or a Double clap. Letters drawn in the air can't be told apart.")
+                Text(verbatim: "Motion is live while this screen is open, and on every screen with Run Shortcuts on and a Shortcut given: that uses more of the ring's battery. Taught gestures stay on this phone. A built-in gesture is not taken for a taught one, unless you taught that same movement. One taught in an earlier version still can be: forget it and teach it again. A single clap or snap usually runs nothing, but a snap can count as a Flick or a Double clap. Letters drawn in the air can't be told apart.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -209,7 +215,7 @@ struct MotionView: View {
             Text(verbatim: "Then do it three times, holding still in between.")
         }
         .sheet(item: $editing) { ShortcutSheet(edit: $0, model: model) }
-        // LIVE-5: the screen takes the ring for motion while it is open; heart rate comes back when it is left.
+        // LIVE-5: motion runs while the screen is open, whatever the switch says.
         .onAppear { model.motionScreen(open: true) }
         .onDisappear { model.motionScreen(open: false) }
     }

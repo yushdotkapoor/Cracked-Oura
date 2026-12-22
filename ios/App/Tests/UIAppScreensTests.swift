@@ -38,7 +38,7 @@ final class UIAppScreensTests: XCTestCase {
         init(holding: BundleHolding? = nil, backend: FailingKeychain? = nil, transport: ScriptedTransport? = nil,
              server: ServerAPI? = nil, keyedProbeReply: KeyedProbeReply? = nil,
              pkcs12: FakePKCS12 = FakePKCS12(passphrase: "unused", identity: FakeIdentity(certificateDER: [0x30])),
-             dashboardToken: DashboardToken? = nil, keepsSyncLog: Bool = false,
+             dashboardToken: DashboardToken? = nil, keepsSyncLog: Bool = false, openURL: @escaping @Sendable (URL) -> Void = { _ in },
              runTime: @escaping @Sendable (_ onExpiry: @escaping @Sendable () -> Void) async -> @Sendable () async -> Void = { _ in {} }) throws {
             PairingFlow.processEnded()
             files = try DarwinFileStore(root: root + "/Ring")
@@ -59,7 +59,7 @@ final class UIAppScreensTests: XCTestCase {
             services = AppServices(parts)
             tokens = OwnedTokens(dashboardToken)
             screens = AppScreens(services: services, dashboard: DashboardModel(services: services, tokens: tokens), pkcs12: pkcs12, holding: holding, cleaner: BundleFileCleaner(inboxDirectories: []),
-                                 server: server, askPermissions: { [permissionAsks] in permissionAsks.add() })
+                                 server: server, askPermissions: { [permissionAsks] in permissionAsks.add() }, openURL: openURL)
         }
 
         deinit { try? FileManager.default.removeItem(atPath: root) }

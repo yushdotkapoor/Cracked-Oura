@@ -65,7 +65,11 @@ public final class CommandSender: @unchecked Sendable {
     ///
     /// The wait starts once the write returned (ios-protocol-safety-3): a write with response that iOS holds
     /// while the owner reads its pairing prompt (R5's first write) does not use up the reply's time.
+    ///
+    /// GEST-6: `split`, a live session's own (`LiveParse.withMotion`), reads a notification first; where it gives nil, and
+    /// for every other caller, the frame parser does as before.
     public func request(_ command: Command, context: SendContext, timeoutMs: UInt64, lenient: Bool = true,
+                        split: (@Sendable ([UInt8]) -> [Frame]?)? = nil,
                         accept: @Sendable (Frame) -> Bool) async throws -> Frame {
         guard let link else { throw LinkError.notConnected }
         link.dropNotifications()
@@ -81,7 +85,7 @@ public final class CommandSender: @unchecked Sendable {
         while true {
             switch await link.next() {
             case .notification(let bytes):
-                guard let frames = try? FrameParser.parse(bytes, lenient: lenient) else { continue }
+                guard let frames = split?(bytes) ?? (try? FrameParser.parse(bytes, lenient: lenient)) else { continue }
                 if let frame = frames.first(where: accept) { return frame }
             case .timeout(let id) where id == timer:
                 throw LinkError.timeout

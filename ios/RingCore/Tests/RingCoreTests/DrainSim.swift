@@ -399,8 +399,17 @@ final class SimRing: RingTransport, @unchecked Sendable {
     private(set) var subscribed = false
     var liveHeartRateMode = LiveHeartRateMode.beats(ibiMs: 857, validity: 1, everyMs: 857)
     var acmEveryMs: UInt64 = 40
+    /// GEST-6: what the ring answers to the accelerometer's start (nil: nothing); another status or a refusal streams nothing.
+    var acmReply: [UInt8]? = [0x07, 0x01, 0x00]
+    /// GEST-6: while true no accelerometer frame is sent, whatever was answered.
+    var acmPaused = false
     /// The 0x33 frames' length byte: 0x0e fits their 14 bytes; open_oura's Ring 5 vector carries 0x0c for the same size.
     var acmLengthByte: UInt8 = 0x0e
+    /// GEST-6: with it each accelerometer frame comes with a beat in one notification, as this puts them together, and no
+    /// beat comes alone.
+    var packBoth: ((_ motion: [UInt8], _ beat: [UInt8]) -> [UInt8])?
+    /// GEST-6: the replies to the subscription's 0 and to OFF come behind an accelerometer frame, in one notification.
+    var stopRepliesBehindMotion = false
     /// Whether the ring answers real-time OFF (`07 01 00`).
     var answersOff = true
     /// The status byte of the restore's reply (`2f 03 23 02 xx`).
@@ -686,17 +695,18 @@ final class SimRing: RingTransport, @unchecked Sendable {
             }
         } else if bytes == [0x2f, 0x03, 0x26, 0x02, 0x02] || bytes == [0x2f, 0x03, 0x26, 0x02, 0x00] {
             subscribed = bytes[4] == 0x02
-            if let x = subscriptionReply { deliver([[0x2f, 0x03, 0x27, subscriptionReplyId, x]]) }
+            if let x = subscriptionReply { deliver([(subscribed ? [] : behind) + [0x2f, 0x03, 0x27, subscriptionReplyId, x]]) }
         } else if bytes == [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00] {
+            if let acmReply { deliver([acmReply]) }
+            guard acmReply == nil || acmReply == [0x07, 0x01, 0x00] else { return }
             acmUntilMs = clock.nowMs() + 60_000
-            deliver([[0x07, 0x01, 0x00]])
             if acmLoop != generation {
                 acmLoop = generation
                 acm(generation)
             }
         } else if bytes == [0x06, 0x04, 0x00, 0x00, 0x00, 0x00] {
             acmUntilMs = nil
-            if answersOff { deliver([[0x07, 0x01, 0x00]]) }
+            if answersOff { deliver([behind + [0x07, 0x01, 0x00]]) }
         } else if bytes.starts(with: [0x2f, 0x0c, 0x41]) {
             let start = bytes[4 ..< 12].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
             fetchStarts.append(start)
@@ -707,7 +717,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
     private func beats(_ gen: Int, ibi: UInt16, validity: UInt8, everyMs: UInt64) {
         clock.schedule(afterMs: everyMs) { [self] in
             guard gen == generation, heartRateLive else { return }
-            if !beatsPaused { continuation?.yield(Self.beat28(ibi, validity)) }
+            if !beatsPaused, packBoth == nil { continuation?.yield(Self.beat28(ibi, validity)) }
             beats(gen, ibi: ibi, validity: validity, everyMs: everyMs)
         }
     }
@@ -728,6 +738,10 @@ final class SimRing: RingTransport, @unchecked Sendable {
         }
     }
 
+    private var behind: [UInt8] {
+        stopRepliesBehindMotion ? [0x33, acmLengthByte, 0x32, acmSeq, 0x10, 0x00, 0x20, 0x00, 0xe8, 0x03, 0x11, 0x00, 0x21, 0x00, 0xe9, 0x03] : []
+    }
+
     /// Two samples a frame (`33 0e 32 seq` and 12 bytes), one frame every `acmEveryMs`, until `acmUntilMs`.
     private func acm(_ gen: Int) {
         clock.schedule(afterMs: acmEveryMs) { [self] in
@@ -735,9 +749,11 @@ final class SimRing: RingTransport, @unchecked Sendable {
                 if gen == generation { acmLoop = nil }
                 return
             }
+            guard !acmPaused else { return acm(gen) }
             acmSeq &+= 1 &+ acmLost
             acmLost = 0
-            continuation?.yield([0x33, acmLengthByte, 0x32, acmSeq, 0x10, 0x00, 0x20, 0x00, 0xe8, 0x03, 0x11, 0x00, 0x21, 0x00, 0xe9, 0x03])
+            let frame = [0x33, acmLengthByte, 0x32, acmSeq, 0x10, 0x00, 0x20, 0x00, 0xe8, 0x03, 0x11, 0x00, 0x21, 0x00, 0xe9, 0x03]
+            continuation?.yield(packBoth?(frame, Self.beat28(857, 1)) ?? frame)
             acm(gen)
         }
     }

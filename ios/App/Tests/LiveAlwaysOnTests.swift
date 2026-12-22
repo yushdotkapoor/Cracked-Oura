@@ -11,12 +11,19 @@ import XCTest
 final class ScriptSession: LiveStreaming, @unchecked Sendable {
     private let lock = NSLock()
     let end: LiveEnd?
+    let gone: String?
     private var ranKind: LiveKind?
     private var stopped = false
     private var waiting: CheckedContinuation<Void, Never>?
     private var stopCount = 0
 
-    init(end: LiveEnd?) { self.end = end }
+    private let stoppedAfterMs: UInt64
+
+    private let came: Bool
+
+    init(end: LiveEnd?, gone: String? = nil, stoppedAfterMs: UInt64 = 0, came: Bool = false) {
+        (self.end, self.gone, self.stoppedAfterMs, self.came) = (end, gone, stoppedAfterMs, came)
+    }
 
     var kind: LiveKind? { lock.withLock { ranKind } }
     var stops: Int { lock.withLock { stopCount } }
@@ -26,9 +33,13 @@ final class ScriptSession: LiveStreaming, @unchecked Sendable {
         lock.withLock { ranKind = kind }
         if let end {
             var summary = LiveSummary(kind: kind, end: end)
-            if end == .timeLimit { summary.durationMs = kind == .motion ? 120_000 : 300_000 }
+            if end == .oneStream { summary.gone = gone }
+            if came { (summary.acmFrames, summary.beats) = (500, 20) }
+            if end == .motionStopped { summary.durationMs = stoppedAfterMs }
+            if end == .timeLimit { summary.durationMs = kind.hasMotion ? LiveSession.motionLimitMs : LiveSession.heartRateLimitMs }
             return summary
         }
+        if kind.hasMotion { onEvent(.motion([AcmSample(x: 0, y: 0, z: 1000)])) }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             let now: Bool = lock.withLock {
                 if stopped { return true }
@@ -59,11 +70,20 @@ final class ScriptRing: @unchecked Sendable {
     private var script: [LiveEnd?]
     private var made: [ScriptSession] = []
 
-    init(_ script: [LiveEnd?] = []) { self.script = script }
+    /// GEST-6: `gone` of the sessions that end as `.oneStream`.
+    private let gone: String
+    /// GEST-6: how long the sessions that end as `.motionStopped` streamed.
+    private let stoppedAfterMs: UInt64
+    /// GEST-6: which sessions, from 0, got both streams before their scripted end.
+    private let came: Set<Int>
+
+    init(_ script: [LiveEnd?] = [], gone: String = "heart rate silent", stoppedAfterMs: UInt64 = 20_000, came: Set<Int> = []) {
+        (self.script, self.gone, self.stoppedAfterMs, self.came) = (script, gone, stoppedAfterMs, came)
+    }
 
     func make() -> LiveStreaming {
         lock.withLock {
-            let session = ScriptSession(end: script.isEmpty ? nil : script.removeFirst())
+            let session = ScriptSession(end: script.isEmpty ? nil : script.removeFirst(), gone: gone, stoppedAfterMs: stoppedAfterMs, came: came.contains(made.count))
             made.append(session)
             return session
         }
@@ -293,16 +313,13 @@ final class LiveAlwaysOnTests: XCTestCase {
         await waitUntil("stopped") { !live.isRunning }
     }
 
-    /// (e) A motion session at its 2-minute limit begins again while the screen is open; Stop holds motion while the
+    /// (e) A motion session at its limit begins again at once (GEST-6) while the screen is open; Stop holds motion while the
     /// screen is open (an inactive moment does not let it go), and leaving the screen brings heart rate back (review F4).
     func testMotionBeginsAgainAtItsLimitAndStopHoldsIt() async {
         let ring = ScriptRing([.timeLimit]), sleeper = TestSleeper()
         let live = model(ring, sleeper)
         live.motionScreen(open: true)
         front(live)
-        await waitUntil("the limit's wait") { sleeper.waiting == 1 }
-        XCTAssertEqual(ring.runs, [.motion])
-        sleeper.wake()
         await waitUntil("motion again") { ring.streaming }
         XCTAssertEqual(ring.runs, [.motion, .motion])
         live.stop()
@@ -311,7 +328,7 @@ final class LiveAlwaysOnTests: XCTestCase {
         front(live)
         await settle()
         XCTAssertEqual(ring.runs.count, 2, "held while the screen is open")
-        XCTAssertEqual(sleeper.asked, [2_000])
+        XCTAssertEqual(sleeper.asked, [])
         live.motionScreen(open: false)
         await waitUntil("heart rate, as the screen is left") { ring.runs.count == 3 && ring.streaming }
         XCTAssertEqual(ring.runs.last, .heartRate)
