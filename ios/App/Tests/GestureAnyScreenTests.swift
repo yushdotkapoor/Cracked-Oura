@@ -888,15 +888,28 @@ final class GestureAnyScreenTests: XCTestCase {
                 let alive: @Sendable () -> Bool = {
                     model.isRunning || model.retryWaits || (onMotion ? !model.motionPage.running : LiveCardFace(model.heartRate).button != nil)
                 }
+                // Each of these reads takes the model's lock on its own, so one answer may mix two moments: a "no" is asked
+                // again until the deadline, and the answer that ended the wait is the one that counts.
+                let promised: @Sendable () -> Bool = {
+                    let texts = [model.heartRate.message, model.motionPage.message]
+                    return !texts.contains { $0?.contains(LiveModel.again) == true } || model.retryWaits
+                }
                 let deadline = Date() + 5   // on a busy machine a start may still be on its way
-                while !alive(), Date() < deadline { try? await Task.sleep(nanoseconds: 1_000_000) }
-                guard alive() else {
+                var ok = alive()
+                while !ok, Date() < deadline {
+                    try? await Task.sleep(nanoseconds: 1_000_000)
+                    ok = alive()
+                }
+                guard ok else {
                     return XCTFail("seed \(seed), step \(step): nothing runs or waits, and no button: \(trail.suffix(14))")
                 }
-                let motion = model.motionPage
-                for message in [model.heartRate.message, motion.message] where message?.contains(LiveModel.again) == true {
-                    XCTAssertTrue(model.retryWaits, "seed \(seed), step \(step): \(message ?? "") \(trail.suffix(14))")
+                ok = promised()
+                while !ok, Date() < deadline {
+                    try? await Task.sleep(nanoseconds: 1_000_000)
+                    ok = promised()
                 }
+                XCTAssertTrue(ok, "seed \(seed), step \(step): a retry is promised and none waits: \(trail.suffix(14))")
+                let motion = model.motionPage
                 XCTAssertFalse(motion.running && motion.notWorking?.contains("Tap Start") == true, "seed \(seed), step \(step)")
             }
             leave(model)
