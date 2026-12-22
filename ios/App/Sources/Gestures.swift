@@ -4,9 +4,9 @@
 // hand stays put for 240 ms, in whatever pose, which becomes the new rest; or it is cut at 4 s with no gesture (that is
 // walking, typing or an arm swing; so is the motion straight after the cut, up to the next 240 ms still). Each motion is
 // then, in this order: a taught gesture when its DTW distance to one of the gesture's recordings is within the gesture's
-// threshold (the closest one wins), unless the motion is much smaller than they were or is a built-in gesture that they
-// were not (GEST-5); two knocks 160-450 ms apart (a double tap, clap or snap, by how much moves around
-// and between them); a flick (one hard knock from rest); a wave (at least three swings, over 1.1 s); a twist (over
+// threshold (the closest one wins), unless the motion is much smaller than they were, or the built-in rules below
+// read it as something else than them (GEST-5); two knocks 160-450 ms apart (a double tap, clap or snap, by how much
+// moves around and between them); a flick (one hard knock from rest); a wave (at least three swings, over 1.1 s); a twist (over
 // and back). A knock jumps from one sample to the next, a swing takes several.
 //
 // GEST-2: the built-in thresholds come from the owner's labelled recording (ten of each gesture, a minute each of typing,
@@ -101,13 +101,14 @@ public enum Gestures {
     /// the biggest one.
     static let smallest = 0.5
 
-    /// The closest taught gesture within its threshold, with its confidence. `read`: the built-in gesture the motion is; only
-    /// a gesture taught as that one takes it. The normalised shape alone cannot tell: a wave would match a taught clap.
+    /// The closest taught gesture within its threshold, with its confidence. `read`: the built-in gesture the motion is, if
+    /// any; only a gesture taught as that one takes it, and one taught as none takes only a motion that is none. The
+    /// normalised shape alone cannot tell: a wave would match a taught clap, a clap a taught flick.
     static func match(_ motion: [Vec3], _ templates: [GestureTemplate], read: String?) -> GestureDetection? {
         let query = normalised(motion), size = size(motion)
         var best: (name: String, ratio: Double)?
         for template in templates {
-            if let least = template.size, size < least * smallest || (read != nil && read != template.like) { continue }
+            if let least = template.size, size < least * smallest || read != template.like { continue }
             let distance = template.recordings.map { dtw(query, $0) }.min() ?? .infinity
             let ratio = distance / template.threshold
             if ratio <= 1, ratio < (best?.ratio ?? .infinity) { best = (template.name, ratio) }

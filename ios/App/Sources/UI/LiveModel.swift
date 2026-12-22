@@ -450,6 +450,8 @@ public final class LiveModel: @unchecked Sendable {
 
     public func forget(_ name: String) {
         let mapped = lock.withLock {
+            if let template = recognizer.templates.first(where: { $0.name == name }), let text = Self.likeText(template),
+               motion.message == text { motion.message = nil }
             recognizer.forget(name)
             defer { motion.gestures = rows() }
             return actions.shortcuts.removeValue(forKey: name) != nil
@@ -558,7 +560,7 @@ public final class LiveModel: @unchecked Sendable {
                         redraw = true
                     case .taught(let template)?:
                         motion.teaching = nil
-                        motion.message = template.like.map { "“\(template.name)” looks like a \($0), so it now counts in place of \($0). Forget it to undo that." }
+                        motion.message = Self.likeText(template)
                         motion.gestures = rows()
                         taught = true
                         redraw = true
@@ -649,7 +651,12 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     static func teachingText(_ name: String, _ count: Int) -> String {
-        "Do “\(name)”, then hold still: \(count) of \(Gestures.recordings)"
+        "Do “\(name)”, then hold still: \(count) of \(Gestures.recordings). If the count stays, tap Cancel and start again."
+    }
+
+    /// What teaching a built-in gesture under another name does.
+    static func likeText(_ template: GestureTemplate) -> String? {
+        template.like.map { "“\(template.name)” looks like a \($0), so it now counts in place of \($0). Forget it to undo that." }
     }
 
     static let notAvailable = "Live heart rate isn't available from this ring."

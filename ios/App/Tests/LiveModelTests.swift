@@ -702,7 +702,7 @@ final class LiveModelTests: XCTestCase {
         let run = Task { await model.start(.motion) }
         while !teachRun.played { await Task.yield() }
         model.teach("  Circle ")
-        XCTAssertEqual(model.motionPage.teaching, "Do “Circle”, then hold still: 0 of 3")
+        XCTAssertEqual(model.motionPage.teaching, "Do “Circle”, then hold still: 0 of 3. If the count stays, tap Cancel and start again.")
         // The fake's stream: feed the model as the session would.
         teachRun.send(samples)
         XCTAssertNil(model.motionPage.teaching)
@@ -729,12 +729,18 @@ final class LiveModelTests: XCTestCase {
         let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
         let run = Task { await model.start(.motion) }
         while !fake.played { await Task.yield() }
-        for (name, size, says) in [("Circle", 0.6, nil), ("Hello", 1.5, "“Hello” looks like a Wave, so it now counts in place of Wave. Forget it to undo that.")] {
+        let hello = "“Hello” looks like a Wave, so it now counts in place of Wave. Forget it to undo that."
+        for (name, size, says) in [("Circle", 0.6, nil), ("Hello", 1.5, hello), ("Sway", 0.6, nil), ("Hello", 1.5, hello)] {
+            if name == "Hello" { model.forget(name) }   // a name in use is refused
             model.teach(name)
             for _ in 0 ..< 3 { fake.send(liveSamples(seconds: 1.7) { Vec3(size * sin(2 * .pi * 1.8 * $0), 0, 0) }) }
             XCTAssertNil(model.motionPage.teaching, name)
             XCTAssertEqual(model.motionPage.message, says)
         }
+        model.forget("Circle")
+        XCTAssertEqual(model.motionPage.message, hello, "another gesture's")
+        model.forget("Hello")
+        XCTAssertNil(model.motionPage.message)
         model.stop()
         await run.value
     }
@@ -750,7 +756,7 @@ final class LiveModelTests: XCTestCase {
             XCTAssertEqual(model.motionPage.message, "A gesture is already called “\(name.trimmingCharacters(in: .whitespaces))”. Choose another name.")
         }
         model.teach("Square")
-        XCTAssertEqual(model.motionPage.teaching, "Do “Square”, then hold still: 0 of 3")
+        XCTAssertEqual(model.motionPage.teaching, "Do “Square”, then hold still: 0 of 3. If the count stays, tap Cancel and start again.")
         XCTAssertEqual(Set(model.motionPage.gestures.map { $0.name.lowercased() }).count, model.motionPage.gestures.count, "ids unique")
     }
 

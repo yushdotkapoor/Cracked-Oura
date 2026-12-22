@@ -255,6 +255,7 @@ final class GestureRuleTests: XCTestCase {
         for (name, motion) in Self.builtIns {
             XCTAssertEqual(seen(motion, MotionRecognizer(templates: [mine])), [name == Gestures.wave ? "Mine" : name])
         }
+        XCTAssertEqual(seen(Self.clap(7), MotionRecognizer(templates: [mine])), [], "no built-in gesture is not a Wave")
         XCTAssertNil(try XCTUnwrap(taught([Self.wave, twist, Self.clap(2.5)]).template).like, "no two alike")
     }
 
