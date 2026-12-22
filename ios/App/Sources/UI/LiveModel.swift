@@ -423,8 +423,8 @@ public final class LiveModel: @unchecked Sendable {
         if front { ensure() }
     }
 
-    /// The next three motions become the gesture `name`. Needs the Motion session running. A name a built-in or a
-    /// taught gesture has, in any case, is refused.
+    /// The next three motions of about one size become the gesture `name`. Needs the Motion session running. A name a
+    /// built-in or a taught gesture has, in any case, is refused.
     public func teach(_ name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -556,8 +556,9 @@ public final class LiveModel: @unchecked Sendable {
                     case .recorded(let count)?:
                         motion.teaching = Self.teachingText(recognizer.teaching?.name ?? "", count)
                         redraw = true
-                    case .taught?:
+                    case .taught(let template)?:
                         motion.teaching = nil
+                        motion.message = template.like.map { "“\(template.name)” looks like a \($0), so it now counts in place of \($0). Forget it to undo that." }
                         motion.gestures = rows()
                         taught = true
                         redraw = true

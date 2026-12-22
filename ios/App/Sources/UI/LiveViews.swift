@@ -185,7 +185,7 @@ struct MotionView: View {
                 Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on and this screen open, do the gesture with your hand still before and after. Leave it off while trying or teaching gestures. Turning your hand over and back in daily movement may count as a Twist, and so may a short, gentle wave: give Twist a Shortcut that does no harm if it runs by mistake.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(verbatim: "Live while this screen is open; it starts again every 2 minutes. Taught gestures stay on this phone. A single clap or snap usually runs nothing, but a snap can count as a Flick or a Double clap. Letters drawn in the air can't be told apart.")
+                Text(verbatim: "Live while this screen is open; it starts again every 2 minutes. Taught gestures stay on this phone. A built-in gesture is not taken for a taught one, unless you taught that same movement. One taught in an earlier version still can be: forget it and teach it again. A single clap or snap usually runs nothing, but a snap can count as a Flick or a Double clap. Letters drawn in the air can't be told apart.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
             }

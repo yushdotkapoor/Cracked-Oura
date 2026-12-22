@@ -4,7 +4,8 @@
 // hand stays put for 240 ms, in whatever pose, which becomes the new rest; or it is cut at 4 s with no gesture (that is
 // walking, typing or an arm swing; so is the motion straight after the cut, up to the next 240 ms still). Each motion is
 // then, in this order: a taught gesture when its DTW distance to one of the gesture's recordings is within the gesture's
-// threshold (the closest one wins); two knocks 160-450 ms apart (a double tap, clap or snap, by how much moves around
+// threshold (the closest one wins), unless the motion is much smaller than they were or is a built-in gesture that they
+// were not (GEST-5); two knocks 160-450 ms apart (a double tap, clap or snap, by how much moves around
 // and between them); a flick (one hard knock from rest); a wave (at least three swings, over 1.1 s); a twist (over
 // and back). A knock jumps from one sample to the next, a swing takes several.
 //
@@ -20,10 +21,16 @@ public typealias Vec3 = SIMD3<Double>
 
 /// A gesture the owner taught by example: its recordings (normalised, `Gestures.points` long) and the DTW distance up to
 /// which a motion matches it.
+///
+/// GEST-5: `size` (g, `Gestures.size`) of the smallest recording, and the built-in gesture most of them are, if any. The
+/// normalised recordings hold neither, so a gesture saved before has no `size` and matches as it did then, by its shape
+/// alone, also in place of a built-in gesture.
 public struct GestureTemplate: Codable, Equatable, Sendable {
     public var name: String
     public var recordings: [[Vec3]]
     public var threshold: Double
+    public var size: Double?
+    public var like: String?
 }
 
 public struct GestureDetection: Equatable, Sendable {
@@ -40,13 +47,19 @@ public enum Gestures {
     public static let recordings = 3
     static let points = 32
 
+    /// The RMS of a motion about its mean, in g.
+    static func size(_ motion: [Vec3]) -> Double {
+        let mean = motion.reduce(Vec3.zero, +) / Double(motion.count)
+        return (motion.map { (($0 - mean) * ($0 - mean)).sum() }.reduce(0, +) / Double(motion.count)).squareRoot()
+    }
+
     /// Per-axis mean removed (gravity is near constant over one motion), divided by the RMS (a bigger or smaller
     /// version still matches), resampled to `points` (a faster or slower one too).
     static func normalised(_ motion: [Vec3]) -> [Vec3] {
         guard motion.count > 1 else { return [Vec3](repeating: .zero, count: points) }
         let mean = motion.reduce(Vec3.zero, +) / Double(motion.count)
         let centred = motion.map { $0 - mean }
-        let rms = (centred.map { ($0 * $0).sum() }.reduce(0, +) / Double(centred.count)).squareRoot()
+        let rms = size(motion)
         let scaled = rms > 1e-9 ? centred.map { $0 / rms } : centred
         return (0 ..< points).map { i in
             let at = Double(i) * Double(scaled.count - 1) / Double(points - 1)
@@ -74,19 +87,27 @@ public enum Gestures {
     }
 
     /// A taught gesture from its raw recordings: the threshold is 1.5 times the widest distance between two of them.
+    /// `reads`: the built-in gesture each recording is, if any.
     /// shortcut: bounds 0.15...0.6 chosen on synthetic motions; widen if real gestures are missed.
-    public static func template(name: String, recordings raw: [[Vec3]]) -> GestureTemplate {
+    public static func template(name: String, recordings raw: [[Vec3]], reads: [String?] = []) -> GestureTemplate {
         let recordings = raw.map(normalised)
         var widest = 0.0
         for i in recordings.indices { for j in recordings.indices where j > i { widest = max(widest, dtw(recordings[i], recordings[j])) } }
-        return GestureTemplate(name: name, recordings: recordings, threshold: min(max(widest * 1.5, 0.15), 0.6))
+        return GestureTemplate(name: name, recordings: recordings, threshold: min(max(widest * 1.5, 0.15), 0.6),
+                               size: raw.map(size).min(), like: builtIn.first { name in reads.filter { $0 == name }.count * 2 > raw.count })
     }
 
-    /// The closest taught gesture within its threshold, with its confidence.
-    static func match(_ motion: [Vec3], _ templates: [GestureTemplate]) -> GestureDetection? {
-        let query = normalised(motion)
+    /// A motion under this part of a taught gesture's smallest recording is not it, nor is a recording under this part of
+    /// the biggest one.
+    static let smallest = 0.5
+
+    /// The closest taught gesture within its threshold, with its confidence. `read`: the built-in gesture the motion is; only
+    /// a gesture taught as that one takes it. The normalised shape alone cannot tell: a wave would match a taught clap.
+    static func match(_ motion: [Vec3], _ templates: [GestureTemplate], read: String?) -> GestureDetection? {
+        let query = normalised(motion), size = size(motion)
         var best: (name: String, ratio: Double)?
         for template in templates {
+            if let least = template.size, size < least * smallest || (read != nil && read != template.like) { continue }
             let distance = template.recordings.map { dtw(query, $0) }.min() ?? .infinity
             let ratio = distance / template.threshold
             if ratio <= 1, ratio < (best?.ratio ?? .infinity) { best = (template.name, ratio) }
@@ -159,11 +180,12 @@ public enum Gestures {
     }
 }
 
-/// Feeds samples in, gets gestures out. Teaching: the next `Gestures.recordings` motions become a template.
+/// Feeds samples in, gets gestures out. Teaching: the next `Gestures.recordings` motions of about one size become a
+/// template.
 public struct MotionRecognizer: Sendable {
     public private(set) var templates: [GestureTemplate]
-    /// The gesture being taught and its recordings so far.
-    public private(set) var teaching: (name: String, recorded: [[Vec3]])?
+    /// The gesture being taught, its recordings so far, each with the built-in gesture it is.
+    public private(set) var teaching: (name: String, recorded: [(motion: [Vec3], read: String?)])?
     /// The rest pose in g (a test reads it).
     private(set) var gravity: Vec3?
     private var motion: [Vec3] = []
@@ -249,23 +271,26 @@ public struct MotionRecognizer: Sendable {
     }
 
     private mutating func finish(_ done: [Vec3]) -> Output? {
+        let read = Gestures.builtInGesture(done, before: before)
         let shaped = done.count >= Self.shortest   // a shape needs a few samples; a tap or a flick may be one
         if var t = teaching {
             guard shaped else { return nil }
-            t.recorded.append(done)
+            t.recorded.append((done, read))
+            // The hand's small moves between the gestures are none of them.
+            let least = t.recorded.map { Gestures.size($0.motion) }.max()! * Gestures.smallest
+            t.recorded.removeAll { Gestures.size($0.motion) < least }
             guard t.recorded.count >= Gestures.recordings else {
                 teaching = t
                 return .recorded(t.recorded.count)
             }
             teaching = nil
-            let template = Gestures.template(name: t.name, recordings: t.recorded)
+            let template = Gestures.template(name: t.name, recordings: t.recorded.map(\.motion), reads: t.recorded.map(\.read))
             templates.removeAll { $0.name == t.name }
             templates.append(template)
             return .taught(template)
         }
-        if shaped, let taught = Gestures.match(done, templates) { return .detected(taught) }
-        guard let name = Gestures.builtInGesture(done, before: before),
-              !templates.contains(where: { $0.name == name }) else { return nil }   // taught before it was built in
+        if shaped, let taught = Gestures.match(done, templates, read: read) { return .detected(taught) }
+        guard let name = read, !templates.contains(where: { $0.name == name }) else { return nil }   // taught before it was built in
         return .detected(GestureDetection(name: name, confidence: nil))
     }
 }

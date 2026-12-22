@@ -723,6 +723,22 @@ final class LiveModelTests: XCTestCase {
         XCTAssertEqual(GestureStore(files: files).load().templates, [])
     }
 
+    /// GEST-5: a gesture taught as a built-in one takes its place, and the screen says so.
+    func testAGestureTaughtAsABuiltInSaysSo() async {
+        let fake = FakeLive(waitsForStop: true)
+        let model = LiveModel(make: { fake }, store: GestureStore(files: LiveMemoryFiles()))
+        let run = Task { await model.start(.motion) }
+        while !fake.played { await Task.yield() }
+        for (name, size, says) in [("Circle", 0.6, nil), ("Hello", 1.5, "“Hello” looks like a Wave, so it now counts in place of Wave. Forget it to undo that.")] {
+            model.teach(name)
+            for _ in 0 ..< 3 { fake.send(liveSamples(seconds: 1.7) { Vec3(size * sin(2 * .pi * 1.8 * $0), 0, 0) }) }
+            XCTAssertNil(model.motionPage.teaching, name)
+            XCTAssertEqual(model.motionPage.message, says)
+        }
+        model.stop()
+        await run.value
+    }
+
     /// A name a gesture has, built-in or taught, in any case, is refused with a message, and nothing is taught.
     func testATakenNameIsRefused() async {
         let files = LiveMemoryFiles()
