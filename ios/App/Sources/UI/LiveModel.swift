@@ -12,7 +12,7 @@
 //
 // GEST-6: with Run Shortcuts on and a Shortcut given, gestures work on every screen: one session streams heart rate and
 // motion together (`LiveKind.both`) and goes on from screen to screen. Whether a ring sends both is not known, so the
-// first session that misses one of them settles it for now (`alone`): then motion runs everywhere, and heart rate on the
+// first session that gets only one of them settles it for now (`alone`): then motion runs everywhere, and heart rate on the
 // "Live heart rate" screen; or heart rate everywhere, if motion does not come alone either. The next return to the front
 // tries both again, unless the ring refused (`refused`) or the session was kept behind a Shortcut.
 

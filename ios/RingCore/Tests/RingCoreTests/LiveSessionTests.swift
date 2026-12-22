@@ -381,6 +381,7 @@ final class LiveSessionTests: XCTestCase {
         }
         let rows = [
             Row(gone: "motion refused, status 02", arrived: "heart rate only", byMs: 5_000 ... 6_000, set: { $0.acmReply = [0x07, 0x01, 0x02] }),
+            Row(gone: "motion refused, status 02", arrived: "neither", byMs: 5_000 ... 6_000, set: { ($0.acmReply, $0.beatsPaused) = ([0x07, 0x01, 0x02], true) }),
             Row(gone: "motion refused, status 01", arrived: "neither", byMs: 0 ... 500, set: { $0.acmReply = [0x2f, 0x02, 0x2f, 0x01] }),
             Row(gone: "motion silent", arrived: "heart rate only", byMs: 5_000 ... 6_000, set: { $0.acmPaused = true }),
             Row(gone: "motion silent", arrived: "heart rate only", byMs: 15_000 ... 16_000, set: { ($0.acmPaused, $0.beatsPaused) = (true, true) },
