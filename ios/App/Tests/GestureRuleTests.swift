@@ -59,10 +59,27 @@ final class GestureRuleTests: XCTestCase {
         XCTAssertEqual(seen(shaken(1.2, 16)), [Gestures.doubleSnap])
     }
 
-    /// A wrist turned over and back, also with a swing too many: no wave, which lasts longer.
-    func testATwistIsNoGesture() {
-        XCTAssertEqual(seen(Self.swing(0.8, 2.2) { sin(.pi * $0) }), [])
-        XCTAssertEqual(seen(Self.swing(0.8, 1.7) { sin(3 * .pi * $0) }), [], "a swing too many")
+    /// `n` swings of `g`, over and back, in 0.8 s; the hand then stays where it got to.
+    private static func turns(_ n: Double, _ g: Double) -> [Vec3] {
+        let turned = swing(0.8, g) { (1 - cos(n * .pi * $0)) / 2 }
+        return turned + [Vec3](repeating: turned.last!, count: 30)
+    }
+
+    func testATwistIsOverAndBack() {
+        XCTAssertEqual(seen(Self.turns(2, 2.2)), [Gestures.twist])
+        XCTAssertEqual(seen(Self.turns(3, 1.8)), [Gestures.twist], "a small swing too many")
+        XCTAssertEqual(seen(Self.turns(2, 1.3)), [], "small")
+        XCTAssertEqual(seen(Self.turns(1, 2.2)), [], "over only")
+    }
+
+    /// A wave that is over within 1.1 s is nothing, not a twist; one that lasts longer is a wave.
+    func testABriskWaveIsNoTwist() {
+        XCTAssertEqual(seen(Self.turns(3, 2.2)), [], "three full swings")
+        XCTAssertEqual(seen(Self.turns(4, 1.8)), [], "four small ones")
+        for (hz, cycles, wave) in [(2.5, 2.0, false), (2.5, 2.5, false), (2.5, 3, true), (1.8, 2, false), (1.8, 2.5, true), (3.5, 3.5, false)] {
+            let motion = Self.swing(cycles / hz, 1.5) { sin(2 * .pi * cycles * $0) }
+            XCTAssertEqual(seen(motion), wave ? [Gestures.wave] : [], "\(cycles) cycles at \(hz) Hz")
+        }
     }
 
     /// Two hard knocks too far apart in one motion (the hand moves on between them): no double and no Flick.
