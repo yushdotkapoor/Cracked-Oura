@@ -17,8 +17,9 @@
 //
 // GEST-6: `.both` runs the two on one link: the heart rate as above, then the accelerometer once the subscription is
 // answered (or after 2 s). They are separate features of the ring with separate frames, but no source says whether a ring
-// sends both at once (open_oura runs one at a time), so the session finds out: a stream refused, silent or stopped while
-// it is asked for ends it as `.oneStream`, the line says which, and the app goes on with one (LiveModel). Every stop sends
+// sends both at once (open_oura runs one at a time), so the session finds out: a stream refused, or missing while the
+// other comes, ends it as `.oneStream`, the line says which, and the app goes on with one (LiveModel). Once both have come,
+// beats that stop do not end it: the ring is off the finger more likely than unable. Every stop sends
 // the subscription's 0, OFF and the restore.
 //
 // The parsers port open_oura's (crates/oura-link/src/client.rs: parse_acm_frame, parse_live_hr_frame, bpm_from_ibi),
@@ -77,6 +78,9 @@ public enum LiveParse {
         return LiveBeat(ibiMs: ibi, valid: n[9] >> 4 == 1 && (300 ... 2000).contains(ibi))
     }
 
+    /// `acm` of one frame of a notification.
+    static func acm(_ frame: Frame) -> AcmFrame? { acm([frame.tag, 0] + frame.payload) }
+
     /// `beat` of one frame of a notification.
     static func beat(_ frame: Frame) -> LiveBeat? {
         beat([frame.tag, UInt8(truncatingIfNeeded: frame.payload.count)] + frame.payload)
@@ -105,13 +109,20 @@ public enum LiveParse {
     }
 
     /// LIVE-2: the whole frames of a notification, in order (a Ring 5 packs several into one), and whether bytes were
-    /// left that make no whole frame. Not `FrameParser`, which drops the whole notification for a cut-short last frame.
+    /// left that make no whole frame. GEST-6: an accelerometer frame's size is not what its length byte says (`acm`): it is
+    /// 10 bytes for 0x08 (one sample), else 16; one cut short after its first sample is still given, for that sample. Not `FrameParser`, which
+    /// drops the whole notification for a cut-short last frame.
     static func frames(_ n: [UInt8]) -> (frames: [Frame], partial: Bool) {
         var frames: [Frame] = []
         var i = 0
-        while i + 2 <= n.count, i + 2 + Int(n[i + 1]) <= n.count {
-            frames.append(Frame(tag: n[i], payload: Array(n[(i + 2) ..< (i + 2 + Int(n[i + 1]))])))
-            i += 2 + Int(n[i + 1])
+        while i + 2 <= n.count {
+            let motion = n[i] == 0x33
+            let size = motion ? (n[i + 1] == 0x08 ? 10 : 16) : 2 + Int(n[i + 1])
+            let end = min(i + size, n.count)
+            guard end == i + size || motion && end - i >= 10 else { break }
+            frames.append(Frame(tag: n[i], payload: Array(n[(i + 2) ..< end])))
+            if end < i + size { return (frames, true) }
+            i = end
         }
         return (frames, i < n.count)
     }
@@ -144,8 +155,10 @@ public enum LiveEnd: String, CaseIterable, Equatable, Sendable {
     case sync = "a sync needed the ring"
     case wizard = "ring setup needed the ring"
     case refused = "the ring refused"
-    /// GEST-6: `.both` only: one of the two was refused, stayed silent or stopped (`LiveSummary.gone`).
+    /// GEST-6: `.both` only: one of the two was refused, or did not come or stopped while the other came (`LiveSummary.gone`).
     case oneStream = "one stream only"
+    /// GEST-6: `.both` only: nothing came of either, which says nothing about sending both.
+    case bothSilent = "both silent"
     /// GEST-6: motion alone: no sample came, or they stopped.
     case noMotion = "no motion", motionStopped = "motion stopped"
     case linkLost = "link lost"
@@ -312,7 +325,8 @@ public final class LiveSession: @unchecked Sendable {
     static let staleMs: UInt64 = 5_000
     /// GEST-6: how often the streams are looked at. The accelerometer sends about 25 frames a second as long as it runs, so
     /// one such time without any, while beats come, is a stop; with no beats either it takes two, longer than the few
-    /// seconds a weak link lasts before it is lost. No beat frame, valid or not, for `noBeatMs` is a silent heart rate.
+    /// seconds a weak link lasts before it is lost. No beat frame, valid or not, for `noBeatMs` is a silent heart rate; until
+    /// then a first beat may still come, so with nothing at all from the start the session waits as long.
     static let quietMs: UInt64 = 5_000
     static let replyMs: UInt64 = 2_000
     static let authMs: UInt64 = 5_000
@@ -511,18 +525,17 @@ public final class LiveSession: @unchecked Sendable {
             if let asked { return asked }
             switch await link.next() {
             case .notification(let bytes):
-                // An accelerometer notification is read whole, as before: its length byte is not its size.
-                if kind.hasMotion, bytes.first == 0x33, let frame = LiveParse.acm(bytes) {
-                    let jumps = s.seqJumps
-                    s.count(frame)
-                    if s.seqJumps > jumps { onEvent(.motionGap) }
-                    onEvent(.motion(frame.samples))
-                    continue
-                }
                 let (frames, partial) = LiveParse.frames(bytes)
                 if partial { s.tags["partial", default: 0] += 1 }
                 var valid = false
                 for frame in frames {   // in order: a Ring 5 packs several frames into one notification
+                    if kind.hasMotion, let motion = LiveParse.acm(frame) {
+                        let jumps = s.seqJumps
+                        s.count(motion)
+                        if s.seqJumps > jumps { onEvent(.motionGap) }
+                        onEvent(.motion(motion.samples))
+                        continue
+                    }
                     s.see(frame)
                     if frame.tag == 0x2f, frame.payload.first == 0x23 {   // the reply to the live heart rate start
                         let status = frame.payload.count > 2 ? DrainEngine.hexByte(frame.payload[2]) : "none"
@@ -586,15 +599,20 @@ public final class LiveSession: @unchecked Sendable {
             case .timeout(let id) where id == look:
                 quiet = (s.acmFrames == seen.frames ? quiet.motion + 1 : 0, s.beats == seen.beats ? quiet.heartRate + 1 : 0)
                 seen = (s.acmFrames, s.beats)
-                if quiet.motion > 0, s.acmFrames == 0 || quiet.heartRate == 0 || quiet.motion > 1 {
-                    guard kind == .both else { return s.acmFrames == 0 ? .noMotion : .motionStopped }
-                    let refused = s.motionStatus.flatMap { $0 == "00" ? nil : "refused, status \($0)" }
-                    s.gone = "motion " + (s.acmFrames > 0 ? "stopped" : refused ?? "silent")
-                    return .oneStream
-                }
-                if kind == .both, quiet.heartRate * Self.quietMs >= Self.noBeatMs {
+                if s.gone == "heart rate stopped", quiet.heartRate == 0 { s.gone = "heart rate stopped and came back" }
+                if kind == .motion {
+                    if s.acmFrames == 0 { return .noMotion }
+                    if quiet.motion > 1 { return .motionStopped }
+                } else if quiet.motion > 0 {
+                    let refused = s.motionStatus.flatMap { s.acmFrames > 0 || $0 == "00" ? nil : "refused, status \($0)" }
+                    if refused != nil || quiet.heartRate == 0 {
+                        s.gone = "motion " + (refused ?? (s.acmFrames > 0 ? "stopped" : "silent"))
+                        return .oneStream
+                    }
+                    if quiet.motion >= (s.acmFrames > 0 ? 2 : Self.noBeatMs / Self.quietMs) { return .bothSilent }
+                } else if quiet.heartRate * Self.quietMs >= Self.noBeatMs {
                     s.gone = "heart rate " + (s.beats > 0 ? "stopped" : "silent")
-                    return .oneStream
+                    if s.beats == 0 { return .oneStream }
                 }
                 look = link.arm(afterMs: Self.quietMs)
             case .lost:

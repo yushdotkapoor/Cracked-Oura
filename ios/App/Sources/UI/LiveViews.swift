@@ -178,7 +178,10 @@ struct MotionView: View {
                 NavigationLink("Record gestures", value: AppNavigation.RingPage.recordGestures)   // GEST-1
                 Toggle("Run Shortcuts", isOn: Binding(get: { page.runShortcuts }, set: { model.setRunShortcuts($0) }))
                     .tint(Theme.Palette.accent)
-                if page.running, page.runShortcuts {
+                if let problem = page.notWorking {   // GEST-6
+                    Text(verbatim: problem).font(Theme.Typeface.label).foregroundStyle(Theme.Palette.warn)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if page.running, page.runShortcuts {
                     Text(verbatim: page.ready ? "Ready for a gesture." : "Not ready: hold your hand still for a moment.")
                         .font(Theme.Typeface.label).foregroundStyle(page.ready ? Theme.Palette.accent : Theme.Palette.textMuted)
                 }

@@ -163,6 +163,36 @@ final class LiveRing5ParseTests: XCTestCase {
         XCTAssertTrue(LiveParse.ring5Plausible(Frame(tag: 0x2f, payload: [0x28, 0x02, 0, 2, 0, 0, 107, 0x09])))
     }
 
+    /// GEST-6: accelerometer frames among others in one notification, each by its own size.
+    func testMotionIsReadFrameByFrameToo() {
+        let beat: [UInt8] = [0x2f, 0x08, 0x28, 0x02, 0x00, 0x02, 0x00, 0x00, 0x59, 0x13]
+        let unknown: [UInt8] = [0x46, 0x02, 0x33, 0x33]
+        func acm(_ length: UInt8, _ samples: Int) -> [UInt8] { [0x33, length, 0x32, 7, 1, 0, 2, 0, 3, 0] + (samples == 2 ? [4, 0, 5, 0, 6, 0] : []) }
+        // The bytes, then what each frame is: the samples of an accelerometer frame, 0 for another one.
+        let rows: [(String, [UInt8], [Int], Bool)] = [
+            ("motion, beat", acm(0x0e, 2) + beat, [2, 0], false),
+            ("beat, motion", beat + acm(0x0e, 2), [0, 2], false),
+            ("one sample, beat", acm(0x08, 1) + beat, [1, 0], false),
+            ("open_oura's length byte", acm(0x0c, 2) + beat + acm(0x0c, 2), [2, 0, 2], false),
+            ("two motion frames", acm(0x0e, 2) + acm(0x0e, 2), [2, 2], false),
+            ("one sample twice", acm(0x08, 1) + acm(0x08, 1), [1, 1], false),
+            ("cut after one sample", beat + acm(0x0e, 2).dropLast(3), [0, 1], true),
+            ("cut in the first sample", beat + acm(0x0e, 2).prefix(9), [0], true),
+            ("a cut beat", acm(0x0e, 2) + beat.dropLast(), [2], true),
+            ("an unknown tag", unknown + acm(0x0e, 2) + unknown + beat, [0, 2, 0, 0], false),
+        ]
+        for (name, bytes, kinds, partial) in rows {
+            let read = LiveParse.frames(bytes)
+            XCTAssertEqual(read.frames.map { LiveParse.acm($0)?.samples.count ?? 0 }, kinds, name)
+            XCTAssertEqual(read.partial, partial, name)
+            for case let motion? in read.frames.map({ LiveParse.acm($0) }) {
+                XCTAssertEqual([motion.rate, motion.seq], [0x32, 7], name)
+                XCTAssertEqual(motion.samples, Array([AcmSample(x: 1, y: 2, z: 3), AcmSample(x: 4, y: 5, z: 6)].prefix(motion.samples.count)), name)
+            }
+            XCTAssertEqual(read.frames.compactMap { LiveParse.beat($0) }.count, kinds.contains(0) ? 1 : 0, name)
+        }
+    }
+
     /// The 0x80 decoding against the backend's own (backend/src/ring/layouts.py `_decode_beats`, derive.py
     /// `_plausible_beat`) for every two-byte beat. Needs the backend's Python, as CodecWireCrossCheckTests.
     func testPushedBeatsMatchTheBackendForEveryPair() throws {
@@ -353,12 +383,10 @@ final class LiveSessionTests: XCTestCase {
             Row(gone: "motion refused, status 02", arrived: "heart rate only", byMs: 5_000 ... 6_000, set: { $0.acmReply = [0x07, 0x01, 0x02] }),
             Row(gone: "motion refused, status 01", arrived: "neither", byMs: 0 ... 500, set: { $0.acmReply = [0x2f, 0x02, 0x2f, 0x01] }),
             Row(gone: "motion silent", arrived: "heart rate only", byMs: 5_000 ... 6_000, set: { $0.acmPaused = true }),
-            Row(gone: "motion silent", arrived: "neither", byMs: 5_000 ... 6_000, set: { ($0.acmPaused, $0.beatsPaused) = (true, true) }),
+            Row(gone: "motion silent", arrived: "heart rate only", byMs: 15_000 ... 16_000, set: { ($0.acmPaused, $0.beatsPaused) = (true, true) },
+                laterMs: 12_000, later: { $0.beatsPaused = false }),
             Row(gone: "motion stopped", arrived: "both", byMs: 25_000 ... 31_000, set: { _ in }, laterMs: 20_000, later: { $0.acmPaused = true }),
-            Row(gone: "motion stopped", arrived: "both", byMs: 30_000 ... 36_000, set: { _ in }, laterMs: 20_000,
-                later: { ($0.acmPaused, $0.beatsPaused) = (true, true) }),
             Row(gone: "heart rate silent", arrived: "motion only", byMs: 40_000 ... 43_000, set: { $0.beatsPaused = true }),
-            Row(gone: "heart rate stopped", arrived: "both", byMs: 60_000 ... 66_000, set: { _ in }, laterMs: 20_000, later: { $0.beatsPaused = true }),
             Row(gone: "heart rate refused, status 01", arrived: "neither", byMs: 0 ... 500, set: { $0.liveHeartRateMode = .status(0x01) }),
             Row(gone: "heart rate refused, status 03", arrived: "neither", byMs: 0 ... 500, set: { $0.liveHeartRateMode = .refuse(0x03) }),
         ]
@@ -386,6 +414,71 @@ final class LiveSessionTests: XCTestCase {
             XCTAssertFalse(w.ring.heartRateLive || w.ring.subscribed || w.ring.acmUntilMs != nil, "\(row.gone): both off")
             XCTAssertNil(w.ringState.liveCleanup, row.gone)
             XCTAssertNil(w.state.syncLatch, "a live refusal never latches the sync")
+        }
+    }
+
+    /// Nothing at all says nothing about sending both, from the start or later on: another end, which names no stream.
+    func testBothSilentIsNotAMissingStream() {
+        for (after, arrived, byMs) in [(UInt64(0), "neither", UInt64(40_000) ... 41_000), (20_000, "both", 30_000 ... 33_000)] {
+            let w = DrainWorld()
+            let box = ResultBox<LiveSummary>()
+            if after == 0 { (w.ring.acmPaused, w.ring.beatsPaused) = (true, true) }
+            w.spawnLive(w.live(), .both, into: box)
+            w.sim.runUntil(ms: DrainWorld.start + after)
+            (w.ring.acmPaused, w.ring.beatsPaused) = (true, true)
+            w.sim.runUntil(ms: DrainWorld.start + 120_000)
+            guard let summary = box.value else { XCTFail("\(arrived): never ended"); continue }
+            XCTAssertEqual(summary.end, .bothSilent, arrived)
+            XCTAssertTrue(byMs.contains(summary.durationMs), "\(arrived): \(summary.durationMs) ms")
+            XCTAssertTrue(summary.line().contains(" s, ended: both silent; arrived: \(arrived); "), summary.line())
+            XCTAssertFalse(summary.refused)
+            XCTAssertEqual(Array(w.ring.writes.suffix(3)), [unsubscribe, off, restore], arrived)
+            XCTAssertNil(w.ringState.liveCleanup)
+        }
+    }
+
+    /// Once both came, beats that stop (the ring is off the finger) leave the session running, "No reading" shows, and they
+    /// come back; the line says so.
+    func testBeatsThatStopLaterDoNotEndBoth() {
+        for back in [false, true] {
+            let w = DrainWorld(), events = LiveEvents()
+            let box = ResultBox<LiveSummary>()
+            let live = w.live()
+            w.spawnLive(live, .both, into: box, events: events)
+            w.sim.runUntil(ms: DrainWorld.start + 20_000)
+            w.ring.beatsPaused = true
+            w.sim.runUntil(ms: DrainWorld.start + 200_000)
+            XCTAssertNil(box.value)
+            XCTAssertTrue(events.events.contains(.beatsStopped))
+            let beats = events.events.filter { if case .beat = $0 { return true } else { return false } }.count
+            w.ring.beatsPaused = !back
+            w.sim.runUntil(ms: DrainWorld.start + 220_000)
+            let after = events.events.filter { if case .beat = $0 { return true } else { return false } }.count
+            XCTAssertEqual(after > beats, back)
+            live.stop()
+            w.sim.runUntil(ms: DrainWorld.start + 230_000)
+            XCTAssertEqual(box.value?.end, .stopped)
+            let gone = "arrived: both, heart rate stopped" + (back ? " and came back; " : "; ")
+            XCTAssertTrue(box.value?.line().contains(gone) == true, box.value?.line() ?? "")
+        }
+    }
+
+    /// Both in one notification, in any order: each beat and each sample is read, and no sample is made of a beat's bytes.
+    func testBothInOneNotificationAreBothRead() {
+        let one: ([UInt8]) -> [UInt8] = { [0x33, 0x08] + $0[2 ..< 10] }
+        let packings: [(String, Int, ([UInt8], [UInt8]) -> [UInt8])] = [
+            ("motion, beat", 2, { $0 + $1 }), ("beat, motion", 2, { $1 + $0 }), ("one sample, beat", 1, { one($0) + $1 }),
+        ]
+        for (name, samples, pack) in packings {
+            let w = DrainWorld(), events = LiveEvents()
+            w.ring.packBoth = pack
+            let summary = w.runLive(w.live(), .both, events: events, limitMs: 60_000)
+            XCTAssertEqual(summary.end, .timeLimit, name)
+            XCTAssertNil(summary.gone, name)
+            XCTAssertGreaterThan(summary.acmFrames, 1_400, name)
+            XCTAssertEqual(summary.beats, summary.acmFrames, name)
+            let sent = [AcmSample(x: 16, y: 32, z: 1000), AcmSample(x: 17, y: 33, z: 1001)].prefix(samples)
+            for case .motion(let read) in events.events where read != Array(sent) { return XCTFail("\(name): \(read)") }
         }
     }
 

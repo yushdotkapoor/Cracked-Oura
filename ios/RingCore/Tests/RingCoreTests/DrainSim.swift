@@ -405,6 +405,9 @@ final class SimRing: RingTransport, @unchecked Sendable {
     var acmPaused = false
     /// The 0x33 frames' length byte: 0x0e fits their 14 bytes; open_oura's Ring 5 vector carries 0x0c for the same size.
     var acmLengthByte: UInt8 = 0x0e
+    /// GEST-6: with it each accelerometer frame comes with a beat in one notification, as this puts them together, and no
+    /// beat comes alone.
+    var packBoth: ((_ motion: [UInt8], _ beat: [UInt8]) -> [UInt8])?
     /// Whether the ring answers real-time OFF (`07 01 00`).
     var answersOff = true
     /// The status byte of the restore's reply (`2f 03 23 02 xx`).
@@ -712,7 +715,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
     private func beats(_ gen: Int, ibi: UInt16, validity: UInt8, everyMs: UInt64) {
         clock.schedule(afterMs: everyMs) { [self] in
             guard gen == generation, heartRateLive else { return }
-            if !beatsPaused { continuation?.yield(Self.beat28(ibi, validity)) }
+            if !beatsPaused, packBoth == nil { continuation?.yield(Self.beat28(ibi, validity)) }
             beats(gen, ibi: ibi, validity: validity, everyMs: everyMs)
         }
     }
@@ -743,7 +746,8 @@ final class SimRing: RingTransport, @unchecked Sendable {
             guard !acmPaused else { return acm(gen) }
             acmSeq &+= 1 &+ acmLost
             acmLost = 0
-            continuation?.yield([0x33, acmLengthByte, 0x32, acmSeq, 0x10, 0x00, 0x20, 0x00, 0xe8, 0x03, 0x11, 0x00, 0x21, 0x00, 0xe9, 0x03])
+            let frame = [0x33, acmLengthByte, 0x32, acmSeq, 0x10, 0x00, 0x20, 0x00, 0xe8, 0x03, 0x11, 0x00, 0x21, 0x00, 0xe9, 0x03]
+            continuation?.yield(packBoth?(frame, Self.beat28(857, 1)) ?? frame)
             acm(gen)
         }
     }

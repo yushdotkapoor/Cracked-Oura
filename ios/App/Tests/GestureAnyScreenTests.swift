@@ -207,8 +207,8 @@ final class GestureAnyScreenTests: XCTestCase {
         await waitUntil("motion alone") { ring.runs.count == 2 && ring.streaming }
         XCTAssertEqual(ring.runs, [.both, .motion])
         let face = LiveCardFace(model.heartRate)
-        XCTAssertEqual([face.title, face.line, face.button], ["Live heart rate", LiveModel.givesWay, "Try again"])
-        XCTAssertEqual(LiveCardFace.todayNote(model.heartRate, .noData), LiveModel.givesWay)
+        XCTAssertEqual([face.title, face.line, face.button], ["Live heart rate", LiveModel.givesWay("heart rate silent"), "Try again"])
+        XCTAssertEqual(LiveCardFace.todayNote(model.heartRate, .noData), LiveModel.givesWay("heart rate silent"))
         XCTAssertNil(LiveCardFace.todayNote(model.heartRate, .locked))
         model.heartRateScreen(open: true)
         await waitUntil("heart rate") { ring.runs.count == 3 && ring.streaming }
@@ -308,7 +308,7 @@ final class GestureAnyScreenTests: XCTestCase {
         sleeper.wake()
         await settle()
         XCTAssertEqual([ring.runs.count, ring.stops], [2, 0], "the same session")
-        XCTAssertEqual(model.heartRate.message, LiveModel.givesWay)
+        XCTAssertEqual(model.heartRate.message, LiveModel.givesWay("heart rate silent"))
         model.motionScreen(open: true)
         model.motionScreen(open: false)
         await settle()
@@ -333,6 +333,7 @@ final class GestureAnyScreenTests: XCTestCase {
             front(model)
             await waitUntil("heart rate") { ring.runs.count == 3 && ring.streaming }
             XCTAssertEqual(ring.runs, [.both, .motion, .heartRate], "\(dead)")
+            XCTAssertEqual(model.motionPage.notWorking, "Gestures don't work now. \(LiveModel.text(dead, .motion)) Tap Start to try again.")
             XCTAssertNil(LiveCardFace.todayNote(model.heartRate, .noData))
             model.motionScreen(open: true)
             await waitUntil("the Motion screen says so") { ring.runs.count == 4 && !model.isRunning }
@@ -343,6 +344,8 @@ final class GestureAnyScreenTests: XCTestCase {
             model.motionScreen(open: true)
             model.resume(.motion)   // Start: its last end there could not clear by itself
             await waitUntil("motion comes") { ring.runs.count == 6 && ring.streaming }
+            XCTAssertNil(model.motionPage.notWorking)
+            XCTAssertEqual(model.heartRate.message, LiveModel.givesWay(nil))
             model.motionScreen(open: false)
             await settle()
             XCTAssertEqual(ring.runs.count, 6, "that session goes on: gestures have the ring again")
@@ -351,6 +354,119 @@ final class GestureAnyScreenTests: XCTestCase {
             XCTAssertEqual(ring.runs.last, .both, "\(dead): a refusal the samples disproved is forgotten")
             await end(model)
         }
+    }
+
+    /// The card says what is known: that the ring does not send both only after it refused motion beside heart rate.
+    func testTheCardClaimsNoMoreThanTheRingSaid() {
+        let end = ", and your gestures need motion. The Live heart rate screen shows it, and gestures wait there."
+        for gone in ["heart rate silent", "motion silent", "motion stopped", nil] {
+            XCTAssertEqual(LiveModel.givesWay(gone), "Not live now: your ring didn't keep sending heart rate and motion together" + end)
+        }
+        XCTAssertEqual(LiveModel.givesWay("motion refused, status 02"), "Not live: your ring doesn't send motion together with heart rate" + end)
+        XCTAssertEqual(LiveModel.givesWay("heart rate refused, status 01"), "Not live: your ring refused live heart rate. Your gestures still work.")
+    }
+
+    /// Motion alone runs in heart rate's place, then does not: the card says what is wrong now, not that motion runs.
+    func testTheCardSaysWhyMotionDoesNotRunEither() async {
+        for (end, line, button) in [(LiveEnd.connectFailed, "The ring could not be reached. Keep it near the phone. Live starts again by itself.", nil),
+                                    (.latched, "Ring sync is stopped; the Ring tab says why.", "Try again"),
+                                    (.authFailed, "The ring did not accept this phone's key.", "Try again")] as [(LiveEnd, String, String?)] {
+            let ring = ScriptRing([.oneStream, end]), sleeper = TestSleeper()
+            let model = model(ring, sleeper: sleeper)
+            front(model)
+            await waitUntil("motion ended") { ring.runs.count == 2 && !model.isRunning }
+            let face = LiveCardFace(model.heartRate)
+            XCTAssertEqual([face.line, face.button], [line, button], "\(end)")
+            XCTAssertNil(LiveCardFace.todayNote(model.heartRate, .noData))
+            leave(model)
+            sleeper.wake()
+        }
+    }
+
+    /// The reason remembered with a refusal is that refusal's, whatever came after it.
+    func testARememberedRefusalKeepsItsReason() async {
+        let gone = "heart rate refused, status 01"
+        let ring = ScriptRing([.oneStream, .noMotion], gone: gone)
+        let model = model(ring)
+        front(model)
+        await waitUntil("heart rate") { ring.runs.count == 3 && ring.streaming }
+        await away(model, ring)
+        XCTAssertEqual(ring.runs.last, .motion)
+        XCTAssertEqual(model.heartRate.message, LiveModel.givesWay(gone))
+        XCTAssertNil(model.motionPage.notWorking)
+        await end(model)
+    }
+
+    /// Neither stream came: both are tried again, each time later, and nothing is settled.
+    func testBothSilentTriesBothAgain() async {
+        let ring = ScriptRing([.bothSilent, .bothSilent]), sleeper = TestSleeper()
+        let model = model(ring, sleeper: sleeper)
+        front(model)
+        for _ in 0 ..< 2 {
+            await waitUntil("the wait") { sleeper.waiting == 1 }
+            XCTAssertEqual(LiveCardFace(model.heartRate).line, "The ring sent nothing. Live starts again by itself.")
+            sleeper.wake()
+        }
+        await waitUntil("both") { ring.runs.count == 3 && ring.streaming }
+        XCTAssertEqual(ring.runs, [.both, .both, .both])
+        XCTAssertEqual(sleeper.asked, [2_000, 5_000])
+        await end(model)
+    }
+
+    /// Motion that starts and stops within a minute is tried less and less often; after a longer session at once again.
+    func testMotionThatKeepsStoppingBacksOff() async {
+        for (ms, waits) in [(UInt64(20_000), [UInt64(2_000), 5_000, 15_000]), (60_000, [2_000, 2_000, 2_000])] {
+            let ring = ScriptRing([.oneStream, .motionStopped, .motionStopped, .motionStopped], stoppedAfterMs: ms), sleeper = TestSleeper()
+            let model = model(ring, sleeper: sleeper)
+            front(model)
+            for _ in waits {
+                await waitUntil("the wait") { sleeper.waiting == 1 }
+                sleeper.wake()
+            }
+            await waitUntil("motion") { ring.runs.count == 5 && ring.streaming }
+            XCTAssertEqual(sleeper.asked, waits, "\(ms) ms")
+            await end(model)
+        }
+    }
+
+    /// "Try again" on the card counts for the session of both, though its last end could not clear by itself.
+    func testTryAgainStartsBothAfterADeadEnd() async {
+        let ring = ScriptRing([.authFailed])
+        let model = model(ring)
+        front(model)
+        await waitUntil("ended") { ring.runs.count == 1 && !model.isRunning }
+        XCTAssertEqual(LiveCardFace(model.heartRate).button, "Try again")
+        model.resume(.heartRate)
+        await waitUntil("both") { ring.runs.count == 2 && ring.streaming }
+        XCTAssertEqual(ring.runs, [.both, .both])
+        await end(model)
+    }
+
+    /// The keyboard goes with the app to the background; one that is up again before the app is active still counts.
+    func testTheKeyboardIsForgottenOnTheWayOutNotOnTheReturn() async {
+        for (upAgain, count) in [(false, 1), (true, 0)] {
+            let lives = Lives(), opened = Opened()
+            let model = model(lives, opened)
+            front(model)
+            await waitUntil("both run") { lives.last?.played == true }
+            model.keyboard(shown: true)
+            leave(model)
+            await waitUntil("stopped") { !model.isRunning }
+            if upAgain { model.keyboard(shown: true) }
+            front(model)
+            await waitUntil("both run again") { lives.count == 2 && lives.last?.played == true }
+            lives.last?.send(Self.still(1) + Self.doubleTap)
+            XCTAssertEqual(opened.urls.count, count)
+            opened.advance(LiveModel.leavingS)
+            await end(model)
+        }
+    }
+
+    func testTheMotionScreenSaysThatGesturesDoNotWork() throws {
+        let views = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/UI/LiveViews.swift")
+        let text = try String(contentsOf: views, encoding: .utf8)
+        XCTAssertTrue(text.contains("if let problem = page.notWorking {"))
+        XCTAssertTrue(text.contains("Text(verbatim: problem)"))
     }
 
     // MARK: The app's session

@@ -17,7 +17,9 @@ final class ScriptSession: LiveStreaming, @unchecked Sendable {
     private var waiting: CheckedContinuation<Void, Never>?
     private var stopCount = 0
 
-    init(end: LiveEnd?, gone: String? = nil) { (self.end, self.gone) = (end, gone) }
+    private let stoppedAfterMs: UInt64
+
+    init(end: LiveEnd?, gone: String? = nil, stoppedAfterMs: UInt64 = 0) { (self.end, self.gone, self.stoppedAfterMs) = (end, gone, stoppedAfterMs) }
 
     var kind: LiveKind? { lock.withLock { ranKind } }
     var stops: Int { lock.withLock { stopCount } }
@@ -28,6 +30,7 @@ final class ScriptSession: LiveStreaming, @unchecked Sendable {
         if let end {
             var summary = LiveSummary(kind: kind, end: end)
             if end == .oneStream { summary.gone = gone }
+            if end == .motionStopped { summary.durationMs = stoppedAfterMs }
             if end == .timeLimit { summary.durationMs = kind.hasMotion ? LiveSession.motionLimitMs : LiveSession.heartRateLimitMs }
             return summary
         }
@@ -64,12 +67,16 @@ final class ScriptRing: @unchecked Sendable {
 
     /// GEST-6: `gone` of the sessions that end as `.oneStream`.
     private let gone: String
+    /// GEST-6: how long the sessions that end as `.motionStopped` streamed.
+    private let stoppedAfterMs: UInt64
 
-    init(_ script: [LiveEnd?] = [], gone: String = "heart rate silent") { (self.script, self.gone) = (script, gone) }
+    init(_ script: [LiveEnd?] = [], gone: String = "heart rate silent", stoppedAfterMs: UInt64 = 20_000) {
+        (self.script, self.gone, self.stoppedAfterMs) = (script, gone, stoppedAfterMs)
+    }
 
     func make() -> LiveStreaming {
         lock.withLock {
-            let session = ScriptSession(end: script.isEmpty ? nil : script.removeFirst(), gone: gone)
+            let session = ScriptSession(end: script.isEmpty ? nil : script.removeFirst(), gone: gone, stoppedAfterMs: stoppedAfterMs)
             made.append(session)
             return session
         }
