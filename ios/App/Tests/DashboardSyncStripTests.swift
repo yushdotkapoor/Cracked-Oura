@@ -127,8 +127,8 @@ final class DashboardSyncStripTests: XCTestCase {
             (SyncProgress(phase: .unlocking), "Syncing: unlocking the ring", "Unlocking"),
             (SyncProgress(phase: .preparing), "Syncing: preparing the ring", "Preparing"),
             (SyncProgress(phase: .reading), "Syncing: reading the ring", "Reading"),
-            (SyncProgress(phase: .reading, readFraction: 0.427), "Syncing: reading the ring, 42%", "Reading 42%"),
-            (SyncProgress(phase: .reading, readFraction: 1), "Syncing: reading the ring, 100%", "Reading 100%"),
+            (SyncProgress(phase: .reading, readFraction: 0.427), "Syncing: reading the ring, 47%", "Reading 47%"),
+            (SyncProgress(phase: .reading, readFraction: 1), "Syncing: reading the ring, 90%", "Reading 90%"),
             (SyncProgress(phase: .uploading), "Syncing: uploading", "Uploading"),
         ]
         for (progress, text, pill) in cases {
@@ -146,21 +146,49 @@ final class DashboardSyncStripTests: XCTestCase {
         }
     }
 
-    /// UI-FIX-1: the pill's mark is a ring only while a share is known, else the spinner (a share kept from the reading is
-    /// not drawn in another phase); within a session the ring never goes back.
-    func testTheMarkIsARingOnlyWithAKnownShare() {
-        for phase in [SyncProgress.Phase.connecting, .unlocking, .preparing, .uploading] {
-            XCTAssertEqual(syncing(SyncProgress(phase: phase)).syncing?.mark, .spinner, "\(phase)")
-            XCTAssertEqual(syncing(SyncProgress(phase: phase, readFraction: 0.4)).syncing?.mark, .spinner, "\(phase)")
-        }
-        XCTAssertEqual(syncing(SyncProgress(phase: .reading)).syncing?.mark, .spinner, "no share known")
+    /// UI-FIX-2: a whole sync with a reconnect, a second read session and an upload: the pill's ring always has a value and
+    /// never goes back, and a percentage in the words is the ring's. The next sync starts afresh.
+    func testTheRingFillsOverTheWholeSync() throws {
         let board = SyncProgressBoard()
-        board.set(.connecting)
-        let shown = [0.1, 0.4, 0.2, nil, 0.5].map { (share: Double?) -> SyncProgress.Mark? in
-            board.read(share)
-            return board.current?.mark
+        var last = 0.0
+        func step(_ name: String, _ fill: Double, _ percent: Int? = nil, line: UInt = #line, _ change: () -> Void) throws {
+            change()
+            let current = try XCTUnwrap(board.current, name, line: line)
+            XCTAssertEqual(current.fill, fill, accuracy: 1e-9, name, line: line)
+            XCTAssertGreaterThanOrEqual(current.fill, last, name, line: line)
+            last = current.fill
+            guard current.active else { return }
+            let strip = syncing(current)
+            XCTAssertEqual(strip.syncing?.fill, current.fill, name, line: line)
+            for words in [strip.pill, strip.text] {
+                XCTAssertEqual(words.filter(\.isNumber), percent.map(String.init) ?? "", words, line: line)
+                if percent != nil { XCTAssertTrue(words.hasSuffix(" \(Int((current.fill * 100).rounded()))%"), words, line: line) }
+            }
         }
-        XCTAssertEqual(shown, [.ring(0.1), .ring(0.4), .ring(0.4), .ring(0.4), .ring(0.5)])
+        try step("connecting", 0.05) { board.set(.connecting) }
+        try step("unlocking", 0.10) { board.set(.unlocking) }
+        try step("preparing", 0.15) { board.set(.preparing) }
+        try step("reading, no share", 0.15) { board.set(.reading) }
+        try step("a share", 0.30, 30) { board.read(0.2) }
+        try step("a rollback", 0.30, 30) { board.read(0.1) }
+        try step("the link broke", 0.30) { board.set(.failed) }
+        try step("a reconnect", 0.30) { board.set(.connecting) }
+        try step("unlocking again", 0.30) { board.set(.unlocking) }
+        try step("preparing again", 0.30) { board.set(.preparing) }
+        try step("a second reading, no share", 0.30) { board.set(.reading) }
+        try step("still below", 0.30, 30) { board.read(0.1) }
+        try step("above", 0.60, 60) { board.read(0.6) }
+        try step("all read", 0.90, 90) { board.read(1) }
+        try step("done", 0.90) { board.set(.done) }
+        try step("uploading", 0.90) { board.beginUpload() }
+        try step("a session that starts during the upload", 0.90) { board.set(.connecting) }
+        try step("its reading", 0.90, 90) { board.read(0.5) }
+        try step("its end", 0.90) { board.set(.done) }
+        try step("its upload", 0.90) { board.beginUpload() }
+        board.endUpload()
+        XCTAssertNil(board.current)
+        last = 0
+        try step("a new sync", 0.05) { board.set(.connecting) }
     }
 
     /// The batch files the upload pass will try, while it runs: not one waiting out its back-off, nor a pending ring's.

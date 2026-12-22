@@ -76,7 +76,10 @@ final class DrainProgressTests: XCTestCase {
         XCTAssertEqual(shares, shares.sorted(), "the share fell")
         XCTAssertTrue(shares.allSatisfy { $0 >= 0 && $0 <= 1 })
         XCTAssertGreaterThan(shares.last!, 0.9, "a caught-up session read nearly all: \(shares)")
-        XCTAssertEqual(board.current, SyncProgress(phase: .done, readFraction: shares.last))
+        XCTAssertEqual(board.current?.phase, .done)
+        XCTAssertEqual(board.current?.readFraction, shares.last)
+        XCTAssertEqual(seen.map(\.fill), seen.map(\.fill).sorted(), "the ring went back")
+        XCTAssertEqual(board.current?.fill, 0.15 + 0.75 * shares.last!, "its end leaves the ring where it was")
 
         // The upload after it, as the app runs it.
         board.beginUpload()
@@ -97,6 +100,52 @@ final class DrainProgressTests: XCTestCase {
         XCTAssertEqual(w.session(), .ok)
         XCTAssertTrue(seen.contains { $0.phase == .reading })
         XCTAssertTrue(seen.allSatisfy { $0.readFraction == nil })
+    }
+
+    /// Ring setup's session has no upload pass after it: it empties the board, so the next sync starts afresh.
+    func testRingSetupsSessionEndsItsSync() {
+        let board = SyncProgressBoard()
+        var seen: [SyncProgress] = []
+        board.didSet = { if let p = $0 { seen.append(p) } }
+        let w = world(board)
+        XCTAssertEqual(w.session(fromPairing: true), .ok)
+        XCTAssertGreaterThan(seen.last?.fill ?? 0, 0.5)
+        XCTAssertNil(board.current)
+        board.set(.connecting)
+        XCTAssertEqual(board.current?.fill, 0.05)
+    }
+
+    /// UI-FIX-2 N5: the board is emptied only once the session is saved, or the strip would read the old times for 30 s;
+    /// and on every path: a session that failed, a commit that threw, a wizard's run that was cancelled (not saved).
+    func testRingSetupsSessionIsSavedBeforeTheBoardIsEmpty() {
+        for path in ["ok", "connect failed", "commit failed", "cancelled"] {
+            let board = SyncProgressBoard()
+            let w = world(board)
+            let before = w.ringState
+            var cleared: [RingState] = []
+            board.didSet = { if $0 == nil { cleared.append(w.ringState) } }
+            switch path {
+            case "connect failed": w.ring.connectMode = .fail
+            case "commit failed": w.faulty.refuse = { $0.hasSuffix(".orb.tmp") }
+            default: break
+            }
+            if path == "cancelled" {
+                let engine = w.engine, serial = w.serial
+                _ = w.sim.executor.start {
+                    withUnsafeCurrentTask { $0?.cancel() }
+                    _ = await engine.runSession(serial: serial, fromPairing: true)
+                }
+                w.sim.runUntil(ms: w.now + 3_600_000)
+                XCTAssertEqual(w.log.count(containing: "not saved"), 1)
+            } else {
+                let outcome = w.session(fromPairing: true)
+                XCTAssertEqual(outcome == .ok, path == "ok", path)
+                XCTAssertNotEqual(cleared.first?.nextAttemptMs, before.nextAttemptMs, "\(path): emptied before the save")
+            }
+            XCTAssertEqual(cleared.count, 1, path)
+            XCTAssertEqual(cleared.first, w.ringState, path)
+            XCTAssertNil(board.current, path)
+        }
     }
 
     /// A session that fails ends the board failed; an upload may then show.

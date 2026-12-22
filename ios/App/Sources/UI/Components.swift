@@ -245,13 +245,13 @@ struct DeltaChip: View {
 struct StatusPill: View {
     let text: String
     let tone: ThemeValues.Tone
-    /// A running sync's mark, in place of the dot.
-    var mark: SyncProgress.Mark?
+    /// How far a running sync is: its progress ring, in place of the dot.
+    var fill: Double?
 
     var body: some View {
         let color = Theme.Palette.tone(tone)
         HStack(spacing: 6) {
-            if let mark { SyncMark(mark: mark) } else { Circle().fill(color).frame(width: 6, height: 6).accessibilityHidden(true) }
+            if let fill { SyncMark(fill: fill) } else { Circle().fill(color).frame(width: 6, height: 6).accessibilityHidden(true) }
             Text(verbatim: text).monospacedDigit().foregroundStyle(Theme.Palette.text)
         }
         .font(.caption.weight(.medium))
@@ -261,26 +261,22 @@ struct StatusPill: View {
     }
 }
 
-/// A running sync's small round mark (SyncProgress.mark): the ring filled to the share read, or the system's spinner. One
-/// size for both, so the pill does not move from phase to phase. The pill's label says it to VoiceOver.
+/// A running sync's small progress ring (SyncProgress.fill), the same in every phase. The pill's label says it to VoiceOver.
 private struct SyncMark: View {
-    let mark: SyncProgress.Mark
+    let fill: Double
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         ZStack {
-            switch mark {
-            case .spinner:
-                ProgressView().progressViewStyle(.circular).controlSize(.mini).tint(Theme.Palette.accent).scaleEffect(0.6)
-            case .ring(let share):
-                Circle().stroke(Theme.Palette.accent.opacity(0.25), lineWidth: 2)
-                Circle().trim(from: 0, to: share)
-                    .stroke(Theme.Palette.accent, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                    .rotationEffect(.degrees(-90))
-                    .animation(reduceMotion ? nil : .easeOut(duration: 0.5), value: share)
-            }
+            Circle().stroke(Theme.Palette.accent.opacity(0.3), lineWidth: 2.5)
+            Circle().trim(from: 0, to: fill)   // flat ends: round ones would nearly close the ring at 90%
+                .stroke(Theme.Palette.accent, lineWidth: 2.5)
+                .rotationEffect(.degrees(-90))
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.5), value: fill)
         }
-        .frame(width: 12, height: 12)
+        .padding(1.25)   // the half of the line outside the circles
+        .frame(width: 16, height: 16)
+        .geometryGroup()   // moved by the words beside it, track and arc move as one
         .accessibilityHidden(true)
     }
 }

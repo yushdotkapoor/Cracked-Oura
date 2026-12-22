@@ -857,6 +857,8 @@ struct StateOutbox: UploadOutbox {
     let files: FileStore
     /// An upload made room in a full outbox, which had paused the sync: an arming moment.
     var pauseCleared: @Sendable () -> Void = {}
+    /// SYNC-PROGRESS: after each saved answer.
+    var progress: SyncProgressBoard?
 
     func read() throws -> AppState { try state.read() }
     func uploadable(nowMs: UInt64) throws -> [OutboxEntry] { try state.uploadable(nowMs: nowMs) }
@@ -866,6 +868,7 @@ struct StateOutbox: UploadOutbox {
         let paused = (try? state.read())?.drainPause != nil
         let after = try state.recordUploadResult(batchId: batchId, action: action, newCount: newCount, nowMs: nowMs)
         if paused, after.drainPause == nil { pauseCleared() }
+        progress?.upload(waiting: StateStore.uploadable(after, nowMs: nowMs), taken: action == .done ? batchId : nil)
         return after
     }
 }
@@ -957,20 +960,24 @@ public final class AppServices: @unchecked Sendable {
         credentials = CredentialStore(keychain: parts.keychain, accounts: parts.accounts, identities: parts.identities,
                                       ids: parts.ids, digest: parts.digest)
         links = BLERingLinks(central: parts.central, log: parts.log, clock: parts.clock)
-        uploader = Uploader(outbox: StateOutbox(state: state, files: parts.files, pauseCleared: { [links] in links.recheckArming() }),
+        uploader = Uploader(outbox: StateOutbox(state: state, files: parts.files, pauseCleared: { [links] in links.recheckArming() },
+                                                  progress: progress),
                             servers: CurrentCredentialsServer(credentials: credentials, connections: parts.connections),
                             clock: parts.clock, log: parts.log)
         coordinator = BackgroundCoordinator(
             state: state, gate: gate, links: links, clock: parts.clock, log: parts.log,
             sessions: { [weak self] serial in self?.engine(serial: serial) }, runTime: parts.runTime,
             retryPending: { [weak self] serial in await self?.retryPending(serial) },
-            upload: { [weak self, progress] in
-                progress.beginUpload()
-                _ = await self?.uploader.uploadPass()
-                progress.endUpload()
-            },
+            upload: { [weak self] in await self?.uploadAfterSession() },
             drainEnded: { [weak self] serial in self?.drainEnded(serial) })
         links.report(to: coordinator)
+    }
+
+    func uploadAfterSession() async {
+        progress.beginUpload()
+        progress.upload(waiting: (try? state.uploadable(nowMs: parts.clock.nowMs())) ?? [])
+        _ = await uploader.uploadPass()
+        progress.endUpload()
     }
 
     /// Rule LINK item 3 (amendment 29 §5.10): before a wizard's flow scans for `serial`, the ring's armed

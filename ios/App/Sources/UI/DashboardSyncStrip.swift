@@ -1,7 +1,7 @@
 // The ring-sync strip on top of Today (native-app plan, "Today"): a pure function over state.json and the Ring
 // tab's status lines. Of a line it uses the kind and the action only, never the text. It shows no health value, so
-// it stays up while the dashboard is locked. SYNC-PROGRESS: while a sync runs it shows its phase, the share of the
-// ring's time read and the batch files waiting to upload: phase names, a percentage of ring time and a count only.
+// it stays up while the dashboard is locked. SYNC-PROGRESS: while a sync runs it shows its phase, how far it
+// is and the batch files waiting to upload: phase names, a percentage of the sync and a count only.
 
 import Foundation
 import RingCore
@@ -79,11 +79,6 @@ public struct SyncStrip: Equatable, Sendable {
 }
 
 extension SyncProgress {
-    /// The read share in whole percent, rounded down: 100 only once the cursor reached the top.
-    var percent: Int? { readFraction.map { Int(($0 * 100).rounded(.down)) } }
-
-    /// The pill's small round mark: a ring filled to the share read while one is known (the board never lowers it within
-    /// a session), else a plain spinner, which claims no share.
-    enum Mark: Equatable { case spinner, ring(Double) }
-    var mark: Mark { phase == .reading ? readFraction.map(Mark.ring) ?? .spinner : .spinner }
+    /// The ring's fill in whole percent, for the words beside it; nil unless a share read is known.
+    var percent: Int? { phase == .reading && readFraction != nil ? Int((fill * 100).rounded()) : nil }
 }

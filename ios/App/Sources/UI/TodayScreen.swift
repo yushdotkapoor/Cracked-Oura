@@ -92,8 +92,7 @@ public final class TodayScreen: @unchecked Sendable {
     }
 
     static let idleStripMs: UInt64 = 30_000, syncingStripMs: UInt64 = 1_000
-    /// How long an ended session's last strip stays while its upload has not begun: the time for its end to be saved. A
-    /// drain with no upload after it (ring setup's) shows as ended after this.
+    /// How long an ended session's last strip stays while its upload has not begun: the time for its end to be saved.
     static let uploadWaitMs: UInt64 = 5_000
 
     /// The strip as the toolbar reads it each second: each time only the board, and the state file (`strip`) at most once a
