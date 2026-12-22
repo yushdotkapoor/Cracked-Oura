@@ -1,0 +1,102 @@
+// GEST-2: each rule of the built-in gestures (Gestures.builtInGesture), and typing-like and walking-like movement that must
+// give nothing, on hand-made 49 Hz motions.
+
+import Foundation
+import RingCore
+import XCTest
+@testable import OuraRing
+
+final class GestureRuleTests: XCTestCase {
+    private static let hz = 49.0
+
+    private static func still(_ count: Int) -> [Vec3] { [Vec3](repeating: Vec3(0, 0, 1), count: count) }
+    /// Knocks of `g`, each one sample long, at these samples of `count`.
+    private static func knocks(_ g: Double, at: [Int], of count: Int) -> [Vec3] {
+        var out = still(count)
+        for i in at { out[i].z += g }
+        return out
+    }
+    /// A swing along x: `g` times `shape(u)`, u from 0 to 1 over `seconds`.
+    private static func swing(_ seconds: Double, _ g: Double, _ shape: (Double) -> Double) -> [Vec3] {
+        let n = Int(seconds * hz)
+        return (0 ..< n).map { Vec3(g * shape(Double($0) / Double(n)), 0, 1) }
+    }
+
+    /// What a second still, the motion and a second still give.
+    private func seen(_ motion: [Vec3], _ r: MotionRecognizer = MotionRecognizer()) -> [String] {
+        var r = r
+        return (Self.still(49) + motion + Self.still(49)).compactMap { g in
+            let counts = AcmSample(x: Int16((g.x * 1000).rounded()), y: Int16((g.y * 1000).rounded()), z: Int16((g.z * 1000).rounded()))
+            if case .detected(let d)? = r.add(counts) { return d.name } else { return nil }
+        }
+    }
+
+    func testAFlickIsOneHardKnock() {
+        XCTAssertEqual(seen(Self.knocks(7, at: [5], of: 20)), [Gestures.flick])
+        XCTAssertEqual(seen(Self.knocks(5, at: [5], of: 20)), [], "a tap on a desk or a key")
+    }
+
+    func testADoubleTapIsTwoKnocksApart() {
+        for gap in [9, 11, 12] { XCTAssertEqual(seen(Self.knocks(2.5, at: [5, 5 + gap], of: 40)), [Gestures.doubleTap], "\(gap) samples") }
+        XCTAssertEqual(seen(Self.knocks(2.5, at: [5, 9], of: 40)), [], "80 ms apart is one knock ringing")
+        XCTAssertEqual(seen(Self.knocks(2.5, at: [5, 45], of: 80)), [], "0.8 s apart")
+        XCTAssertEqual(seen(Self.knocks(2.5, at: [5, 15, 25], of: 50)), [], "three")
+        XCTAssertEqual(seen(Self.knocks(1.2, at: [5, 15], of: 40)), [], "soft")
+    }
+
+    func testAWaveIsThreeBigSwings() {
+        for cycles in [2.0, 3, 4] {
+            XCTAssertEqual(seen(Self.swing(cycles / 1.8, 1.5) { sin(2 * .pi * cycles * $0) }), [Gestures.wave], "\(cycles) cycles")
+        }
+        XCTAssertEqual(seen(Self.swing(1.6, 0.8) { sin(2 * .pi * 3 * $0) }), [], "small")
+        XCTAssertEqual(seen(Self.swing(0.8, 2.4) { sin(.pi * $0) }), [], "there and back once: a twist, a hand turned over")
+        XCTAssertEqual(seen(Self.swing(0.4, 2.4) { (1 - cos(.pi * $0)) / 2 } + [Vec3](repeating: Vec3(2.4, 0, 1), count: 30)), [], "one way")
+    }
+
+    /// The hand ends in another pose: the motion ends 240 ms after it stops, not when the gravity estimate gets there.
+    func testAGestureEndsWhenTheHandStopsInAnyPose() {
+        let turned = Vec3(0.8, 0, 0.6)
+        var r = MotionRecognizer(), at: Int?
+        let samples = Self.still(49) + Self.knocks(7, at: [0], of: 2) + [Vec3](repeating: turned, count: 60)
+        for (i, g) in samples.enumerated() {
+            if case .detected(let d)? = r.add(AcmSample(x: Int16(g.x * 1000), y: 0, z: Int16(g.z * 1000))) {
+                XCTAssertEqual(d.name, Gestures.flick)
+                at = i
+            }
+        }
+        XCTAssertEqual(at, 51 + MotionRecognizer.quietSamples)
+        XCTAssertFalse(r.moving, "the new pose is the rest")
+    }
+
+    /// Keys struck at uneven gaps in bursts with short rests: up to 1.4 g, and one hard 3 g strike in every fourth burst.
+    func testTypingIsNoGesture() {
+        var typed: [Vec3] = []
+        for burst in 0 ..< 40 {
+            let strikes = 3 + burst % 7
+            for k in 0 ..< strikes {
+                let g = burst % 4 == 0 && k == 1 ? 3 : 0.2 + 0.3 * Double((burst + 3 * k) % 5)
+                typed += Self.knocks(g, at: [0], of: 5 + (burst * k) % 6)
+            }
+            typed += Self.still(8 + burst % 30)
+        }
+        XCTAssertEqual(seen(typed), [])
+    }
+
+    /// Steps at 2 Hz: an arm swing of 0.5 g with a 1 g heel strike on every step, stopping at any point.
+    func testWalkingIsNoGesture() {
+        for length in stride(from: 40, through: 700, by: 11) {
+            let walk = (0 ..< length).map { i in
+                Vec3(0.5 * sin(2 * .pi * Double(i) / Self.hz), 0.2 * cos(4 * .pi * Double(i) / Self.hz), 1 + (i % 24 == 0 ? 1 : 0))
+            }
+            XCTAssertEqual(seen(walk), [], "\(length) samples")
+        }
+    }
+
+    /// A gesture taught before GEST-2, as saved: its recordings ended in up to 2 s of the held pose. It still matches.
+    func testATaughtGestureSavedWithALongTailStillMatches() throws {
+        let nod = Self.swing(0.8, 1) { sin(2 * .pi * $0) }
+        let old = Gestures.template(name: "Nod", recordings: [4, 8, 12].map { nod + Self.still($0) })
+        let saved = try JSONDecoder().decode([GestureTemplate].self, from: JSONEncoder().encode([old]))
+        XCTAssertEqual(seen(nod, MotionRecognizer(templates: saved)), ["Nod"])
+    }
+}

@@ -24,6 +24,8 @@ final class GestureShortcutTests: XCTestCase {
     private static func still(_ seconds: Double) -> [AcmSample] { [AcmSample](repeating: rest, count: Int(seconds * Double(hz))) }
     /// A spike of 2.5 g on z.
     private static let spike = AcmSample(x: 0, y: 0, z: 3500)
+    /// A flick: one knock of 7 g.
+    private static let flick = AcmSample(x: 0, y: 0, z: 8000)
     /// A double tap (two spikes 10 samples apart), then a second still.
     private static let doubleTap = [spike] + [AcmSample](repeating: rest, count: 9) + [spike] + still(1)
 
@@ -242,10 +244,10 @@ final class GestureShortcutTests: XCTestCase {
             XCTAssertEqual(r.model.motionPage.gestures.first { $0.name == Gestures.doubleTap }?.seen, 2)
             XCTAssertEqual(r.opened.urls, [])
         }
-        // A double tap with a gap over ~245 ms is two Flicks: neither stands alone.
+        // Two hard knocks over ~245 ms apart are two Flicks: neither stands alone.
         await running(mapped: nil) { r in
             r.model.setShortcut("Lights", for: Gestures.flick)
-            r.fake.send(Self.still(3.5) + [Self.spike] + Self.still(0.4) + [Self.spike] + Self.still(2))
+            r.fake.send(Self.still(3.5) + [Self.flick] + Self.still(0.4) + [Self.flick] + Self.still(2))
             XCTAssertEqual(r.model.motionPage.gestures.first { $0.name == Gestures.flick }?.seen, 2)
             XCTAssertEqual(r.opened.urls, [])
         }

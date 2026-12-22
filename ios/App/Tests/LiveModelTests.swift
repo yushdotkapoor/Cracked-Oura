@@ -99,16 +99,16 @@ final class GestureTests: XCTestCase {
     }
 
     func testTheBuiltInGestures() {
-        let spike = Vec3(0, 0, 2.5)
-        func taps(_ gapSamples: Int, count: Int) -> [AcmSample] {
+        func taps(_ gapSamples: Int, count: Int, _ g: Double = 2.5) -> [AcmSample] {
+            let spike = Vec3(0, 0, g)
             var motion = [Vec3](repeating: .zero, count: 2 * gapSamples)
             for k in 0 ..< count { motion[k * gapSamples] = spike }
             return liveSamples(seconds: Double(motion.count) / 50) { t in motion[min(Int((t * Double(motion.count)).rounded(.down)), motion.count - 1)] }
         }
         var r = MotionRecognizer()
         XCTAssertEqual(run(&r, taps(10, count: 2)), [.detected(GestureDetection(name: Gestures.doubleTap, confidence: nil))])
-        XCTAssertEqual(run(&r, taps(10, count: 1)), [.detected(GestureDetection(name: Gestures.flick, confidence: nil))])
-        let wave = run(&r, liveSamples(seconds: 1.5) { t in Vec3(sin(2 * .pi * 3 * t) * 0.8, 0, 0) })
+        XCTAssertEqual(run(&r, taps(10, count: 1, 7)), [.detected(GestureDetection(name: Gestures.flick, confidence: nil))])
+        let wave = run(&r, liveSamples(seconds: 1.5) { t in Vec3(sin(2 * .pi * 3 * t) * 1.5, 0, 0) })
         XCTAssertEqual(wave, [.detected(GestureDetection(name: Gestures.wave, confidence: nil))])
         XCTAssertEqual(run(&r, liveSamples(seconds: 3) { _ in .zero }), [], "stillness is nothing")
     }

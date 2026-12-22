@@ -175,10 +175,13 @@ struct MotionView: View {
                 NavigationLink("Record gestures", value: AppNavigation.RingPage.recordGestures)   // GEST-1
                 Toggle("Run Shortcuts", isOn: Binding(get: { page.runShortcuts }, set: { model.setRunShortcuts($0) }))
                     .tint(Theme.Palette.accent)
+                Text(verbatim: "Wave: swing your hand from side to side, firmly, at least twice each way. Flick: one hard, sharp flick. Double tap: two firm taps on a table, about a quarter second apart.")
+                    .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on and this screen open, do the gesture with your hand still before and after. Leave it off while trying or teaching gestures.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(verbatim: "Live while this screen is open; it starts again every 2 minutes. Taught gestures stay on this phone. A snap looks like a tap, and letters drawn in the air can't be told apart.")
+                Text(verbatim: "Live while this screen is open; it starts again every 2 minutes. Taught gestures stay on this phone. A snap or a clap counts as a Flick, and two quick ones as a Double tap. Letters drawn in the air can't be told apart.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
             }
