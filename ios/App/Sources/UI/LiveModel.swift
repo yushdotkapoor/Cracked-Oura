@@ -54,7 +54,7 @@ public final class LiveModel: @unchecked Sendable {
         public var running = false
         /// GEST-3: the "Run Shortcuts" switch.
         public var runShortcuts = false
-        /// GEST-2: a gesture made now can run its Shortcut: the hand has been still for a second, no cooldown.
+        /// GEST-2: a gesture made now can run its Shortcut: the hand has been still for a moment (GestureTrigger), no cooldown.
         public var ready = false
     }
 
@@ -122,8 +122,8 @@ public final class LiveModel: @unchecked Sendable {
     /// When a gesture last opened a Shortcut: none for `cooldown` after it, across sessions.
     private var lastAction: TimeInterval?
     /// 3 s: a gesture done again because Shortcuts is slow to appear, or is missing, does not run it twice. Back from a
-    /// Shortcut it costs nothing: the calm before, the gesture and the calm after take that long since the open. A
-    /// Shortcut that returns at once cannot loop: each open takes a new gesture after a second of calm.
+    /// Shortcut it costs little: the calm before, the gesture and the calm after take about 2 s of it. A Shortcut that
+    /// returns at once cannot loop: each open takes a new gesture after the calm.
     static let cooldown: TimeInterval = 3
     private var recentBeats: [LiveBeat] = []
     /// The Motion screen's observer, replaced by the next (as before LIVE-4).
@@ -398,7 +398,7 @@ public final class LiveModel: @unchecked Sendable {
     public func phaseChanged(active: Bool, background: Bool) {
         let (front, away): (Bool, Int?) = lock.withLock {
             self.background = background
-            if active, inactive { (trigger, motion.ready) = (GestureTrigger(), false) }   // the second of calm starts here
+            if active, inactive { (trigger, motion.ready) = (GestureTrigger(), false) }   // the calm before starts here
             inactive = !active
             let front = active && !inFront
             var away: Int?

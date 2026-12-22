@@ -157,6 +157,35 @@ final class GestureRuleTests: XCTestCase {
         }
     }
 
+    /// What the trigger lets through of these samples.
+    private func fired(_ samples: [Vec3]) -> [String] {
+        var r = MotionRecognizer(), t = GestureTrigger()
+        return samples.compactMap { g in
+            var found: String?
+            if case .detected(let d)? = r.add(AcmSample(x: Int16(g.x * 1000), y: 0, z: Int16(g.z * 1000))) { found = d.name }
+            return t.step(moving: r.moving, detected: found)
+        }
+    }
+
+    /// B5: the calm before and after, to the sample.
+    func testTheCalmBeforeAndAfter() {
+        for (before, after, runs) in [(35, 15, true), (34, 15, false), (35, 14, false)] {
+            var t = GestureTrigger(), found: [String] = []
+            for moving in [Bool](repeating: false, count: before) + [true] { XCTAssertNil(t.step(moving: moving, detected: nil)) }
+            for i in 0 ..< after { t.step(moving: false, detected: i == 0 ? Gestures.flick : nil).map { found.append($0) } }
+            XCTAssertNil(t.step(moving: true, detected: nil))
+            XCTAssertEqual(found, runs ? [Gestures.flick] : [], "\(before) before, \(after) after")
+        }
+    }
+
+    /// B5: two hard knocks never run a Flick up to 0.53 s apart, a slow double; further apart they are two Flicks.
+    func testASlowDoubleRunsNoFlick() {
+        for gap in 9 ... 26 {
+            XCTAssertFalse(fired(Self.knocks(7, at: [100, 100 + gap], of: 250)).contains(Gestures.flick), "\(gap) samples")
+        }
+        XCTAssertEqual(fired(Self.knocks(7, at: [100, 160], of: 300)), [Gestures.flick, Gestures.flick], "1.2 s")
+    }
+
     /// A gesture taught before GEST-2, as saved: its recordings ended in some of the held pose. It still matches.
     func testATaughtGestureSavedWithAStillTailStillMatches() throws {
         let nod = Self.swing(0.8, 1) { sin(2 * .pi * $0) }

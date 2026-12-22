@@ -301,9 +301,11 @@ extension MotionRecognizer {
 /// does not fire. Fed every sample of a Motion session (a new one per session, and per return to the front); counts
 /// samples (~49 Hz), so the time is the ring's streaming time, not the time the session took to connect.
 ///
-/// The motion began after `calmBefore` samples (1 s) with no motion, and no motion begins within `calmAfter` samples
-/// (0.5 s, after the 240 ms of stillness that end it). Two hard knocks over ~245 ms apart with the hand still between
-/// them are two Flicks, the first followed and the second preceded by the other.
+/// The motion began after `calmBefore` samples (0.7 s) with no motion, and no motion begins within `calmAfter` samples
+/// (0.3 s, after the 240 ms of stillness that end it). Two hard knocks over ~245 ms apart with the hand still between
+/// them are two Flicks, the first followed and the second preceded by the other: neither runs up to 0.53 s apart. Less
+/// calm would let a slow double run as a Flick; more loses gestures (on the owner's recording 1 s and 0.5 s passed 3 of
+/// 10 Double taps, these 7) and stopped nothing in typing, walking or resting that these let through.
 ///
 /// GEST-2: no longer 3 s of settling first. A motion's end sets the rest pose, so a new session knows it after the calm;
 /// on the owner's recording one begun 0.6 s before a gesture saw the same as one begun long before.
@@ -311,7 +313,7 @@ extension MotionRecognizer {
 /// shortcut: a short walk after a pause can still give an isolated Wave; map Wave only if that is acceptable, or
 /// raise the calm from the owner's sessions.
 struct GestureTrigger: Sendable {
-    static let calmBefore = 49, calmAfter = 25
+    static let calmBefore = 35, calmAfter = 15
     /// Samples in a row outside a motion, and how many came before the motion now running or last ended.
     private var idle = 0, idleBefore = 0
     private var pending: String?

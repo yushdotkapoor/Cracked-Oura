@@ -176,7 +176,7 @@ struct MotionView: View {
                 Toggle("Run Shortcuts", isOn: Binding(get: { page.runShortcuts }, set: { model.setRunShortcuts($0) }))
                     .tint(Theme.Palette.accent)
                 if page.running, page.runShortcuts {
-                    Text(verbatim: page.ready ? "Ready for a gesture." : "Not ready: hold your hand still for a second.")
+                    Text(verbatim: page.ready ? "Ready for a gesture." : "Not ready: hold your hand still for a moment.")
                         .font(Theme.Typeface.label).foregroundStyle(page.ready ? Theme.Palette.accent : Theme.Palette.textMuted)
                 }
                 Text(verbatim: "Wave: swing your hand from side to side, firmly, at least twice each way. Flick: from rest, one hard, sharp flick. Double tap: two firm taps on a table, about a quarter second apart. Double clap and Double snap: two quick ones, as you normally would.")

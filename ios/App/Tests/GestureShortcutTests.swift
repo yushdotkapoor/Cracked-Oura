@@ -208,14 +208,14 @@ final class GestureShortcutTests: XCTestCase {
         }
     }
 
-    /// Nothing until the hand has been still for a full second of the session.
-    func testNoURLInTheSessionsFirstSecond() async {
+    /// Nothing until the hand has been still for the calm before, from the session's start.
+    func testNoURLBeforeTheSessionsFirstCalm() async {
         await running { r in
-            r.fake.send(Self.still(0.9) + Self.doubleTap)
+            r.fake.send(Self.still(0.6) + Self.doubleTap)
             XCTAssertEqual(r.model.motionPage.gestures.first { $0.name == Gestures.doubleTap }?.seen, 1)
             XCTAssertEqual(r.opened.urls, [])
             r.fake.send(Self.still(1) + Self.doubleTap)
-            XCTAssertEqual(r.opened.urls, [Self.expected], "past the first second")
+            XCTAssertEqual(r.opened.urls, [Self.expected], "past the first calm")
         }
     }
 
@@ -234,8 +234,8 @@ final class GestureShortcutTests: XCTestCase {
         }
     }
 
-    /// A gesture inside other movement opens nothing: one followed within 0.5 s by another motion (typing, the first of
-    /// a slow double tap's two Flicks), one that began less than 1 s after the last (inside a burst, the second Flick).
+    /// A gesture inside other movement opens nothing: one followed within 0.3 s by another motion (typing, the first of
+    /// a slow double tap's two Flicks), one that began less than 0.7 s after the last (inside a burst, the second Flick).
     func testNoURLForAGestureThatIsNotOnItsOwn() async {
         let tap = [Self.spike] + Self.still(0.3)
         await running { r in
@@ -342,8 +342,8 @@ final class GestureShortcutTests: XCTestCase {
         }
     }
 
-    /// M9: each session settles anew. Two sessions on one model, Stop then Start: a double tap less than 1 s into the
-    /// second opens nothing, however long the first ran; one after its first second does.
+    /// M9: each session settles anew. Two sessions on one model, Stop then Start: a double tap before the calm of the
+    /// second opens nothing, however long the first ran; one after its first calm does.
     func testEachSessionSettlesAnew() async {
         let lives = Lives(), opened = Opened()
         let model = mapped(lives, opened)
@@ -353,8 +353,8 @@ final class GestureShortcutTests: XCTestCase {
         await first.value
         opened.advance(60)
         let (second, two) = await session(model, lives)
-        two.send(Self.still(0.9) + Self.doubleTap)
-        XCTAssertEqual(opened.urls, [], "inside the second session's first second")
+        two.send(Self.still(0.6) + Self.doubleTap)
+        XCTAssertEqual(opened.urls, [], "before the second session's calm")
         two.send(Self.still(2) + Self.doubleTap)
         XCTAssertEqual(opened.urls, [Self.expected])
         model.stop()
@@ -382,7 +382,7 @@ final class GestureShortcutTests: XCTestCase {
     }
 
     /// The app back from the background (from Shortcuts) with the Motion screen open: motion starts again by itself
-    /// (LIVE-5), with a fresh second of calm.
+    /// (LIVE-5), with a fresh calm before.
     func testAReturnFromTheBackgroundRestartsMotionWithAFreshSettle() async {
         let lives = Lives(), opened = Opened()
         let model = mapped(lives, opened)
@@ -395,8 +395,8 @@ final class GestureShortcutTests: XCTestCase {
         model.phaseChanged(active: true, background: false)
         await waitUntil("motion again") { lives.count == 2 && lives.last?.played == true }
         XCTAssertEqual(lives.last?.runs, [.motion])
-        lives.last?.send(Self.still(0.9) + Self.doubleTap)
-        XCTAssertEqual(opened.urls, [], "a fresh second of calm")
+        lives.last?.send(Self.still(0.6) + Self.doubleTap)
+        XCTAssertEqual(opened.urls, [], "a fresh calm")
         lives.last?.send(Self.still(2) + Self.doubleTap)
         XCTAssertEqual(opened.urls, [Self.expected])
         opened.advance(LiveModel.leavingS)   // not because of the Shortcut
@@ -430,7 +430,7 @@ final class GestureShortcutTests: XCTestCase {
         model.phaseChanged(active: true, background: false)
     }
 
-    /// Back in time: the same session, and the next gesture after a second of calm opens its Shortcut. Nothing opens
+    /// Back in time: the same session, and the next gesture after the calm opens its Shortcut. Nothing opens
     /// while the app is not active, and a gesture straddling the return, or before the calm, opens nothing.
     func testBackFromAShortcutTheSameSessionRunsTheNextGesture() async {
         let lives = Lives(), opened = Opened(), sleeper = TestSleeper()
@@ -445,10 +445,10 @@ final class GestureShortcutTests: XCTestCase {
         XCTAssertEqual(opened.urls.count, 1, "nor while inactive")
         model.phaseChanged(active: true, background: false)
         XCTAssertFalse(model.motionPage.ready)
-        lives.last?.send([AcmSample](repeating: Self.rest, count: 9) + [Self.spike] + Self.still(0.9))
+        lives.last?.send([AcmSample](repeating: Self.rest, count: 9) + [Self.spike] + Self.still(0.6))
         XCTAssertEqual(opened.urls.count, 1, "a gesture straddling the return")
         lives.last?.send(Self.doubleTap)
-        XCTAssertEqual(opened.urls.count, 1, "before a second of calm")
+        XCTAssertEqual(opened.urls.count, 1, "before the calm")
         sleeper.wake()   // the wait of the time away does nothing now
         for _ in 0 ..< 2000 { await Task.yield() }
         XCTAssertEqual([lives.count, lives.last?.stops], [1, 0], "the same session goes on")
@@ -473,7 +473,7 @@ final class GestureShortcutTests: XCTestCase {
         await waitUntil("stopped") { !model.isRunning }
     }
 
-    /// Not back in time: the session is stopped; the return starts a new one, ready after its first second of calm.
+    /// Not back in time: the session is stopped; the return starts a new one, ready after its first calm.
     func testNotBackInTimeStopsTheSession() async {
         let lives = Lives(), opened = Opened(), sleeper = TestSleeper()
         let model = await gone(lives, opened, sleeper)
