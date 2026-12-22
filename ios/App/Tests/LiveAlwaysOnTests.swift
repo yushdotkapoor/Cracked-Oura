@@ -26,9 +26,10 @@ final class ScriptSession: LiveStreaming, @unchecked Sendable {
         lock.withLock { ranKind = kind }
         if let end {
             var summary = LiveSummary(kind: kind, end: end)
-            if end == .timeLimit { summary.durationMs = kind == .motion ? 120_000 : 300_000 }
+            if end == .timeLimit { summary.durationMs = kind.hasMotion ? LiveSession.motionLimitMs : LiveSession.heartRateLimitMs }
             return summary
         }
+        if kind.hasMotion { onEvent(.motion([AcmSample(x: 0, y: 0, z: 1000)])) }
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             let now: Bool = lock.withLock {
                 if stopped { return true }
@@ -293,16 +294,13 @@ final class LiveAlwaysOnTests: XCTestCase {
         await waitUntil("stopped") { !live.isRunning }
     }
 
-    /// (e) A motion session at its 2-minute limit begins again while the screen is open; Stop holds motion while the
+    /// (e) A motion session at its limit begins again at once (GEST-6) while the screen is open; Stop holds motion while the
     /// screen is open (an inactive moment does not let it go), and leaving the screen brings heart rate back (review F4).
     func testMotionBeginsAgainAtItsLimitAndStopHoldsIt() async {
         let ring = ScriptRing([.timeLimit]), sleeper = TestSleeper()
         let live = model(ring, sleeper)
         live.motionScreen(open: true)
         front(live)
-        await waitUntil("the limit's wait") { sleeper.waiting == 1 }
-        XCTAssertEqual(ring.runs, [.motion])
-        sleeper.wake()
         await waitUntil("motion again") { ring.streaming }
         XCTAssertEqual(ring.runs, [.motion, .motion])
         live.stop()
@@ -311,7 +309,7 @@ final class LiveAlwaysOnTests: XCTestCase {
         front(live)
         await settle()
         XCTAssertEqual(ring.runs.count, 2, "held while the screen is open")
-        XCTAssertEqual(sleeper.asked, [2_000])
+        XCTAssertEqual(sleeper.asked, [])
         live.motionScreen(open: false)
         await waitUntil("heart rate, as the screen is left") { ring.runs.count == 3 && ring.streaming }
         XCTAssertEqual(ring.runs.last, .heartRate)

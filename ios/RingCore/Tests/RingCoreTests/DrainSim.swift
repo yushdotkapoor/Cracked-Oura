@@ -399,6 +399,10 @@ final class SimRing: RingTransport, @unchecked Sendable {
     private(set) var subscribed = false
     var liveHeartRateMode = LiveHeartRateMode.beats(ibiMs: 857, validity: 1, everyMs: 857)
     var acmEveryMs: UInt64 = 40
+    /// GEST-6: what the ring answers to the accelerometer's start (nil: nothing); another status or a refusal streams nothing.
+    var acmReply: [UInt8]? = [0x07, 0x01, 0x00]
+    /// GEST-6: while true no accelerometer frame is sent, whatever was answered.
+    var acmPaused = false
     /// The 0x33 frames' length byte: 0x0e fits their 14 bytes; open_oura's Ring 5 vector carries 0x0c for the same size.
     var acmLengthByte: UInt8 = 0x0e
     /// Whether the ring answers real-time OFF (`07 01 00`).
@@ -688,8 +692,9 @@ final class SimRing: RingTransport, @unchecked Sendable {
             subscribed = bytes[4] == 0x02
             if let x = subscriptionReply { deliver([[0x2f, 0x03, 0x27, subscriptionReplyId, x]]) }
         } else if bytes == [0x06, 0x07, 0x20, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00] {
+            if let acmReply { deliver([acmReply]) }
+            guard acmReply == nil || acmReply == [0x07, 0x01, 0x00] else { return }
             acmUntilMs = clock.nowMs() + 60_000
-            deliver([[0x07, 0x01, 0x00]])
             if acmLoop != generation {
                 acmLoop = generation
                 acm(generation)
@@ -735,6 +740,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
                 if gen == generation { acmLoop = nil }
                 return
             }
+            guard !acmPaused else { return acm(gen) }
             acmSeq &+= 1 &+ acmLost
             acmLost = 0
             continuation?.yield([0x33, acmLengthByte, 0x32, acmSeq, 0x10, 0x00, 0x20, 0x00, 0xe8, 0x03, 0x11, 0x00, 0x21, 0x00, 0xe9, 0x03])

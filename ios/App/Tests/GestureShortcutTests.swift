@@ -394,7 +394,7 @@ final class GestureShortcutTests: XCTestCase {
         await waitUntil("stopped") { !model.isRunning }
         model.phaseChanged(active: true, background: false)
         await waitUntil("motion again") { lives.count == 2 && lives.last?.played == true }
-        XCTAssertEqual(lives.last?.runs, [.motion])
+        XCTAssertEqual(lives.last?.runs, [.both])
         lives.last?.send(Self.still(0.6) + Self.doubleTap)
         XCTAssertEqual(opened.urls, [], "a fresh calm")
         lives.last?.send(Self.still(2) + Self.doubleTap)

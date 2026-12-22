@@ -15,6 +15,12 @@
 // (the Gen 3/4 layout, which a Ring 5 sends too: seen 20 Dec 2026, only with the subscription) and from pushed 0x80
 // frames (none seen in that session), and the evidence line names the frames seen, in buckets (few, tens, hundreds).
 //
+// GEST-6: `.both` runs the two on one link: the heart rate as above, then the accelerometer once the subscription is
+// answered (or after 2 s). They are separate features of the ring with separate frames, but no source says whether a ring
+// sends both at once (open_oura runs one at a time), so the session finds out: a stream refused, silent or stopped while
+// it is asked for ends it as `.oneStream`, the line says which, and the app goes on with one (LiveModel). Every stop sends
+// the subscription's 0, OFF and the restore.
+//
 // The parsers port open_oura's (crates/oura-link/src/client.rs: parse_acm_frame, parse_live_hr_frame, bpm_from_ibi),
 // MIT License, Copyright (c) 2026 Thomas Marchand; the full notice is in THIRD_PARTY_NOTICES.md.
 
@@ -114,6 +120,11 @@ public enum LiveParse {
 public enum LiveKind: String, Sendable {
     case heartRate = "heart rate"
     case motion
+    /// GEST-6: both on one link.
+    case both = "heart rate and motion"
+
+    public var hasMotion: Bool { self != .heartRate }
+    public var hasHeartRate: Bool { self != .motion }
 }
 
 public enum LiveEvent: Equatable, Sendable {
@@ -133,6 +144,10 @@ public enum LiveEnd: String, CaseIterable, Equatable, Sendable {
     case sync = "a sync needed the ring"
     case wizard = "ring setup needed the ring"
     case refused = "the ring refused"
+    /// GEST-6: `.both` only: one of the two was refused, stayed silent or stopped (`LiveSummary.gone`).
+    case oneStream = "one stream only"
+    /// GEST-6: motion alone: no sample came, or they stopped.
+    case noMotion = "no motion", motionStopped = "motion stopped"
     case linkLost = "link lost"
     case busy = "a sync or ring setup held the ring"
     case noRing = "no ring or key"
@@ -162,6 +177,10 @@ public struct LiveSummary: Equatable, Sendable {
     /// many for misread beats, almost none for breathing.
     public var beatPairs = 0
     public var jumps = 0
+    /// GEST-6: the status byte of the ring's reply to the accelerometer's start (`07 01 xx`, or a `2f 02 2f xx` refusal), as hex.
+    public var motionStatus: String?
+    /// GEST-6: which stream of `.both` did not come or stopped, and how: "motion silent".
+    public var gone: String?
     /// The status byte of the ring's reply to the live heart rate start (`2f .. 23`), as hex.
     public var startStatus: String?
     public var offAcked: Bool?
@@ -243,21 +262,26 @@ public struct LiveSummary: Equatable, Sendable {
         // `connectFailed`.
         let ended = end == .connectFailed && failure == .error(reason: "connect timed out") ? "connect timed out" : end.rawValue
         if cleanup { return "live \(kind.rawValue) cleanup: ended: \(ended)\(stopped)" }
-        let what: String
-        switch kind {
-        case .motion:
+        var parts: [String] = []
+        if kind == .both {
+            let arrived = acmFrames > 0 ? (beats > 0 ? "both" : "motion only") : beats > 0 ? "heart rate only" : "neither"
+            parts.append("arrived: \(arrived)" + (gone.map { ", \($0)" } ?? ""))
+        }
+        if kind.hasMotion {
+            let status = motionStatus.map { $0 == "00" ? "" : "motion status \($0), " } ?? ""
             let rateText = rates.isEmpty ? "none" : rates.sorted().map { "\($0)" }.joined(separator: "/")
-            what = "rate byte \(rateText), \(acmFrames) frames, \(acmSamples) samples, \(seqJumps) seq jumps"
-        case .heartRate:
+            parts.append("\(status)rate byte \(rateText), \(acmFrames) frames, \(acmSamples) samples, \(seqJumps) seq jumps")
+        }
+        if kind.hasHeartRate {
             // Shares and buckets, not counts: counts and the duration would give the mean heart rate.
             let seen = tags.isEmpty ? "none" : tags.keys.sorted().map { "\($0) \(Self.bucket(tags[$0]!))" }.joined(separator: ", ")
             let source = beatSources.isEmpty ? "none" : beatSources.count == 2 ? "both" : beatSources.first!
-            what = "start status \(startStatus ?? "none"), valid share \(Self.share(validBeats, of: beats))"
+            parts.append("start status \(startStatus ?? "none"), valid share \(Self.share(validBeats, of: beats))"
                 + ", jump share \(Self.share(jumps, of: beatPairs))"
                 + ", subscription status \(subscribeStatus ?? "none"), tags \(seen)"
-                + ", 2f28 ring 5 valid share \(Self.share(plausible28, of: words28)), beats from \(source)"
+                + ", 2f28 ring 5 valid share \(Self.share(plausible28, of: words28)), beats from \(source)")
         }
-        return "live \(kind.rawValue): \(durationMs / 1000) s, ended: \(ended); \(what)\(stopped)"
+        return "live \(kind.rawValue): \(durationMs / 1000) s, ended: \(ended); \(parts.joined(separator: "; "))\(stopped)"
     }
 }
 
@@ -272,7 +296,10 @@ public struct LiveSummary: Equatable, Sendable {
 /// (their replies are logged, not required: OFF's is unverified, and every drain sends the restore again). A session that ends with it still set
 /// makes the ring due now; the next drain runs `cleanUp` first.
 public final class LiveSession: @unchecked Sendable {
-    public static let motionLimitMs: UInt64 = 120_000
+    /// GEST-6: a gesture made while a session starts again is missed, so sessions with motion are long. A limit stays so that
+    /// the evidence line is written now and then while the app is left open. What protects the ring does not depend on it:
+    /// the accelerometer is asked for a minute at a time, and a due sync or the background stops the session at once.
+    public static let motionLimitMs: UInt64 = 1_800_000
     public static let heartRateLimitMs: UInt64 = 300_000
     /// The accelerometer is asked for one minute; asked again this often while the session runs.
     static let rearmMs: UInt64 = 45_000
@@ -280,6 +307,10 @@ public final class LiveSession: @unchecked Sendable {
     static let noBeatMs: UInt64 = 40_000   // LIVE-2: no Ring 5 warm-up figure is known
     /// After a valid beat, this long without another sends `.beatsStopped`.
     static let staleMs: UInt64 = 5_000
+    /// GEST-6: how often the streams are looked at. The accelerometer sends about 25 frames a second as long as it runs, so
+    /// one such time without any, while beats come, is a stop; with no beats either it takes two, longer than the few
+    /// seconds a weak link lasts before it is lost. No beat frame, valid or not, for `noBeatMs` is a silent heart rate.
+    static let quietMs: UInt64 = 5_000
     static let replyMs: UInt64 = 2_000
     static let authMs: UInt64 = 5_000
     static let connectTimeoutMs: UInt64 = 30_000
@@ -318,13 +349,13 @@ public final class LiveSession: @unchecked Sendable {
 
     private var asked: LiveEnd? { lock.withLock { stopAsked } }
 
-    /// Runs the session until `stop`, its time limit (`limitMs`, by default 2 minutes for motion and 5 for the heart
-    /// rate), the gate's stop, a refusal or a lost link. `prepare` runs once the ring's slot is taken, before the
+    /// Runs the session until `stop`, its time limit (`limitMs`, by default 30 minutes with motion and 5 for the heart
+    /// rate alone), the gate's stop, a refusal or a lost link. `prepare` runs once the ring's slot is taken, before the
     /// connect (the app cancels the ring's pending connect there). `onEvent` gets every sample and beat. Writes the
     /// summary's line to the log and returns it.
     public func run(_ kind: LiveKind, limitMs: UInt64? = nil, prepare: @Sendable () -> Void = {},
                     onEvent: @escaping @Sendable (LiveEvent) -> Void) async -> LiveSummary {
-        let limit = limitMs ?? (kind == .motion ? Self.motionLimitMs : Self.heartRateLimitMs)
+        let limit = limitMs ?? (kind.hasMotion ? Self.motionLimitMs : Self.heartRateLimitMs)
         return await session(LiveSummary(kind: kind, end: .busy), prepare: prepare) { link, s in
             await self.stream(kind, limitMs: limit, link: link, &s, onEvent: onEvent)
         }
@@ -430,7 +461,8 @@ public final class LiveSession: @unchecked Sendable {
         var pending = false
         guard setRing({
             pending = $0.liveCleanup == LiveKind.heartRate.rawValue
-            if !pending { $0.liveCleanup = kind.rawValue }
+            // `.both` needs the heart rate's cleanup, which stops motion too.
+            if !pending { $0.liveCleanup = (kind == .motion ? LiveKind.motion : .heartRate).rawValue }
         }) else {
             s.end = .stateFailed
             return
@@ -438,13 +470,8 @@ public final class LiveSession: @unchecked Sendable {
         s.heartRatePending = pending && kind == .motion
         defer { settle(s) }
         let startedMs = deps.clock.nowMs()
-        do {
-            try await sender.send(kind == .motion ? .liveMotionStart : .liveHeartRateStart, context: context)
-        } catch is GuardError {
-            s.end = .guardRefused
-            return
-        } catch {
-            s.end = .linkLost
+        if let end = await ask(kind == .motion ? .liveMotionStart : .liveHeartRateStart) {
+            s.end = end
             return
         }
         s.end = await streaming(kind, limitMs: limitMs, link: link, &s, onEvent: onEvent)
@@ -452,20 +479,37 @@ public final class LiveSession: @unchecked Sendable {
         if s.end != .linkLost { await stopStreams(&s) }
     }
 
+    /// Writes one command of the running session; nil once written.
+    private func ask(_ command: Command) async -> LiveEnd? {
+        do {
+            try await sender.send(command, context: context)
+            return nil
+        } catch is GuardError {
+            return .guardRefused
+        } catch {
+            return .linkLost
+        }
+    }
+
     /// Reads the stream until it ends; returns why.
     private func streaming(_ kind: LiveKind, limitMs: UInt64, link: RingLink, _ s: inout LiveSummary,
                            onEvent: @Sendable (LiveEvent) -> Void) async -> LiveEnd {
         let limit = link.arm(afterMs: limitMs)
+        // `.both` asks for motion later: once the subscription is answered, at `motionStart` at the latest.
+        var motionStart = kind == .both ? link.arm(afterMs: Self.replyMs) : nil
         var rearm = kind == .motion ? link.arm(afterMs: Self.rearmMs) : nil
+        var look = kind == .motion ? link.arm(afterMs: Self.quietMs) : nil
+        var seen = (frames: 0, beats: 0), quiet = (motion: UInt64(0), heartRate: UInt64(0))
+        var lastAsked = kind == .motion ? LiveKind.motion : .heartRate   // whose a `2f 02 2f xx` refusal is
         var noBeat = kind == .heartRate ? link.arm(afterMs: Self.noBeatMs) : nil
         var stale: Int?
-        defer { for timer in [limit, rearm, noBeat, stale].compactMap({ $0 }) { link.disarm(timer) } }
+        defer { for timer in [limit, motionStart, rearm, look, noBeat, stale].compactMap({ $0 }) { link.disarm(timer) } }
         while true {
             if let asked { return asked }
             switch await link.next() {
             case .notification(let bytes):
                 // An accelerometer notification is read whole, as before: its length byte is not its size.
-                if kind == .motion, bytes.first == 0x33, let frame = LiveParse.acm(bytes) {
+                if kind.hasMotion, bytes.first == 0x33, let frame = LiveParse.acm(bytes) {
                     let jumps = s.seqJumps
                     s.count(frame)
                     if s.seqJumps > jumps { onEvent(.motionGap) }
@@ -480,22 +524,28 @@ public final class LiveSession: @unchecked Sendable {
                     if frame.tag == 0x2f, frame.payload.first == 0x23 {   // the reply to the live heart rate start
                         let status = frame.payload.count > 2 ? DrainEngine.hexByte(frame.payload[2]) : "none"
                         s.startStatus = status
-                        if status != "00" { return .refused }
-                        if kind == .heartRate, s.subscribeStatus == nil {
-                            s.subscribeStatus = "no reply"
-                            do {
-                                try await sender.send(.liveHeartRateSubscribe, context: context)
-                            } catch is GuardError {
-                                return .guardRefused
-                            } catch {
-                                return .linkLost
-                            }
+                        if status != "00" {
+                            guard kind == .both else { return .refused }
+                            s.gone = "heart rate refused, status \(status)"
+                            return .oneStream
                         }
-                    } else if Self.refusalCode([frame]) != nil {
-                        return .refused   // the ring refusing the live start: no latch (audit A)
+                        if kind.hasHeartRate, s.subscribeStatus == nil {
+                            s.subscribeStatus = "no reply"
+                            lastAsked = .heartRate
+                            if let end = await ask(.liveHeartRateSubscribe) { return end }
+                        }
+                    } else if let code = Self.refusalCode([frame]) {   // the ring refusing the live start: no latch (audit A)
+                        if lastAsked == .motion { s.motionStatus = code }
+                        guard kind == .both else { return .refused }
+                        s.gone = "\(lastAsked.rawValue) refused, status \(code)"
+                        return .oneStream
+                    } else if kind.hasMotion, frame.tag == 0x07, let status = frame.payload.first {
+                        // Only noted: what a Ring 5 answers here is not known for certain, so the samples decide (`look`).
+                        s.motionStatus = DrainEngine.hexByte(status)
                     } else if frame.tag == 0x2f, frame.payload.first == 0x27 {   // the subscription's reply
                         s.subscribeStatus = frame.payload.count > 2 ? DrainEngine.hexByte(frame.payload[2]) : "none"
-                    } else if kind == .heartRate, let beat = LiveParse.beat(frame) {
+                        if let id = motionStart { link.disarm(id); motionStart = link.arm(afterMs: 0) }
+                    } else if kind.hasHeartRate, let beat = LiveParse.beat(frame) {
                         s.words28 += 1
                         if LiveParse.ring5Plausible(frame) { s.plausible28 += 1 }
                         // Audit 0e01d08d, nit 5: once 0x80 gave a valid beat, 2f28 words are counted, not shown.
@@ -504,7 +554,7 @@ public final class LiveSession: @unchecked Sendable {
                         guard shown else { continue }
                         if beat.valid { (valid, _) = (true, s.beatSources.insert("2f28")) }
                         onEvent(.beat(beat))
-                    } else if kind == .heartRate, frame.tag == 0x80 {
+                    } else if kind.hasHeartRate, frame.tag == 0x80 {
                         for beat in LiveParse.pushedBeats(frame.payload) {
                             s.count(beat)
                             if beat.valid { (valid, _) = (true, s.beatSources.insert("80")) }
@@ -524,15 +574,26 @@ public final class LiveSession: @unchecked Sendable {
             case .timeout(let id) where id == stale:
                 stale = nil   // armed again by the next valid beat
                 onEvent(.beatsStopped)
-            case .timeout(let id) where id == rearm:
-                do {
-                    try await sender.send(.liveMotionStart, context: context)
-                } catch is GuardError {
-                    return .guardRefused
-                } catch {
-                    return .linkLost
-                }
+            case .timeout(let id) where id == rearm || id == motionStart:
+                lastAsked = .motion
+                if let end = await ask(.liveMotionStart) { return end }
                 rearm = link.arm(afterMs: Self.rearmMs)
+                if look == nil { look = link.arm(afterMs: Self.quietMs) }
+                motionStart = nil
+            case .timeout(let id) where id == look:
+                quiet = (s.acmFrames == seen.frames ? quiet.motion + 1 : 0, s.beats == seen.beats ? quiet.heartRate + 1 : 0)
+                seen = (s.acmFrames, s.beats)
+                if quiet.motion > 0, s.acmFrames == 0 || quiet.heartRate == 0 || quiet.motion > 1 {
+                    guard kind == .both else { return s.acmFrames == 0 ? .noMotion : .motionStopped }
+                    let refused = s.motionStatus.flatMap { $0 == "00" ? nil : "refused, status \($0)" }
+                    s.gone = "motion " + (s.acmFrames > 0 ? "stopped" : refused ?? "silent")
+                    return .oneStream
+                }
+                if kind == .both, quiet.heartRate * Self.quietMs >= Self.noBeatMs {
+                    s.gone = "heart rate " + (s.beats > 0 ? "stopped" : "silent")
+                    return .oneStream
+                }
+                look = link.arm(afterMs: Self.quietMs)
             case .lost:
                 return .linkLost
             default:
@@ -546,7 +607,7 @@ public final class LiveSession: @unchecked Sendable {
     /// error stops there, so the flag stays. `withConnection` drops the link after this in every case.
     private func stopStreams(_ s: inout LiveSummary) async {
         // LIVE-2: the subscription back to 0 first, also in a cleanup, and in a motion session that kept a heart rate flag.
-        if s.kind == .heartRate || s.heartRatePending {
+        if s.kind.hasHeartRate || s.heartRatePending {
             do {
                 let reply = try await sender.request(.liveHeartRateUnsubscribe, context: context, timeoutMs: Self.replyMs) {
                     $0.tag == 0x2f && $0.payload.count > 1 && $0.payload[0] == 0x27 && $0.payload[1] == 0x02

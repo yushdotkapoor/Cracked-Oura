@@ -209,6 +209,7 @@ final class GestureRecorderTests: XCTestCase {
         await w.record()
         w.stream(GestureLabel.flick.length)
         XCTAssertEqual(w.lives.count, sessions, "two steps fit in one session")
+        w.stream(GestureRecorder.sessionLength - GestureLabel.wave.length - GestureLabel.flick.length - GestureLabel.doubleTap.length)
         let old = try XCTUnwrap(w.lives.last)
         let phases = LiveCollected<GestureRecorder.Phase>()
         old.onStop = { [recorder = w.recorder] in   // a last sample, before its OFF
@@ -275,7 +276,7 @@ final class GestureRecorderTests: XCTestCase {
     /// Any one step fits a session with the margin.
     func testEveryStepFitsASession() {
         for label in GestureLabel.allCases { XCTAssertLessThanOrEqual(label.length + GestureRecorder.margin, GestureRecorder.sessionLength) }
-        XCTAssertEqual(GestureRecorder.sessionLength, 120 * 49)
+        XCTAssertEqual(GestureRecorder.sessionLength, 1_800 * 49)
         // The whole recording at its widest is within the server's 1 MiB.
         let widest = GestureLabel.allCases.map {
             GestureStep(label: $0, rate: 49.9, samples: Array(repeating: [.min, .min, .min], count: $0.length), gaps: Array(1 ..< $0.length / 10), cues: $0.cuePositions)
@@ -300,9 +301,10 @@ final class GestureRecorderTests: XCTestCase {
         XCTAssertEqual(w.live.motionPage.flashes, 0)
         w.live.motionScreen(open: true)
         w.recorder.close()
-        await w.session()
+        await waitUntil("both again") { w.lives.last?.played == true && w.lives.last?.runs == [.both] }
         w.lives.last?.send(tap)
         XCTAssertEqual(w.opened.urls.count, 1, "back on the Motion screen it runs again")
+        w.opened.advance(LiveModel.leavingS)
         await w.end()
     }
 

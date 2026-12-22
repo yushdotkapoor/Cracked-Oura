@@ -205,7 +205,8 @@ final class LiveSessionTests: XCTestCase {
     func testMotionStreamsRearmsAndStopsAtItsTimeLimit() {
         let w = DrainWorld()
         let events = LiveEvents()
-        let summary = w.runLive(w.live(), .motion, events: events)
+        XCTAssertEqual(LiveSession.motionLimitMs, 1_800_000, "GEST-6: 30 minutes by itself")
+        let summary = w.runLive(w.live(), .motion, events: events, limitMs: 120_000)
         XCTAssertEqual(summary.end, .timeLimit)
         XCTAssertEqual(summary.durationMs, 120_000)
         let writes = w.ring.writes
@@ -315,6 +316,142 @@ final class LiveSessionTests: XCTestCase {
         XCTAssertNil(w.ring.acmUntilMs)
     }
 
+    // MARK: GEST-6: heart rate and motion on one link
+
+    /// Both arrive: the heart rate starts, motion is asked for once the subscription is answered and again every 45 s, both
+    /// kinds of frames reach the app, and the stop undoes both.
+    func testBothStreamsRunOnOneLink() {
+        let w = DrainWorld()
+        let events = LiveEvents()
+        let summary = w.runLive(w.live(), .both, events: events, limitMs: 100_000)
+        XCTAssertEqual(summary.end, .timeLimit)
+        XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, subscribe, acmStart, acmStart, acmStart, unsubscribe, off, restore])
+        XCTAssertLessThan(w.ring.writeTimes[4] - w.ring.writeTimes[2], 1_000, "motion does not wait for a beat")
+        XCTAssertEqual(w.ring.writeTimes[5] - w.ring.writeTimes[4], 45_000)
+        XCTAssertTrue(events.events.contains { if case .motion = $0 { return true } else { return false } })
+        XCTAssertTrue(events.events.contains(.beat(LiveBeat(ibiMs: 857, valid: true))))
+        XCTAssertNil(summary.gone)
+        XCTAssertFalse(w.ring.heartRateLive || w.ring.subscribed || w.ring.acmUntilMs != nil, "both off")
+        XCTAssertNil(w.ringState.liveCleanup)
+        XCTAssertEqual(summary.line(), "live heart rate and motion: 100 s, ended: time limit; arrived: both; rate byte 50, "
+                       + "\(summary.acmFrames) frames, \(2 * summary.acmFrames) samples, 0 seq jumps; start status 00, valid share 1.0, jump share 0.0, "
+                       + "subscription status 00, tags 07 few, 2f23 few, 2f27 few, 2f28 hundreds, 2f28 ring 5 valid share 0.0, beats from 2f28; "
+                       + "off acked, restore status 00, unsubscribe status 00")
+        XCTAssertGreaterThan(summary.acmFrames, 2_400)
+        let long = DrainWorld()
+        XCTAssertEqual(long.runLive(long.live(), .both).durationMs, LiveSession.motionLimitMs, "neither is taken for silent in 30 minutes")
+    }
+
+    /// One stream refused, silent or stopping: the session ends as `.oneStream` in time, says which, and undoes both.
+    func testAMissingStreamEndsBothAndSaysWhich() {
+        struct Row {
+            let gone: String, arrived: String, byMs: ClosedRange<UInt64>, set: (SimRing) -> Void
+            var laterMs: UInt64 = 0, later: (SimRing) -> Void = { _ in }
+        }
+        let rows = [
+            Row(gone: "motion refused, status 02", arrived: "heart rate only", byMs: 5_000 ... 6_000, set: { $0.acmReply = [0x07, 0x01, 0x02] }),
+            Row(gone: "motion refused, status 01", arrived: "neither", byMs: 0 ... 500, set: { $0.acmReply = [0x2f, 0x02, 0x2f, 0x01] }),
+            Row(gone: "motion silent", arrived: "heart rate only", byMs: 5_000 ... 6_000, set: { $0.acmPaused = true }),
+            Row(gone: "motion silent", arrived: "neither", byMs: 5_000 ... 6_000, set: { ($0.acmPaused, $0.beatsPaused) = (true, true) }),
+            Row(gone: "motion stopped", arrived: "both", byMs: 25_000 ... 31_000, set: { _ in }, laterMs: 20_000, later: { $0.acmPaused = true }),
+            Row(gone: "motion stopped", arrived: "both", byMs: 30_000 ... 36_000, set: { _ in }, laterMs: 20_000,
+                later: { ($0.acmPaused, $0.beatsPaused) = (true, true) }),
+            Row(gone: "heart rate silent", arrived: "motion only", byMs: 40_000 ... 43_000, set: { $0.beatsPaused = true }),
+            Row(gone: "heart rate stopped", arrived: "both", byMs: 60_000 ... 66_000, set: { _ in }, laterMs: 20_000, later: { $0.beatsPaused = true }),
+            Row(gone: "heart rate refused, status 01", arrived: "neither", byMs: 0 ... 500, set: { $0.liveHeartRateMode = .status(0x01) }),
+            Row(gone: "heart rate refused, status 03", arrived: "neither", byMs: 0 ... 500, set: { $0.liveHeartRateMode = .refuse(0x03) }),
+        ]
+        for row in rows {
+            let w = DrainWorld()
+            row.set(w.ring)
+            let box = ResultBox<LiveSummary>()
+            w.spawnLive(w.live(), .both, into: box)
+            if row.laterMs > 0 {
+                w.sim.runUntil(ms: DrainWorld.start + row.laterMs)
+                XCTAssertNil(box.value, row.gone)
+                row.later(w.ring)
+            }
+            w.sim.runUntil(ms: DrainWorld.start + 120_000)
+            guard let summary = box.value else { XCTFail("\(row.gone): never ended"); continue }
+            XCTAssertEqual(summary.end, .oneStream, row.gone)
+            XCTAssertEqual(summary.gone, row.gone)
+            XCTAssertTrue(row.byMs.contains(summary.durationMs), "\(row.gone): \(summary.durationMs) ms")
+            XCTAssertTrue(summary.line().contains(" s, ended: one stream only; arrived: \(row.arrived), \(row.gone); "), summary.line())
+            XCTAssertEqual(Array(w.ring.writes.suffix(3)), [unsubscribe, off, restore], row.gone)
+            XCTAssertFalse(w.ring.heartRateLive || w.ring.subscribed || w.ring.acmUntilMs != nil, "\(row.gone): both off")
+            XCTAssertNil(w.ringState.liveCleanup, row.gone)
+            XCTAssertNil(w.state.syncLatch, "a live refusal never latches the sync")
+        }
+    }
+
+    /// A pause shorter than two looks with no beat either (a weak link), and beats that are all invalid (the hand moves),
+    /// are not a missing stream.
+    func testAShortPauseOrInvalidBeatsKeepBoth() {
+        let w = DrainWorld()
+        let box = ResultBox<LiveSummary>()
+        let live = w.live()
+        w.spawnLive(live, .both, into: box)
+        w.sim.runUntil(ms: DrainWorld.start + 20_000)
+        (w.ring.acmPaused, w.ring.beatsPaused) = (true, true)
+        w.sim.runUntil(ms: DrainWorld.start + 26_000)
+        (w.ring.acmPaused, w.ring.beatsPaused) = (false, false)
+        w.sim.runUntil(ms: DrainWorld.start + 90_000)
+        XCTAssertNil(box.value)
+        live.stop()
+        w.sim.runUntil(ms: DrainWorld.start + 95_000)
+        XCTAssertEqual(box.value?.end, .stopped)
+        let v = DrainWorld()
+        v.ring.liveHeartRateMode = .beats(ibiMs: 857, validity: 2, everyMs: 857)
+        XCTAssertEqual(v.runLive(v.live(), .both, limitMs: 120_000).end, .timeLimit)
+    }
+
+    /// The heart rate's replies missing do not hold motion back: it is asked for 2 s after the start.
+    func testMotionIsAskedForWithoutTheSubscriptionsReply() {
+        let w = DrainWorld()
+        w.ring.subscriptionReply = nil
+        let summary = w.runLive(w.live(), .both, limitMs: 10_000)
+        XCTAssertEqual(summary.end, .timeLimit)
+        XCTAssertEqual(Array(w.ring.writes[2 ... 4]), [hrStart, subscribe, acmStart])
+        XCTAssertEqual(w.ring.writeTimes[4] - w.ring.writeTimes[2], 2_000)
+        XCTAssertEqual(w.ring.writes.filter { $0 == acmStart }.count, 1)
+    }
+
+    /// Motion alone that never comes, or stops, ends too: a 30-minute session is not left silent.
+    func testMotionAloneThatIsSilentEnds() {
+        let w = DrainWorld()
+        w.ring.acmPaused = true
+        let silent = w.runLive(w.live(), .motion)
+        XCTAssertEqual([silent.end], [.noMotion])
+        XCTAssertEqual(silent.durationMs, 5_000)
+        XCTAssertEqual(Array(w.ring.writes.suffix(2)), [off, restore])
+        let v = DrainWorld()
+        let box = ResultBox<LiveSummary>()
+        v.spawnLive(v.live(), .motion, into: box)
+        v.sim.runUntil(ms: DrainWorld.start + 20_000)
+        v.ring.acmPaused = true
+        v.sim.runUntil(ms: DrainWorld.start + 60_000)
+        XCTAssertEqual(box.value?.end, .motionStopped)
+    }
+
+    /// A lost link leaves the heart rate's cleanup, which undoes both.
+    func testALostLinkOfBothIsCleanedUp() {
+        let v = DrainWorld()
+        let lost = ResultBox<LiveSummary>(), cleaned = ResultBox<LiveSummary?>()
+        v.spawnLive(v.live(), .both, into: lost)
+        v.sim.runUntil(ms: DrainWorld.start + 10_000)
+        v.ring.dropLink()
+        v.sim.runUntil(ms: DrainWorld.start + 15_000)
+        XCTAssertEqual(lost.value?.end, .linkLost)
+        XCTAssertEqual(v.ringState.liveCleanup, "heart rate")
+        let next = v.live()
+        v.sim.spawn { cleaned.set(await next.cleanUp()) }
+        v.sim.runUntil(ms: DrainWorld.start + 25_000)
+        XCTAssertEqual(cleaned.value??.end, .stopped)
+        XCTAssertEqual(Array(v.ring.writes.suffix(3)), [unsubscribe, off, restore])
+        XCTAssertNil(v.ringState.liveCleanup)
+        XCTAssertFalse(v.ring.heartRateLive || v.ring.subscribed)
+    }
+
     /// GEST-1: lost frames give one gap, just before the samples that follow it.
     func testLostFramesAreAGapBeforeTheNextSamples() {
         let w = DrainWorld()
@@ -374,7 +511,7 @@ final class LiveSessionTests: XCTestCase {
     /// A drain that wants the link stops the live session first: OFF and the restore are written and answered, the
     /// live link is dropped, and only then does the drain connect, authenticate and fetch.
     func testADrainStopsLiveFirst() {
-        for kind in [LiveKind.motion, .heartRate] {
+        for kind in [LiveKind.motion, .heartRate, .both] {
             let w = DrainWorld()
             w.ring.add(5)
             let box = ResultBox<LiveSummary>()
@@ -384,7 +521,7 @@ final class LiveSessionTests: XCTestCase {
             XCTAssertEqual(w.session(), .ok, "\(kind)")
             XCTAssertEqual(box.value?.end, .sync, "\(kind)")
             let writes = w.ring.writes
-            let stops = kind == .heartRate ? [unsubscribe, off, restore] : [off, restore]
+            let stops = kind.hasHeartRate ? [unsubscribe, off, restore] : [off, restore]
             XCTAssertEqual(Array(writes[liveWrites ..< liveWrites + stops.count + 1]), stops + [[0x2f, 0x01, 0x2b]],
                            "\(kind): (the subscription's 0,) OFF and the restore, then the drain's nonce")
             let fetch = writes.indices.first { writes[$0].starts(with: [0x2f, 0x0c, 0x41]) }!
@@ -425,7 +562,7 @@ final class LiveSessionTests: XCTestCase {
     /// LIVE-5: a sync due while live holds the ring (the app in front, live always on) takes it at once: the gate's
     /// `yieldLive` stops live as a drain would, with its OFF and restore, and nothing when no live session runs.
     func testASyncDueWhileLiveRunsTakesTheRing() {
-        for kind in [LiveKind.motion, .heartRate] {
+        for kind in [LiveKind.motion, .heartRate, .both] {
             let w = DrainWorld()
             w.gate.yieldLive(serial: w.serial)   // none runs: nothing
             let box = ResultBox<LiveSummary>()
@@ -436,7 +573,7 @@ final class LiveSessionTests: XCTestCase {
             w.gate.yieldLive(serial: w.serial)
             w.sim.runUntil(ms: DrainWorld.start + 20_000)
             XCTAssertEqual(box.value?.end, .sync, "\(kind)")
-            let stops = kind == .heartRate ? [unsubscribe, off, restore] : [off, restore]
+            let stops = kind.hasHeartRate ? [unsubscribe, off, restore] : [off, restore]
             XCTAssertEqual(Array(w.ring.writes[before...]), stops, "\(kind): (the subscription's 0,) OFF and the restore")
             XCTAssertFalse(w.gate.sessionRunning(serial: w.serial), "\(kind): the slot is free for the drain")
             XCTAssertEqual(w.log.count(containing: "ended: a sync needed the ring"), 1)

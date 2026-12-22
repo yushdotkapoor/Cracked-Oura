@@ -9,6 +9,11 @@
 // screen left; heart rate has no Stop. GEST-2: a Shortcut the app opened puts it in the background and mostly brings it
 // back within seconds, so motion runs on for `awayMs` then, and the next gesture needs no new connection. A sync that is
 // due always goes first (RingLive), and live comes back at once when the drain ends (`ringFreed`).
+//
+// GEST-6: with Run Shortcuts on and a Shortcut given, gestures work on every screen: one session streams heart rate and
+// motion together (`LiveKind.both`) and goes on from screen to screen. Whether a ring sends both is not known, so the
+// first session that misses one of them settles it for this run of the app (`alone`): then motion runs everywhere, and
+// heart rate on the "Live heart rate" screen; or heart rate everywhere, if motion does not come alone either.
 
 import Foundation
 import RingCore
@@ -103,8 +108,22 @@ public final class LiveModel: @unchecked Sendable {
     /// GEST-1: "Record gestures" is open: it takes the ring for motion and gets the samples in place of the recognizer,
     /// so no gesture is detected, taught or run as a Shortcut meanwhile.
     private var recorder: (@Sendable (MotionTap) -> Void)?
+    /// GEST-6: the "Live heart rate" screen is open: heart rate goes first if the ring sends only one.
+    private var heartRateOpen = false
+    /// GEST-6: nil until a session of both missed a stream; then the one that runs in its place. In memory only: a single
+    /// failure never settles it for good.
+    private var alone: LiveKind?
+    /// GEST-6: whether the dashboard is unlocked. Asked outside `lock`.
+    private let unlocked: @Sendable () -> Bool
+    /// GEST-6, under the lock: a gesture can run a Shortcut.
+    private var gesturesRun: Bool { actions.run && motion.gestures.contains { $0.shortcut != nil } }
     /// Under the lock: the kind the open screen wants.
-    private var wanted: LiveKind { motionOpen || recorder != nil ? .motion : .heartRate }
+    private var wanted: LiveKind {
+        if recorder != nil { return .motion }
+        guard gesturesRun else { return motionOpen ? .motion : .heartRate }
+        guard let alone else { return .both }
+        return motionOpen ? .motion : heartRateOpen ? .heartRate : alone
+    }
     /// LIVE-5: kinds whose last end cannot clear by itself: not started on their own until the next return to the front.
     private var blocked: Set<LiveKind> = []
     /// LIVE-5: ends in a row that were tried again (the back-off's step), and the number of the latest planned retry:
@@ -137,10 +156,11 @@ public final class LiveModel: @unchecked Sendable {
     static let backOffMs: [UInt64] = [2_000, 5_000, 15_000, 30_000]
 
     /// `make`: nil while no ring is paired. `onDetect`: the haptic. `log`: the Motion session's gesture line (GEST-0).
-    /// `openURL`, `now`: GEST-3's Shortcuts. `sleep`: the back-off's wait (a test's own).
+    /// `openURL`, `now`: GEST-3's Shortcuts. `sleep`: the back-off's wait (a test's own). `unlocked`: the dashboard's lock.
     public init(make: @escaping @Sendable () -> LiveStreaming?, store: GestureStore, onDetect: @escaping @Sendable () -> Void = {},
                 log: Log? = nil, openURL: @escaping @Sendable (URL) -> Void = { _ in },
                 now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+                unlocked: @escaping @Sendable () -> Bool = { true },
                 sleep: @escaping @Sendable (_ ms: UInt64) async -> Void = { try? await Task.sleep(nanoseconds: $0 * 1_000_000) }) {
         self.make = make
         self.log = log
@@ -149,6 +169,7 @@ public final class LiveModel: @unchecked Sendable {
         self.onDetect = onDetect
         self.openURL = openURL
         self.now = now
+        self.unlocked = unlocked
         let loaded = store.load()
         recognizer = MotionRecognizer(templates: loaded.templates)
         actions = store.loadActions()
@@ -168,15 +189,21 @@ public final class LiveModel: @unchecked Sendable {
         }
     }
 
-    private func notify() {
+    /// `motionOnly`: nothing but the trace moved on, which only the Motion screen draws.
+    private func notify(motionOnly: Bool = false) {
         let bodies = lock.withLock {
             observers.removeAll { $0.owner.object == nil }
-            return [changed] + observers.map(\.body)
+            return [changed] + (motionOnly ? [] : observers.map(\.body))
         }
         for body in bodies { body() }
     }
 
-    public var heartRate: HeartRatePage { lock.withLock { heart } }
+    public var heartRate: HeartRatePage {
+        lock.withLock {
+            guard gesturesRun, alone == .motion, wanted == .motion, !heart.running else { return heart }
+            return HeartRatePage(pulses: heart.pulses, message: Self.givesWay, canTryAgain: true)
+        }
+    }
     public var motionPage: MotionPage { lock.withLock { motion } }
     public var isRunning: Bool { lock.withLock { running != nil } }
 
@@ -195,16 +222,15 @@ public final class LiveModel: @unchecked Sendable {
                 guard !Task.isCancelled, !background, stops == asked else { return .refused }
                 if running != nil { return stopping ? runTask.map(Next.wait) ?? .refused : .refused }
                 guard let made = make() else {
-                    setMessage(kind, "Pair a ring first.")
-                    if kind == .heartRate { heart.canTryAgain = true }
+                    if kind.hasMotion { motion.message = "Pair a ring first." }
+                    if kind.hasHeartRate { (heart.message, heart.canTryAgain) = ("Pair a ring first.", true) }
                     return .noRing
                 }
                 running = kind
                 current = made
                 recentBeats = []
-                switch kind {
-                case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
-                case .motion:
+                if kind.hasHeartRate { heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true) }
+                if kind.hasMotion {
                     (motion.running, motion.message, motion.trace, motion.ready) = (true, nil, [], false)
                     // No motion or stats of the last session. Teach can be tapped before Start: its name stays (no
                     // recording is made outside a session).
@@ -236,29 +262,42 @@ public final class LiveModel: @unchecked Sendable {
 
     private enum Next { case wait(Task<Void, Never>), run(Task<Void, Never>), noRing, refused }
 
+    /// GEST-6, under the lock, as a session ends: what it says about streaming both. True: another kind runs in its place now.
+    private func settle(_ kind: LiveKind, _ summary: LiveSummary) -> Bool {
+        if kind == .both, summary.end == .oneStream {
+            alone = .motion
+            return true
+        }
+        guard kind == .motion, alone != nil, summary.end == .noMotion || summary.end == .refused else { return false }
+        alone = .heartRate
+        return wanted != .motion
+    }
+
     private func finish(_ kind: LiveKind, _ summary: LiveSummary) {
         if kind == .motion { lock.withLock { recorder }?(.ended(summary.end)) }   // before a next session can begin
-        let (gestures, retry): (String?, (ms: UInt64, number: Int)?) = lock.withLock {
+        let (gestures, retry, now): (String?, (ms: UInt64, number: Int)?, Bool) = lock.withLock {
             running = nil
             current = nil
             runTask = nil
             stopping = false
             recentBeats = []
-            let retry = plan(kind, summary)
-            let text = Self.text(summary.end, kind) + (retry == nil ? "" : " " + Self.again)
+            // GEST-6: a session with motion at its limit begins again at once: each second without one misses gestures.
+            let now = settle(kind, summary) || kind.hasMotion && summary.end == .timeLimit && !holds(kind)
+            let retry = now ? nil : plan(kind, summary)
+            let text = { (page: LiveKind) in Self.text(summary.end, page) + (retry == nil && !now ? "" : " " + Self.again) }
             // Nothing measured stays on the page once the session ended (the app switcher's snapshot too).
-            switch kind {
-            case .heartRate:
-                (heart.running, heart.message, heart.bpm) = (false, text, nil)
-                heart.canTryAgain = blocked.contains(.heartRate)
-            case .motion:
-                (motion.running, motion.message, motion.trace, motion.ready) = (false, text, [], false)
+            if kind.hasHeartRate {
+                (heart.running, heart.message, heart.bpm) = (false, text(.heartRate), nil)
+                heart.canTryAgain = blocked.contains(kind)
+            }
+            if kind.hasMotion {
+                (motion.running, motion.message, motion.trace, motion.ready) = (false, text(.motion), [], false)
                 if recognizer.teaching != nil {
                     recognizer.cancelTeaching()
                     motion.teaching = nil
                 }
             }
-            return (kind == .motion && recorder == nil ? recognizer.stats.line() : nil, retry)
+            return (kind.hasMotion && recorder == nil ? recognizer.stats.line() : nil, retry, now)
         }
         if let gestures { log?.note("ble", "\(gestures)") }
         notify()
@@ -268,7 +307,7 @@ public final class LiveModel: @unchecked Sendable {
                 guard let self, lock.withLock({ self.retryNumber == retry.number }) else { return }
                 ensure()
             }
-        } else if summary.end == .stopped {
+        } else if now || summary.end == .stopped {
             ensure()   // a switch between motion and heart rate whose own start was refused, at most
         }
     }
@@ -292,12 +331,12 @@ public final class LiveModel: @unchecked Sendable {
     /// refused without touching the radio (RingLive), and live comes back by itself once setup is done.
     static func retries(_ end: LiveEnd) -> Bool {
         switch end {
-        case .connectFailed, .linkLost, .busy, .sync, .timeLimit, .wizard: return true
-        case .stopped, .noBeats, .refused, .noRing, .latched, .authFailed, .guardRefused, .stateFailed: return false
+        case .connectFailed, .linkLost, .busy, .sync, .timeLimit, .wizard, .motionStopped, .oneStream: return true
+        case .stopped, .noBeats, .noMotion, .refused, .noRing, .latched, .authFailed, .guardRefused, .stateFailed: return false
         }
     }
 
-    /// LIVE-5: starts what is wanted now unless it runs: motion while the Motion screen is open, else heart rate. Nothing
+    /// LIVE-5: starts what is wanted now (`wanted`) unless something runs. Nothing
     /// while the app is not in front, for motion after its Stop, or for a kind whose last end cannot clear by itself. A session still
     /// stopping is waited for (`start`).
     private func ensure() {
@@ -313,7 +352,7 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     /// Under the lock.
-    private func holds(_ kind: LiveKind) -> Bool { kind == .motion && motionHeld }
+    private func holds(_ kind: LiveKind) -> Bool { kind.hasMotion && motionHeld }
 
     /// The Motion screen's Stop button (shown while a session runs): the session stops, a start still waiting begins
     /// nothing, and motion does not start on its own until the next return to the front, its Start or the screen opened
@@ -325,12 +364,18 @@ public final class LiveModel: @unchecked Sendable {
 
     /// LIVE-5, the heart rate card's "Try again" and the Motion screen's Start: what is wanted starts again, also when its
     /// last end could not clear by itself.
+    ///
+    /// GEST-6: from the card while motion runs in heart rate's place, both are tried again.
     public func resume(_ kind: LiveKind) {
-        lock.withLock {
+        let both: Bool = lock.withLock {
             if kind == .motion { motionHeld = false }
-            blocked.remove(kind)
+            blocked = []
             failures = 0
+            guard kind == .heartRate, alone == .motion, wanted == .motion else { return false }
+            alone = nil
+            return true
         }
+        if both { halt() }
         ensure()
     }
 
@@ -341,6 +386,22 @@ public final class LiveModel: @unchecked Sendable {
         ensure()
     }
 
+    /// GEST-6, a screen came or went: a session that already streams what is wanted goes on, so no gesture is missed.
+    private func follow() {
+        let goesOn = lock.withLock { running != nil && !stopping && (running == wanted || running == .both && motionOpen) }
+        if !goesOn { halt() }
+        ensure()
+    }
+
+    /// GEST-6: the "Live heart rate" screen opened or was left. It changes the session only if the ring sends one at a time.
+    public func heartRateScreen(open: Bool) {
+        let changed: Bool = lock.withLock {
+            defer { heartRateOpen = open }
+            return heartRateOpen != open && recorder == nil && gesturesRun && alone != nil
+        }
+        if changed { follow() }
+    }
+
     /// LIVE-5: the Motion screen opened (it takes the ring for motion) or was left (heart rate comes back).
     /// Review F4: a Stop on the Motion screen holds motion while the screen is open; leaving it lets that go.
     public func motionScreen(open: Bool) {
@@ -349,12 +410,14 @@ public final class LiveModel: @unchecked Sendable {
             motionOpen = open
             motionHeld = false
             sheetOpen = false   // the sheet is this screen's: it goes with it, whatever SwiftUI tells
+            if !open {   // so does teaching: the session may go on (GEST-6)
+                recognizer.cancelTeaching()
+                motion.teaching = nil
+            }
             failures = 0
             return recorder == nil   // GEST-1: its screen, over this one, keeps the ring
         }
-        guard changed else { return }
-        halt()
-        ensure()
+        if changed { follow() }
     }
 
     /// GEST-1: "Record gestures" opened (`tap` gets the motion sessions' samples) or was left (nil: the next session
@@ -404,7 +467,7 @@ public final class LiveModel: @unchecked Sendable {
             var away: Int?
             if background || front {
                 moves += 1
-                if background, let leaving, now() - leaving < Self.leavingS, running == .motion, !stopping,
+                if background, let leaving, now() - leaving < Self.leavingS, running?.hasMotion == true, !stopping,
                    recorder == nil, recognizer.teaching == nil { away = moves }
                 leaving = nil
             }
@@ -511,8 +574,9 @@ public final class LiveModel: @unchecked Sendable {
             case .beat, .beatsStopped: break
             }
         }
-        var redraw = false
-        var detected = false
+        let unlocked = self.unlocked()
+        var redraw = false, trace = false
+        var detected = false, haptic = false
         var taught = false
         var action: URL?
         lock.withLock {
@@ -535,13 +599,14 @@ public final class LiveModel: @unchecked Sendable {
             case .motionGap:
                 break
             case .motion(let samples):
+                if alone == .heartRate { alone = .motion }   // GEST-6: it came after all, on the Motion screen
                 for sample in samples {
                     motion.trace.append(Vec3(Double(sample.x), Double(sample.y), Double(sample.z)) / 1000)
                     let output = recognizer.add(sample)
                     var found: String?
                     if case .detected(let detection)? = output { found = detection.name }
-                    if let alone = trigger.step(moving: recognizer.moving, detected: found), let url = shortcutURL(alone) {
-                        action = url
+                    if let alone = trigger.step(moving: recognizer.moving, detected: found), let url = shortcutURL(alone, unlocked: unlocked) {
+                        (action, haptic) = (url, true)
                         lastAction = now()
                         leaving = lastAction
                         recognizer.stats.actionsRun += 1
@@ -555,6 +620,8 @@ public final class LiveModel: @unchecked Sendable {
                             motion.gestures[i].lastConfidence = found.confidence
                         }
                         detected = true
+                        // GEST-6: on the other screens only a Shortcut that opens is felt, not every movement that looks like a gesture.
+                        haptic = haptic || motionOpen
                     case .recorded(let count)?:
                         motion.teaching = Self.teachingText(recognizer.teaching?.name ?? "", count)
                         redraw = true
@@ -573,14 +640,14 @@ public final class LiveModel: @unchecked Sendable {
                 framesSinceRedraw += 1
                 if framesSinceRedraw >= 3 {   // two samples a frame at 50 Hz: ~8 redraws a second
                     framesSinceRedraw = 0
-                    redraw = true
+                    trace = motionOpen
                 }
             }
         }
         if taught { save() }
-        if detected { onDetect() }
+        if haptic { onDetect() }
         if let action { openURL(action) }
-        if redraw || detected { notify() }
+        if redraw || detected || trace { notify(motionOnly: !redraw) }
     }
 
     /// The mean valid interval without the shortest and the longest third, as a rate: misread beats fall out, and unlike
@@ -604,9 +671,10 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     /// Under the lock. The URL of the Shortcut `gesture` runs now: the switch on, a Shortcut given, nothing being
-    /// taught, no Shortcut sheet open, the app active, and none opened within `cooldown`.
-    private func shortcutURL(_ gesture: String) -> URL? {
-        guard actions.run, !sheetOpen, !inactive, recognizer.teaching == nil, !coolingDown,
+    /// taught, no Shortcut sheet open, the app active, and none opened within `cooldown`. GEST-6: outside the Motion screen
+    /// the dashboard must be unlocked too: a locked app has not checked who holds the phone, and codes are typed then.
+    private func shortcutURL(_ gesture: String, unlocked: Bool) -> URL? {
+        guard actions.run, unlocked || motionOpen, !sheetOpen, !inactive, recognizer.teaching == nil, !coolingDown,
               let shortcut = actions.shortcuts[gesture] else { return nil }
         return GestureActions.url(running: shortcut)
     }
@@ -642,14 +710,6 @@ public final class LiveModel: @unchecked Sendable {
         notify()
     }
 
-    /// Under the lock.
-    private func setMessage(_ kind: LiveKind, _ text: String) {
-        switch kind {
-        case .heartRate: heart.message = text
-        case .motion: motion.message = text
-        }
-    }
-
     static func teachingText(_ name: String, _ count: Int) -> String {
         "Do “\(name)”, then hold still: \(count) of \(Gestures.recordings). If the count stays, tap Cancel and start again."
     }
@@ -660,14 +720,19 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     static let notAvailable = "Live heart rate isn't available from this ring."
+    /// GEST-6: the heart rate card while motion runs in its place.
+    static let givesWay = "Not live: your ring sends one thing at a time, and your gestures need it. The Live heart rate screen shows it, and gestures wait there."
     /// LIVE-5: after an end that is tried again.
     static let again = "Live starts again by itself."
 
     static func text(_ end: LiveEnd, _ kind: LiveKind) -> String {
         switch end {
         case .stopped: return "Stopped."
-        case .timeLimit: return kind == .motion ? "Stopped after 2 minutes." : "Stopped after 5 minutes."
+        case .timeLimit: return kind == .motion ? "Stopped after 30 minutes." : "Stopped after 5 minutes."
         case .noBeats: return notAvailable
+        case .oneStream: return "The ring sends one thing at a time."
+        case .noMotion: return "The ring sent no motion."
+        case .motionStopped: return "The ring stopped sending motion."
         case .refused: return kind == .heartRate ? notAvailable : "The ring refused live motion."
         case .sync: return "Stopped: a sync needed the ring."
         case .wizard: return "Stopped: ring setup needed the ring."
@@ -738,6 +803,11 @@ public struct LiveCardFace: Equatable, Sendable {
     public static func today(_ page: LiveModel.HeartRatePage, _ state: DashboardState) -> String? {
         guard unlocked(state), page.running, let bpm = page.bpm else { return nil }
         return "\(bpm)"
+    }
+
+    /// GEST-6: why Today has no live line while motion runs in heart rate's place; nil otherwise, and while locked.
+    public static func todayNote(_ page: LiveModel.HeartRatePage, _ state: DashboardState) -> String? {
+        unlocked(state) && page.message == LiveModel.givesWay ? page.message : nil
     }
 }
 

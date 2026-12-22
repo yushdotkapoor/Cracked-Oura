@@ -1,0 +1,306 @@
+// GEST-6: gestures run their Shortcuts on every screen: heart rate and motion in one session, the fallback when the ring
+// sends only one of them, and when nothing runs. Then the app's real session over the fake Bluetooth driver.
+
+import Foundation
+import RingCore
+import XCTest
+@testable import OuraRing
+
+final class GestureAnyScreenTests: XCTestCase {
+    private typealias Lives = GestureShortcutTests.Lives
+    private typealias Opened = GestureShortcutTests.Opened
+    private static let rest = AcmSample(x: 0, y: 0, z: 1000), spike = AcmSample(x: 0, y: 0, z: 3500)
+    private static func still(_ seconds: Double) -> [AcmSample] { [AcmSample](repeating: rest, count: Int(seconds * 49)) }
+    private static let doubleTap = [spike] + [AcmSample](repeating: rest, count: 9) + [spike] + still(1)
+
+    private final class Flag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: Bool
+        init(_ value: Bool) { self.value = value }
+        var on: Bool {
+            get { lock.withLock { value } }
+            set { lock.withLock { value = newValue } }
+        }
+    }
+
+    private func mapped(_ model: LiveModel) -> LiveModel {
+        model.setShortcut("Lights", for: Gestures.doubleTap)
+        model.setRunShortcuts(true)
+        return model
+    }
+
+    private func model(_ lives: Lives, _ opened: Opened, unlocked: Flag = Flag(true), haptics: Counter = Counter(),
+                       sleeper: TestSleeper = TestSleeper()) -> LiveModel {
+        mapped(LiveModel(make: { lives.make() }, store: GestureStore(files: LiveMemoryFiles()), onDetect: { haptics.add() },
+                         openURL: { opened.open($0) }, now: { opened.now }, unlocked: { unlocked.on }, sleep: { await sleeper.sleep($0) }))
+    }
+
+    private func model(_ ring: ScriptRing) -> LiveModel {
+        mapped(LiveModel(make: { ring.make() }, store: GestureStore(files: LiveMemoryFiles()), sleep: { _ in }))
+    }
+
+    private func settle() async { for _ in 0 ..< 2000 { await Task.yield() } }
+    private func front(_ model: LiveModel) { model.phaseChanged(active: true, background: false) }
+    private func leave(_ model: LiveModel) {
+        model.phaseChanged(active: false, background: false)
+        model.phaseChanged(active: false, background: true)
+    }
+    private func end(_ model: LiveModel) async {
+        leave(model)
+        model.stop()
+        await waitUntil("stopped") { !model.isRunning }
+    }
+
+    /// No Motion screen: one session of both, a gesture opens its Shortcut, the session outlives the trip to Shortcuts, and
+    /// the next gesture opens it again. The heart rate shows all the while.
+    func testAGestureRunsItsShortcutFromAnyScreenAndAgainAfterComingBack() async {
+        let lives = Lives(), opened = Opened()
+        let model = model(lives, opened)
+        front(model)
+        await waitUntil("both run") { lives.last?.played == true }
+        XCTAssertEqual(lives.last?.runs, [.both])
+        for _ in 0 ..< 5 { lives.last?.push(.beat(LiveBeat(ibiMs: 1000, valid: true))) }
+        XCTAssertEqual(model.heartRate.bpm, 60)
+        lives.last?.send(Self.still(1) + Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 1)
+        opened.advance(0.5)
+        leave(model)
+        opened.advance(8)
+        lives.last?.send(Self.still(1) + Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 1, "nothing in the background")
+        front(model)
+        lives.last?.send(Self.still(1) + Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 2)
+        XCTAssertEqual([lives.count, lives.last?.stops], [1, 0], "the same session")
+        opened.advance(LiveModel.leavingS)
+        await end(model)
+    }
+
+    /// The switch off, or no gesture with a Shortcut: heart rate alone, and motion alone on the Motion screen, as before.
+    func testWithoutAShortcutToRunNothingChanges() async {
+        for change in ["switch off", "nothing assigned"] {
+            let ring = ScriptRing()
+            let model = model(ring)
+            if change == "switch off" { model.setRunShortcuts(false) } else { model.setShortcut("", for: Gestures.doubleTap) }
+            front(model)
+            await waitUntil("heart rate") { ring.streaming }
+            model.heartRateScreen(open: true)
+            model.heartRateScreen(open: false)
+            model.motionScreen(open: true)
+            await waitUntil("motion") { ring.runs.count == 2 && ring.streaming }
+            model.motionScreen(open: false)
+            await waitUntil("heart rate again") { ring.runs.count == 3 && ring.streaming }
+            XCTAssertEqual(ring.runs, [.heartRate, .motion, .heartRate], change)
+            await end(model)
+        }
+    }
+
+    /// One session goes on from screen to screen; turning the switch on or off counts once the Motion screen is left. What
+    /// is taught or set there ends with the screen.
+    func testTheSessionGoesOnFromScreenToScreen() async {
+        let lives = Lives(), opened = Opened()
+        let model = model(lives, opened)
+        front(model)
+        await waitUntil("both run") { lives.last?.played == true }
+        model.motionScreen(open: true)
+        XCTAssertTrue(model.motionPage.running)
+        model.teach("Knock")
+        lives.last?.send(Self.still(1) + Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 0, "teaching")
+        model.motionScreen(open: false)
+        XCTAssertNil(model.motionPage.teaching)
+        model.motionScreen(open: true)
+        model.shortcutSheet(open: true)
+        lives.last?.send(Self.still(1) + Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 0, "the sheet is open")
+        model.shortcutSheet(open: false)
+        model.motionScreen(open: false)
+        model.heartRateScreen(open: true)
+        lives.last?.send(Self.still(1) + Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 1)
+        model.heartRateScreen(open: false)
+        XCTAssertEqual([lives.count, lives.last?.stops], [1, 0], "never restarted")
+        model.motionScreen(open: true)
+        model.setRunShortcuts(false)
+        XCTAssertEqual(lives.last?.stops, 0, "not under the owner's hands")
+        model.motionScreen(open: false)
+        await waitUntil("heart rate alone") { lives.count == 2 && lives.last?.runs == [.heartRate] }
+        await end(model)
+    }
+
+    /// Locked: motion runs, but no Shortcut opens, except on the Motion screen, as before.
+    func testNoShortcutRunsWhileLocked() async {
+        let lives = Lives(), opened = Opened(), unlocked = Flag(false)
+        let model = model(lives, opened, unlocked: unlocked)
+        front(model)
+        await waitUntil("both run") { lives.last?.played == true }
+        lives.last?.send(Self.still(1) + Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 0)
+        unlocked.on = true
+        lives.last?.send(Self.still(1) + Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 1)
+        opened.advance(10)
+        unlocked.on = false
+        model.motionScreen(open: true)
+        lives.last?.send(Self.still(1) + Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 2, "the Motion screen")
+        XCTAssertEqual(lives.count, 1)
+        opened.advance(LiveModel.leavingS)
+        await end(model)
+    }
+
+    /// Off the Motion screen the phone buzzes for a Shortcut that opens, not for each movement that looks like a gesture, and
+    /// the stream redraws no heart rate card.
+    func testTheOtherScreensStayQuiet() async {
+        let lives = Lives(), opened = Opened(), haptics = Counter(), cards = Counter()
+        let model = model(lives, opened, haptics: haptics)
+        model.setShortcut("", for: Gestures.doubleTap)
+        model.setShortcut("Lights", for: Gestures.wave)
+        let card = NSObject()
+        front(model)
+        await waitUntil("both run") { lives.last?.played == true }
+        await waitUntil("told") { model.heartRate.running }
+        model.onChange(for: card) { cards.add() }
+        lives.last?.send(Self.still(4))
+        XCTAssertEqual(cards.value, 0)
+        lives.last?.send(Self.doubleTap)
+        XCTAssertEqual(model.motionPage.gestures.first { $0.name == Gestures.doubleTap }?.seen, 1)
+        XCTAssertEqual(haptics.value, 0, "seen, no Shortcut")
+        model.setShortcut("Lights", for: Gestures.doubleTap)
+        lives.last?.send(Self.still(1) + Self.doubleTap)
+        XCTAssertEqual([opened.urls.count, haptics.value], [1, 1])
+        withExtendedLifetime(card) {}
+        opened.advance(LiveModel.leavingS)
+        await end(model)
+    }
+
+    // MARK: One stream only
+
+    /// The ring misses one of the two: motion runs at once in their place, the card says why; heart rate goes first while
+    /// its own screen is open. It lasts for this run of the app, over the background too, and "Try again" tries both.
+    func testOneStreamOnlyGivesGesturesTheRing() async {
+        let ring = ScriptRing([.oneStream])
+        let model = model(ring)
+        front(model)
+        await waitUntil("motion alone") { ring.runs.count == 2 && ring.streaming }
+        XCTAssertEqual(ring.runs, [.both, .motion])
+        let face = LiveCardFace(model.heartRate)
+        XCTAssertEqual([face.title, face.line, face.button], ["Live heart rate", LiveModel.givesWay, "Try again"])
+        XCTAssertEqual(LiveCardFace.todayNote(model.heartRate, .noData), LiveModel.givesWay)
+        XCTAssertNil(LiveCardFace.todayNote(model.heartRate, .locked))
+        model.heartRateScreen(open: true)
+        await waitUntil("heart rate") { ring.runs.count == 3 && ring.streaming }
+        XCTAssertEqual(ring.runs.last, .heartRate)
+        XCTAssertTrue(model.heartRate.running)
+        XCTAssertNil(LiveCardFace.todayNote(model.heartRate, .noData))
+        model.heartRateScreen(open: false)
+        await waitUntil("motion again") { ring.runs.count == 4 && ring.streaming }
+        XCTAssertEqual(ring.runs.last, .motion)
+        leave(model)
+        await waitUntil("stopped") { !model.isRunning }
+        front(model)
+        await waitUntil("motion after the background") { ring.runs.count == 5 && ring.streaming }
+        XCTAssertEqual(ring.runs.last, .motion)
+        model.resume(.heartRate)
+        await waitUntil("both are tried again") { ring.runs.count == 6 && ring.streaming }
+        XCTAssertEqual(ring.runs.last, .both)
+        await end(model)
+        let next = ScriptRing()
+        let nextRun = self.model(next)
+        front(nextRun)
+        await waitUntil("the app's next run tries both") { next.streaming }
+        XCTAssertEqual(next.runs, [.both])
+        await end(nextRun)
+    }
+
+    /// Motion does not come alone either: heart rate runs everywhere rather than nothing. The Motion screen still tries, and
+    /// once samples came there gestures have the ring again.
+    func testMotionThatNeverComesLeavesHeartRate() async {
+        for dead in [LiveEnd.noMotion, .refused] {
+            let ring = ScriptRing([.oneStream, dead, nil, dead])
+            let model = model(ring)
+            front(model)
+            await waitUntil("heart rate") { ring.runs.count == 3 && ring.streaming }
+            XCTAssertEqual(ring.runs, [.both, .motion, .heartRate], "\(dead)")
+            XCTAssertNil(LiveCardFace.todayNote(model.heartRate, .noData))
+            model.motionScreen(open: true)
+            await waitUntil("the Motion screen says so") { ring.runs.count == 4 && !model.isRunning }
+            XCTAssertEqual(model.motionPage.message, LiveModel.text(dead, .motion))
+            model.motionScreen(open: false)
+            await waitUntil("heart rate again") { ring.runs.count == 5 && ring.streaming }
+            XCTAssertEqual(ring.runs.last, .heartRate)
+            leave(model)
+            await waitUntil("stopped") { !model.isRunning }
+            front(model)
+            await waitUntil("heart rate after the background") { ring.runs.count == 6 && ring.streaming }
+            model.motionScreen(open: true)
+            await waitUntil("motion comes") { ring.runs.count == 7 && ring.streaming }
+            model.motionScreen(open: false)
+            await settle()
+            XCTAssertEqual(ring.runs.count, 7, "that session goes on: gestures have the ring again")
+            XCTAssertTrue(ring.streaming)
+            await end(model)
+        }
+    }
+
+    // MARK: The app's session
+
+    /// The app's own session streams both on one link. Locked, as at launch, a gesture opens nothing; on the Motion screen
+    /// it does. A sync falling due takes the ring at once, with the subscription's 0, OFF and the restore.
+    func testTheAppsSessionStreamsBothAndYieldsToASync() async throws {
+        let opened = Opened()
+        let w = try UIAppScreensTests.World(openURL: { opened.open($0) })
+        try w.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+        let now = w.clock.nowMs()
+        try w.services.state.update { $0.rings["RINGB"]!.nextAttemptMs = now + 3 * 3_600_000 }
+        let live = mapped(w.screens.live)
+        front(live)
+        await waitUntil("the live session connects") { w.driver.starts.count == 1 }
+        w.driver.emit(.ready(peripheralId: BackgroundLinksTests.ringB))
+        func answer(_ n: Int, _ value: [UInt8]) async -> [UInt8] {
+            await waitUntil("write \(n)") { w.driver.writes.count >= n }
+            w.driver.emit(.wrote(nil))
+            w.driver.emit(.value(value))
+            return w.driver.writes.count >= n ? w.driver.writes[n - 1].bytes : []
+        }
+        _ = await answer(1, [0x2f, 0x10, 0x2c] + [UInt8](repeating: 7, count: 15))
+        _ = await answer(2, [0x2f, 0x02, 0x2e, 0x00])
+        let heart = await answer(3, [0x2f, 0x03, 0x23, 0x02, 0x00])
+        let subscribe = await answer(4, [0x2f, 0x03, 0x27, 0x02, 0x00])
+        XCTAssertEqual([heart, subscribe], [[0x2f, 0x03, 0x22, 0x02, 0x03], [0x2f, 0x03, 0x26, 0x02, 0x02]])
+        w.clock.pass(1)   // motion is asked for by a timer of 0 ms
+        let motion = await answer(5, [0x07, 0x01, 0x00])
+        XCTAssertEqual(motion, [0x06, 0x07, 0x20, 0, 0, 0, 1, 0, 0])
+        var seq: UInt8 = 0
+        func gesture() {
+            let samples = Self.still(1) + Self.doubleTap
+            for i in stride(from: 0, to: samples.count - 1, by: 2) {
+                func le(_ v: Int16) -> [UInt8] { [UInt8(truncatingIfNeeded: v), UInt8(truncatingIfNeeded: v >> 8)] }
+                let axes = [samples[i], samples[i + 1]].flatMap { le($0.x) + le($0.y) + le($0.z) }
+                w.driver.emit(.value([0x33, 0x0e, 0x32, seq] + axes))
+                seq &+= 1
+            }
+        }
+        @Sendable func seen() -> Int { live.motionPage.gestures.first { $0.name == Gestures.doubleTap }?.seen ?? 0 }
+        gesture()
+        w.driver.emit(.value([0x2f, 0x08, 0x28, 0x02, 0x00, 0x02, 0x00, 0x00, 0x59, 0x13]))
+        await waitUntil("seen, and the beat after it") { seen() == 1 && live.heartRate.pulses == 1 }
+        XCTAssertEqual(opened.urls.count, 0, "locked")
+        live.motionScreen(open: true)
+        gesture()
+        await waitUntil("opened") { opened.urls.count == 1 }
+        live.motionScreen(open: false)
+        let due = w.clock.nowMs()
+        try w.services.state.update { $0.rings["RINGB"]!.nextAttemptMs = due }
+        w.services.coordinator.recheckArming()
+        let stops = [await answer(6, [0x2f, 0x03, 0x27, 0x02, 0x00]), await answer(7, [0x07, 0x01, 0x00]), await answer(8, [0x2f, 0x03, 0x23, 0x02, 0x00])]
+        XCTAssertEqual(stops, [[0x2f, 0x03, 0x26, 0x02, 0x00], [0x06, 0x04, 0, 0, 0, 0], [0x2f, 0x03, 0x22, 0x02, 0x01]])
+        await waitUntil("the sync's connect") { w.driver.starts.filter { $0.afterMs == 0 }.count == 2 }
+        let lines = w.log.lines.filter { $0.contains("live heart rate and motion: ") }
+        XCTAssertEqual(lines.count, 1)
+        XCTAssertTrue(lines[0].contains("ended: a sync needed the ring; arrived: both; rate byte 50"), lines[0])
+        XCTAssertFalse(lines[0].contains("Lights"))
+        w.driver.emit(.failed(.connectFailed))
+        await end(live)
+    }
+}

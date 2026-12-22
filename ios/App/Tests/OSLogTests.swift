@@ -1744,13 +1744,14 @@ final class OSLogTests: XCTestCase {
     /// §10, App 13). Whoever reviews an entry checks that no function is missing from it.
     /// LIVE-1: a live session's line for every end, both kinds, empty and with counts, OFF answered or not.
     static func liveLines() -> [String] {
-        [LiveKind.motion, .heartRate].flatMap { kind in
+        [LiveKind.motion, .heartRate, .both].flatMap { kind in
             LiveEnd.allCases.flatMap { end -> [String] in
                 var full = LiveSummary(kind: kind, end: end)
                 full.durationMs = 300_000
                 (full.rates, full.acmFrames, full.acmSamples, full.seqJumps) = ([50, 51], 7499, 14998, 12)
                 (full.beats, full.validBeats, full.beatPairs, full.jumps) = (350, 349, 347, 40)
                 full.startStatus = "00"
+                if kind == .both { (full.motionStatus, full.gone) = ("02", "motion refused, status 02") }   // GEST-6
                 // LIVE-2: the subscription's statuses, the tag buckets, the 2f28 share and the source.
                 (full.subscribeStatus, full.unsubscribeStatus) = ("00", "00")
                 full.tags = ["2f23": 1, "2f27": 2, "80": 45, "2f28": 120, "33": 3, "partial": 1]
