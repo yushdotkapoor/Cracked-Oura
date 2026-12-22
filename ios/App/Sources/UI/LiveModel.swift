@@ -6,8 +6,9 @@
 // (`motionScreen`). The background stops it; the next return to the front starts it again. An end that can clear by
 // itself is tried again after a back-off while the app is in front (`retries`); one that cannot waits for the next
 // return to the front, or "Try again" (`resume`). The Motion screen's Stop holds motion until then, its Start, or the
-// screen left; heart rate has no Stop. A sync that is due always goes first (RingLive), and live comes back at once when
-// the drain ends (`ringFreed`).
+// screen left; heart rate has no Stop. GEST-2: a Shortcut the app opened puts it in the background and mostly brings it
+// back within seconds, so motion runs on for `awayMs` then, and the next gesture needs no new connection. A sync that is
+// due always goes first (RingLive), and live comes back at once when the drain ends (`ringFreed`).
 
 import Foundation
 import RingCore
@@ -53,6 +54,8 @@ public final class LiveModel: @unchecked Sendable {
         public var running = false
         /// GEST-3: the "Run Shortcuts" switch.
         public var runShortcuts = false
+        /// GEST-2: a gesture made now can run its Shortcut: the hand has been still for a moment (GestureTrigger), no cooldown.
+        public var ready = false
     }
 
     static let traceLength = 100
@@ -83,6 +86,15 @@ public final class LiveModel: @unchecked Sendable {
     private var background = false
     /// LIVE-5: the app is in front (from `.active` until the background; `.inactive` on the way changes nothing).
     private var inFront = false
+    /// GEST-2: the scene is not active (from its first phase on): no Shortcut opens, even if the session runs on.
+    private var inactive = false
+    /// GEST-2: when the app last asked iOS to open a Shortcut, until the background or the next return uses it up.
+    private var leaving: TimeInterval?
+    /// GEST-2: the times the app went to the background or came back: a wait of `awayMs` begun before does nothing.
+    private var moves = 0
+    /// How soon after a Shortcut's open the background counts as caused by it, in s; how long motion then runs on. The
+    /// session's own background task (RingLive) keeps the app awake; iOS gives it about 30 s, and its expiry stops it.
+    static let leavingS: TimeInterval = 3, awayMs: UInt64 = 15_000
     /// LIVE-5: the Motion screen's Stop was tapped: motion does not start on its own until the next return to the front,
     /// its Start, or the screen opened again (review F4).
     private var motionHeld = false
@@ -107,13 +119,12 @@ public final class LiveModel: @unchecked Sendable {
     private var trigger = GestureTrigger()
     /// UI-FIX-1: a gesture's Shortcut sheet is open: no gesture opens a Shortcut (typing looks like taps).
     private var sheetOpen = false
-    /// When a Shortcut was last opened: none for `cooldown` after it, across sessions (the app comes back from Shortcuts
-    /// and, the Motion screen still open, the session starts again by itself: LIVE-5's return to the front).
+    /// When a gesture last opened a Shortcut: none for `cooldown` after it, across sessions.
     private var lastAction: TimeInterval?
-    /// 5 s: when the app stays in front after an open (Shortcuts missing, the open refused) a gesture done again, or
-    /// the next one of a series, does not run it again at once; once back from Shortcuts the new session's 3 s settle
-    /// (GestureTrigger) already passed most of it.
-    static let cooldown: TimeInterval = 5
+    /// 3 s: a gesture done again because Shortcuts is slow to appear, or is missing, does not run it twice. Back from a
+    /// Shortcut it costs little: the calm before, the gesture and the calm after take about 2 s of it. A Shortcut that
+    /// returns at once cannot loop: each open takes a new gesture after the calm.
+    static let cooldown: TimeInterval = 3
     private var recentBeats: [LiveBeat] = []
     /// The Motion screen's observer, replaced by the next (as before LIVE-4).
     private var changed: @Sendable () -> Void = {}
@@ -194,7 +205,7 @@ public final class LiveModel: @unchecked Sendable {
                 switch kind {
                 case .heartRate: heart = HeartRatePage(bpm: nil, pulses: heart.pulses, message: "Hold still…", running: true)
                 case .motion:
-                    (motion.running, motion.message, motion.trace) = (true, nil, [])
+                    (motion.running, motion.message, motion.trace, motion.ready) = (true, nil, [], false)
                     // No motion or stats of the last session. Teach can be tapped before Start: its name stays (no
                     // recording is made outside a session).
                     let teaching = recognizer.teaching?.name
@@ -241,7 +252,7 @@ public final class LiveModel: @unchecked Sendable {
                 (heart.running, heart.message, heart.bpm) = (false, text, nil)
                 heart.canTryAgain = blocked.contains(.heartRate)
             case .motion:
-                (motion.running, motion.message, motion.trace) = (false, text, [])
+                (motion.running, motion.message, motion.trace, motion.ready) = (false, text, [], false)
                 if recognizer.teaching != nil {
                     recognizer.cancelTeaching()
                     motion.teaching = nil
@@ -381,19 +392,34 @@ public final class LiveModel: @unchecked Sendable {
         session?.stop()
     }
 
-    /// The scene's phase (OuraRingApp). The background stops the session and starts none (foreground only); becoming
-    /// active after it (a cold start too) starts live again, clears Stop's hold and the kinds that could not clear by
-    /// themselves. `.inactive` on the way (Control Center, the app switcher) changes nothing.
+    /// The scene's phase (OuraRingApp). The background stops the session and starts none (foreground only), but for
+    /// motion as a Shortcut opens, which runs on for up to `awayMs`; becoming active after it (a cold start too) starts live
+    /// again, clears Stop's hold and the kinds that could not clear by themselves. `.inactive` on the way (Control Center, the app switcher) changes nothing.
     public func phaseChanged(active: Bool, background: Bool) {
-        let front: Bool = lock.withLock {
+        let (front, away): (Bool, Int?) = lock.withLock {
             self.background = background
+            if active, inactive { (trigger, motion.ready) = (GestureTrigger(), false) }   // the calm before starts here
+            inactive = !active
             let front = active && !inFront
+            var away: Int?
+            if background || front {
+                moves += 1
+                if background, let leaving, now() - leaving < Self.leavingS, running == .motion, !stopping,
+                   recorder == nil, recognizer.teaching == nil { away = moves }
+                leaving = nil
+            }
             if active { inFront = true }
             if background { inFront = false }
             if front { (motionHeld, blocked, failures) = (false, [], 0) }
-            return front
+            return (front, away)
         }
-        if background { halt() }
+        if let away {
+            Task { [weak self, sleep] in
+                await sleep(Self.awayMs)
+                guard let self, lock.withLock({ self.moves == away }) else { return }
+                halt()
+            }
+        } else if background { halt() }
         if front { ensure() }
     }
 
@@ -446,7 +472,7 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     /// A gesture's Shortcut sheet opened or closed. Closing starts the trigger anew: a gesture made while it was open, and
-    /// the hand's move to close it, open nothing (GestureTrigger's 3 s settle).
+    /// the hand's move to close it, open nothing (GestureTrigger's calm before).
     public func shortcutSheet(open: Bool) {
         lock.withLock {
             sheetOpen = open
@@ -459,6 +485,7 @@ public final class LiveModel: @unchecked Sendable {
     public func runShortcut(_ name: String) {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let url = GestureActions.url(running: trimmed) else { return }
+        lock.withLock { leaving = now() }
         openURL(url)
     }
 
@@ -514,6 +541,7 @@ public final class LiveModel: @unchecked Sendable {
                     if let alone = trigger.step(moving: recognizer.moving, detected: found), let url = shortcutURL(alone) {
                         action = url
                         lastAction = now()
+                        leaving = lastAction
                         recognizer.stats.actionsRun += 1
                     }
                     switch output {
@@ -537,6 +565,7 @@ public final class LiveModel: @unchecked Sendable {
                         break
                     }
                 }
+                motion.ready = trigger.ready && !coolingDown
                 if motion.trace.count > Self.traceLength { motion.trace.removeFirst(motion.trace.count - Self.traceLength) }
                 framesSinceRedraw += 1
                 if framesSinceRedraw >= 3 {   // two samples a frame at 50 Hz: ~8 redraws a second
@@ -562,7 +591,7 @@ public final class LiveModel: @unchecked Sendable {
 
     /// Under the lock.
     private func rows() -> [GestureRow] {
-        (Gestures.builtIn.map { GestureRow(name: $0, builtIn: true) }
+        (Gestures.builtIn.filter { name in !recognizer.templates.contains { $0.name == name } }.map { GestureRow(name: $0, builtIn: true) }
             + recognizer.templates.map { GestureRow(name: $0.name, builtIn: false) })
             .map { row in
                 var row = row
@@ -572,12 +601,15 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     /// Under the lock. The URL of the Shortcut `gesture` runs now: the switch on, a Shortcut given, nothing being
-    /// taught, no Shortcut sheet open, and none opened within `cooldown`.
+    /// taught, no Shortcut sheet open, the app active, and none opened within `cooldown`.
     private func shortcutURL(_ gesture: String) -> URL? {
-        guard actions.run, !sheetOpen, recognizer.teaching == nil, let shortcut = actions.shortcuts[gesture] else { return nil }
-        if let lastAction, now() - lastAction < Self.cooldown { return nil }
+        guard actions.run, !sheetOpen, !inactive, recognizer.teaching == nil, !coolingDown,
+              let shortcut = actions.shortcuts[gesture] else { return nil }
         return GestureActions.url(running: shortcut)
     }
+
+    /// Under the lock.
+    private var coolingDown: Bool { lastAction.map { now() - $0 < Self.cooldown } ?? false }
 
     /// Outside the lock, as `save`.
     private func saveActions() {

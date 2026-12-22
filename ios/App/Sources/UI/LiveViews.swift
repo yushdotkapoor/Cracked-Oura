@@ -175,10 +175,17 @@ struct MotionView: View {
                 NavigationLink("Record gestures", value: AppNavigation.RingPage.recordGestures)   // GEST-1
                 Toggle("Run Shortcuts", isOn: Binding(get: { page.runShortcuts }, set: { model.setRunShortcuts($0) }))
                     .tint(Theme.Palette.accent)
-                Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on and this screen open, do the gesture with your hand still before and after. Leave it off while trying or teaching gestures.")
+                if page.running, page.runShortcuts {
+                    Text(verbatim: page.ready ? "Ready for a gesture." : "Not ready: hold your hand still for a moment.")
+                        .font(Theme.Typeface.label).foregroundStyle(page.ready ? Theme.Palette.accent : Theme.Palette.textMuted)
+                }
+                Text(verbatim: "Wave: swing your hand from side to side, firmly, at least three times each way. Flick: from rest, one hard, sharp flick. Double tap: two firm taps on a table, about a quarter second apart. Twist: turn your wrist over and back, as if turning a key. Double clap and Double snap: two quick ones, as you normally would.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
-                Text(verbatim: "Live while this screen is open; it starts again every 2 minutes. Taught gestures stay on this phone. A snap looks like a tap, and letters drawn in the air can't be told apart.")
+                Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on and this screen open, do the gesture with your hand still before and after. Leave it off while trying or teaching gestures. Turning your hand over and back in daily movement may count as a Twist, and so may a short, gentle wave: give Twist a Shortcut that does no harm if it runs by mistake.")
+                    .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(verbatim: "Live while this screen is open; it starts again every 2 minutes. Taught gestures stay on this phone. A single clap or snap usually runs nothing, but a snap can count as a Flick or a Double clap. Letters drawn in the air can't be told apart.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
             }

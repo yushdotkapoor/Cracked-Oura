@@ -598,6 +598,50 @@ final class LiveAlwaysOnTests: XCTestCase {
         w.driver.emit(.disconnected)   // the drain ends on a lost link
     }
 
+    /// GEST-2: the app's real motion session behind a Shortcut it opened: it streams on in its background task, and the
+    /// task's expiry, or a sync falling due, ends it with OFF and the restore.
+    func testMotionBehindAShortcutEndsWithOffOnExpiryOrADueSync() async throws {
+        for ending in ["expiry", "sync"] {
+            let expiry = LiveCollected<@Sendable () -> Void>(), ended = LiveCollected<Bool>()
+            let w = try UIAppScreensTests.World(runTime: { onExpiry in
+                expiry.add(onExpiry)
+                return { ended.add(true) }
+            })
+            try w.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+            try synced(w, "RINGB")
+            let live = w.screens.live
+            live.motionScreen(open: true)
+            live.phaseChanged(active: true, background: false)
+            await waitUntil("the live session connects") { w.driver.starts.count == 1 }
+            w.driver.emit(.ready(peripheralId: BackgroundLinksTests.ringB))
+            _ = await answer(w, 1, [[0x2f, 0x10, 0x2c] + [UInt8](repeating: 7, count: 15)])
+            _ = await answer(w, 2, [[0x2f, 0x02, 0x2e, 0x00]])
+            _ = await answer(w, 3, [[0x07, 0x01, 0x00]])   // the stream's start
+            await waitUntil("it streams") {
+                w.driver.emit(.value([0x33, 0x0e, 0x32, 0x01, 0, 0, 0, 0, 0xe8, 3, 0, 0, 0, 0, 0xe8, 3]))
+                return !live.motionPage.trace.isEmpty
+            }
+            live.runShortcut("Lights")
+            live.phaseChanged(active: false, background: true)
+            await settle()
+            XCTAssertEqual(w.driver.writes.count, 3, "\(ending): nothing sent, it streams on")
+            XCTAssertTrue(live.isRunning)
+            if ending == "expiry" {
+                for body in expiry.items { body() }
+            } else {
+                let now = w.clock.nowMs()
+                try w.services.state.update { $0.rings["RINGB"]!.nextAttemptMs = now }
+                w.services.coordinator.recheckArming()
+            }
+            let off = await answer(w, 4, [[0x07, 0x01, 0x00]])
+            XCTAssertEqual(off, [0x06, 0x04, 0x00, 0x00, 0x00, 0x00], "\(ending): OFF")
+            let restore = await answer(w, 5, [[0x2f, 0x03, 0x23, 0x02, 0x00]])
+            XCTAssertEqual(restore, [0x2f, 0x03, 0x22, 0x02, 0x01], "\(ending): the restore")
+            await waitUntil("\(ending): ended") { !live.isRunning && ended.items.count == 1 }
+            if ending == "sync" { await waitUntil("the sync's connect") { w.driver.starts.filter { $0.afterMs == 0 }.count == 2 } }
+        }
+    }
+
     /// Review F1, the race: RingLive's check passed, then a timer armed a connect for now before live took the slot,
     /// and live's start cancels that connect. The sync still comes at once: live gives the ring back before it connects
     /// (`.sync`, no connect, nothing to restore), and the drain's connect is armed again.

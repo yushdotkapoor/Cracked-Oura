@@ -417,7 +417,8 @@ final class GestureRecorderTests: XCTestCase {
         await w.recorder.send()
         await w.end()
         XCTAssertTrue(w.log.lines.contains("[ble] gestures: a step was recorded, 2107 samples, 1 gaps"), "\(w.log.lines)")
-        for line in w.log.lines { XCTAssertFalse(line.lowercased().contains("snap"), line) }
+        let gestures = MotionRecognizer.Stats().line()   // names every built-in, whatever was recorded
+        for line in w.log.lines where line != "[ble] " + gestures { XCTAssertFalse(line.lowercased().contains("snap"), line) }
     }
 
     /// Send through the app's own screens and services: the request, and what each answer says and does.

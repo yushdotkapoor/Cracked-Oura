@@ -1,16 +1,17 @@
 // LIVE-1: gestures from the ring's live accelerometer (~50 Hz, x/y/z only, no gyroscope). Pure: no UIKit, no I/O.
 //
-// The stream is cut into motions: a motion starts when the movement (the sample minus a slow gravity estimate) passes
-// 0.15 g and ends after 240 ms below it (or back at the pose it started from), or is cut at 4 s with no gesture (that
-// is walking or an arm swing; so is the motion straight after the cut, up to the next 240 ms still). GEST-0: the
-// gravity estimate is a low-pass (~1 s) updated on every sample, so a hand that ends in another pose than it started
-// makes that pose the new rest and the motion ends; before, it followed only while still, and a motion ending ~9
-// degrees off never ended and was thrown away at 4 s. Each motion is then, in this order: a taught gesture when its DTW
-// distance to one of the gesture's recordings is within the gesture's threshold (the closest one wins); a double tap
-// (two spikes over 1 g, 80-450 ms apart); a wave (at least four swings over ±0.3 g on its main axis); a flick (one
-// spike over 1.5 g in a short motion). A snap is not told from a tap, and letters drawn in the air need a gyroscope.
+// The stream is cut into motions: a motion starts when a sample is 0.15 g off a slow gravity estimate and ends once the
+// hand stays put for 240 ms, in whatever pose, which becomes the new rest; or it is cut at 4 s with no gesture (that is
+// walking, typing or an arm swing; so is the motion straight after the cut, up to the next 240 ms still). Each motion is
+// then, in this order: a taught gesture when its DTW distance to one of the gesture's recordings is within the gesture's
+// threshold (the closest one wins); two knocks 160-450 ms apart (a double tap, clap or snap, by how much moves around
+// and between them); a flick (one hard knock from rest); a wave (at least three swings, over 1.1 s); a twist (over
+// and back). A knock jumps from one sample to the next, a swing takes several.
 //
-// shortcut: the built-in thresholds are from the literature, not from a Ring 5; tune them from the owner's first sessions.
+// GEST-2: the built-in thresholds come from the owner's labelled recording (ten of each gesture, a minute each of typing,
+// walking and resting; the ring on the left hand). A single clap and a single snap are not told apart reliably, so they
+// are not offered; most are refused as a flick. A twist is any big turn over and back, in daily movement too. Letters
+// drawn in the air need a gyroscope.
 
 import Foundation
 import RingCore
@@ -32,8 +33,9 @@ public struct GestureDetection: Equatable, Sendable {
 }
 
 public enum Gestures {
-    public static let wave = "Wave", flick = "Flick", doubleTap = "Double tap"
-    public static let builtIn = [wave, flick, doubleTap]
+    public static let wave = "Wave", flick = "Flick", doubleTap = "Double tap", twist = "Twist"
+    public static let doubleClap = "Double clap", doubleSnap = "Double snap"
+    public static let builtIn = [wave, flick, doubleTap, twist, doubleClap, doubleSnap]
     /// Recordings a taught gesture takes.
     public static let recordings = 3
     static let points = 32
@@ -92,33 +94,68 @@ public enum Gestures {
         return best.map { GestureDetection(name: $0.name, confidence: 1 - $0.ratio / 2) }
     }
 
-    /// A built-in gesture in one motion (in g, gravity included), or nil.
-    static func builtInGesture(_ motion: [Vec3], dynamic: [Vec3]) -> String? {
-        let magnitude = dynamic.map { ($0 * $0).sum().squareRoot() }
-        var spikes: [(at: Int, peak: Double)] = []
-        for (i, value) in magnitude.enumerated() where value > 1.0 {
-            if let last = spikes.last, i - last.at < 4 {   // the same spike (80 ms at 50 Hz)
-                if value > last.peak { spikes[spikes.count - 1] = (i, value) }
-            } else {
-                spikes.append((i, value))
-            }
-        }
-        if spikes.count == 2, (4 ... 22).contains(spikes[1].at - spikes[0].at) { return doubleTap }
-        let mean = motion.reduce(Vec3.zero, +) / Double(max(motion.count, 1))
-        let centred = motion.map { $0 - mean }
-        let spread = centred.reduce(Vec3.zero) { $0 + $1 * $1 }
+    /// A step (|sample - the one before|) over this part of the motion's peak-to-peak range is a knock, not a swing.
+    static let sharp = 0.6
+    /// g: the step of each of two knocks, and of a single one.
+    static let knockStep = 1.5, hardStep = 6.0
+    /// Samples between two knocks (160-450 ms); steps closer than that are one knock.
+    static let knockGap = 8 ... 22
+    /// The shake (g) of two knocks: over the first two claps, over the second two snaps, else two taps.
+    static let clapShake = 13.0, snapShake = 33.5
+    /// g: a step this big shortly before a hard knock is a clap's or a snap's, not a flick's, which starts from rest.
+    static let windUp = 1.05
+    /// g, peak to peak, of a wave's or a twist's swings, and the samples over which three of them are a wave. A sloppy
+    /// twist has three too, in at most 46 samples; the owner's waves took 62 or more. A shorter motion with four, or with
+    /// three as big as `fullSwing`, is a brisk wave: nothing, never a twist.
+    static let swing = 1.5, fullSwing = 2.0, waveLength = 54
+
+    /// A built-in gesture in one motion (in g, gravity included), or nil. `before`: the sample before it.
+    static func builtInGesture(_ motion: [Vec3], before: Vec3) -> String? {
+        guard !motion.isEmpty else { return nil }
+        let steps = zip([before] + motion, motion).map { (($1 - $0) * ($1 - $0)).sum().squareRoot() }
+        let mean = motion.reduce(Vec3.zero, +) / Double(motion.count)
+        let spread = motion.reduce(Vec3.zero) { $0 + ($1 - mean) * ($1 - mean) }
         let axis = spread.x >= spread.y && spread.x >= spread.z ? 0 : (spread.y >= spread.z ? 1 : 2)
-        var swings = 0, side = 0
-        for value in centred.map({ $0[axis] }) {
-            let now = value > 0.3 ? 1 : (value < -0.3 ? -1 : 0)
-            if now != 0, now != side {
-                if side != 0 { swings += 1 }
-                side = now
+        let main = ([before] + motion).map { $0[axis] }
+        guard steps.max()! > sharp * (main.max()! - main.min()!) else {
+            let count = swings(main, swing)
+            if count >= 3, motion.count > waveLength { return wave }
+            return 2 ... 3 ~= count && swings(main, fullSwing) < 3 ? twist : nil
+        }
+        var knocks: [(at: Int, step: Double)] = []
+        for (i, step) in steps.enumerated() where step > knockStep {
+            if let last = knocks.last, i - last.at < knockGap.lowerBound {
+                if step > last.step { knocks[knocks.count - 1] = (i, step) }
+            } else {
+                knocks.append((i, step))
             }
         }
-        if swings >= 4 { return wave }
-        if spikes.count == 1, spikes[0].peak > 1.5, motion.count <= 30 { return flick }
-        return nil
+        guard let first = knocks.first, let last = knocks.last else { return nil }
+        func sum(_ from: Int, _ to: Int) -> Double { from > to ? 0 : steps[max(0, from) ... min(to, steps.count - 1)].reduce(0, +) }
+        if knocks.count > 1 {
+            guard knockGap.contains(last.at - first.at) else { return nil }
+            // How much moves around the knocks and between them: a finger rests between two taps, the hands swing
+            // back between two claps, the fingers grind through two snaps.
+            let shake = (sum(first.at - 6, last.at + 6) * sum(first.at + 3, last.at - 3)).squareRoot()
+            if shake > snapShake { return doubleSnap }
+            return knocks.count > 2 ? nil : (shake > clapShake ? doubleClap : doubleTap)
+        }
+        guard first.step > hardStep else { return nil }
+        return steps[max(0, first.at - 9) ..< max(0, first.at - 2)].contains { $0 > windUp } ? nil : flick
+    }
+
+    /// How many times `values` goes at least `size` one way, then the other.
+    static func swings(_ values: [Double], _ size: Double) -> Int {
+        var low = values.first ?? 0, high = low, count = 0, rising: Bool?
+        for value in values {
+            (low, high) = (min(low, value), max(high, value))
+            if rising != true, value - low >= size {
+                (rising, high, count) = (true, value, count + 1)
+            } else if rising != false, high - value >= size {
+                (rising, low, count) = (false, value, count + 1)
+            }
+        }
+        return count
     }
 }
 
@@ -132,8 +169,10 @@ public struct MotionRecognizer: Sendable {
     private var motion: [Vec3] = []
     private var dynamic: [Vec3] = []
     private var quiet = 0
-    /// The gravity estimate when the motion began.
-    private var rest = Vec3.zero
+    /// Where the hand last moved to: within `start` of it, it is held still, in whatever pose.
+    private var held = Vec3.zero
+    /// The sample before the motion, and the last sample.
+    private var before = Vec3.zero, last = Vec3.zero
     /// A motion was capped and no full quiet run has come since: what follows is the same activity.
     private var afterCap = false
     /// Still samples in a row outside a motion: `quietSamples` of them are a full quiet run, which clears `afterCap`.
@@ -150,8 +189,8 @@ public struct MotionRecognizer: Sendable {
     public mutating func teach(_ name: String) { teaching = (name, []) }
     public mutating func cancelTeaching() { teaching = nil }
     public mutating func forget(_ name: String) { templates.removeAll { $0.name == name } }
-    /// In a motion (GestureTrigger's calm before and after).
-    var moving: Bool { !motion.isEmpty }
+    /// In a motion (GestureTrigger's calm before and after). Not while it has only stayed put, a little off the estimate.
+    var moving: Bool { motion.count > quiet }
 
     public enum Output: Equatable, Sendable {
         case detected(GestureDetection)
@@ -165,10 +204,11 @@ public struct MotionRecognizer: Sendable {
     public mutating func add(_ sample: AcmSample) -> Output? {
         let g = Vec3(Double(sample.x), Double(sample.y), Double(sample.z)) / 1000
         let gravity = self.gravity ?? g
+        if self.gravity == nil { last = g }
+        defer { last = g }
         let moving = ((g - gravity) * (g - gravity)).sum().squareRoot() > Self.start
         // A low-pass on every sample (~1 s time constant at 49 Hz), not only while still: a held new pose becomes the
-        // rest within ~3 s. (A high-pass is the same signal minus this low-pass; the estimate itself is what the end
-        // of a motion and the tap spikes need.)
+        // rest within ~3 s.
         self.gravity = gravity + (g - gravity) * 0.02
         if motion.isEmpty, !moving {
             stats.still.append(Int((g * g).sum().squareRoot() * 1000 + 0.5))
@@ -178,14 +218,13 @@ public struct MotionRecognizer: Sendable {
         }
         if motion.isEmpty {
             stats.started += 1
-            rest = gravity
+            (held, before) = (g, last)
             stillRun = 0
         }
         motion.append(g)
         dynamic.append(g - gravity)
-        // Still is near the estimate, or back at the pose it started from: a motion drags the estimate along.
-        let back = ((g - rest) * (g - rest)).sum().squareRoot() <= Self.start
-        quiet = moving && !back ? 0 : quiet + 1
+        // Still is staying put, not being near the estimate: that takes seconds to reach a new pose.
+        if ((g - held) * (g - held)).sum().squareRoot() > Self.start { (held, quiet) = (g, 0) } else { quiet += 1 }
         if quiet < Self.quietSamples {
             // Too long for one gesture: continuous activity (walking, an arm swing), no gesture. The next motion starts
             // afresh; the gravity estimate stays the low-pass, a short quiet tail is no held pose.
@@ -199,17 +238,17 @@ public struct MotionRecognizer: Sendable {
         self.gravity = motion.suffix(quiet).reduce(Vec3.zero, +) / Double(quiet)   // the pose held is the rest
         (motion, dynamic, quiet) = ([], [], 0)
         stats.ended += 1
-        stats.peaks.append(doneDynamic.map { ($0 * $0).sum().squareRoot() }.max() ?? 0)
+        if let peak = doneDynamic.map({ ($0 * $0).sum().squareRoot() }).max() { stats.peaks.append(peak) }   // none: it stayed put
         if afterCap {   // the tail of capped activity (the owner stopping walking): no gesture, no recording
             afterCap = false
             return nil
         }
-        let output = finish(done, doneDynamic)
+        let output = finish(done)
         if case .detected(let found)? = output { stats.detections[found.confidence == nil ? found.name : Stats.taught, default: 0] += 1 }
         return output
     }
 
-    private mutating func finish(_ done: [Vec3], _ doneDynamic: [Vec3]) -> Output? {
+    private mutating func finish(_ done: [Vec3]) -> Output? {
         let shaped = done.count >= Self.shortest   // a shape needs a few samples; a tap or a flick may be one
         if var t = teaching {
             guard shaped else { return nil }
@@ -225,7 +264,9 @@ public struct MotionRecognizer: Sendable {
             return .taught(template)
         }
         if shaped, let taught = Gestures.match(done, templates) { return .detected(taught) }
-        return Gestures.builtInGesture(done, dynamic: doneDynamic).map { .detected(GestureDetection(name: $0, confidence: nil)) }
+        guard let name = Gestures.builtInGesture(done, before: before),
+              !templates.contains(where: { $0.name == name }) else { return nil }   // taught before it was built in
+        return .detected(GestureDetection(name: name, confidence: nil))
     }
 }
 
@@ -247,7 +288,7 @@ extension MotionRecognizer {
         public init() {}
 
         /// "motion gestures: still median 1003 counts; motions 5 started, 4 ended, 1 capped; ended peak g p50 0.84
-        /// max 2.31; Wave 2, Flick 0, Double tap 1, taught 0; actions run 1"
+        /// max 2.31; Wave 2, Flick 0, Double tap 1, Twist 0, Double clap 0, Double snap 0, taught 0; actions run 1"
         public func line() -> String {
             func median<T: Comparable>(_ values: [T]) -> T? { values.isEmpty ? nil : values.sorted()[values.count / 2] }
             let scale = median(still).map { "\($0) counts" } ?? "none"
@@ -260,34 +301,38 @@ extension MotionRecognizer {
 }
 
 /// GEST-3: which detections may run their gesture's Shortcut: one on its own, so that a gesture inside other movement
-/// does not fire. Fed every sample of a Motion session (a new one per session); counts samples (~49 Hz), so the time is
-/// the ring's streaming time, not the time the session took to connect.
-/// - Nothing in the first `settle` samples (3 s): the gravity estimate starts at the first sample and its low-pass
-///   (τ ~1 s) needs ~3τ; and the hand is still moving from tapping Start or coming back from Shortcuts.
-/// - The motion began after `calmBefore` samples (1 s) with no motion, and no motion begins within `calmAfter` samples
-///   (0.5 s, after the 240 ms of stillness that end it). Typing gives Double taps inside bursts of taps; a double tap
-///   with a gap over ~245 ms is two Flicks, the first followed and the second preceded by the other.
+/// does not fire. Fed every sample of a Motion session (a new one per session, and per return to the front); counts
+/// samples (~49 Hz), so the time is the ring's streaming time, not the time the session took to connect.
+///
+/// The motion began after `calmBefore` samples (0.7 s) with no motion, and no motion begins within `calmAfter` samples
+/// (0.3 s, after the 240 ms of stillness that end it). Two hard knocks over ~245 ms apart with the hand still between
+/// them are two Flicks, the first followed and the second preceded by the other: neither runs up to 0.53 s apart. Less
+/// calm would let a slow double run as a Flick; more loses gestures (on the owner's recording 1 s and 0.5 s passed 3 of
+/// 10 Double taps, these 7) and stopped nothing in typing, walking or resting that these let through.
+///
+/// GEST-2: no longer 3 s of settling first. A motion's end sets the rest pose, so a new session knows it after the calm;
+/// on the owner's recording one begun 0.6 s before a gesture saw the same as one begun long before.
 ///
 /// shortcut: a short walk after a pause can still give an isolated Wave; map Wave only if that is acceptable, or
 /// raise the calm from the owner's sessions.
 struct GestureTrigger: Sendable {
-    static let settle = 147, calmBefore = 49, calmAfter = 25
-    private var samples = 0
+    static let calmBefore = 35, calmAfter = 15
     /// Samples in a row outside a motion, and how many came before the motion now running or last ended.
     private var idle = 0, idleBefore = 0
     private var pending: String?
+    /// The calm before is there: a gesture now counts (or the motion now running, if it is one).
+    var ready: Bool { (idle > 0 ? idle : idleBefore) >= Self.calmBefore }
 
     /// One sample's step: `moving` the recognizer is in a motion after it, `detected` the gesture it gave. Returns a
     /// gesture once it has stood alone for `calmAfter` samples.
     mutating func step(moving: Bool, detected: String?) -> String? {
-        samples += 1
         if moving {
             if idle > 0 { idleBefore = idle }
             (idle, pending) = (0, nil)
             return nil
         }
         idle += 1
-        if let detected { pending = samples > Self.settle && idleBefore >= Self.calmBefore ? detected : nil }
+        if let detected { pending = idleBefore >= Self.calmBefore ? detected : nil }
         guard let found = pending, idle >= Self.calmAfter else { return nil }
         pending = nil
         return found

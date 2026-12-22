@@ -36,7 +36,11 @@ struct OuraRingApp: App {
                                          DispatchQueue.main.async { MainActor.assumeIsolated { UINotificationFeedbackGenerator().notificationOccurred(.success) } }
                                      },
                                      openURL: { url in
-                                         DispatchQueue.main.async { MainActor.assumeIsolated { UIApplication.shared.open(url) } }
+                                         DispatchQueue.main.async { MainActor.assumeIsolated {
+                                             // The app may have left the front since the gesture: dropped then, never queued.
+                                             guard UIApplication.shared.applicationState == .active else { return }
+                                             UIApplication.shared.open(url)
+                                         } }
                                      })
             } else {
                 screens = nil
@@ -145,7 +149,8 @@ private struct RootView: View {
             case .background: screens.today.phaseChanged(to: .background)
             default: screens.today.phaseChanged(to: .inactive)
             }
-            // LIVE-1: live is foreground only. LIVE-5: and on whenever the app is in front.
+            // LIVE-1: live is foreground only. LIVE-5: and on whenever the app is in front. GEST-2: motion runs on for a
+            // few seconds behind a Shortcut it opened.
             screens.live.phaseChanged(active: phase == .active, background: phase == .background)
         }
         #if DEBUG
