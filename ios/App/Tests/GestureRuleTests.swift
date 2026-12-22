@@ -210,4 +210,83 @@ final class GestureRuleTests: XCTestCase {
         let saved = try JSONDecoder().decode([GestureTemplate].self, from: JSONEncoder().encode([old]))
         XCTAssertEqual(seen(nod, MotionRecognizer(templates: saved)), ["Nod"])
     }
+
+    // MARK: GEST-5: a taught gesture takes no built-in one that it was not taught as
+
+    /// A clap as taught: the hand swings in, one hard knock. No built-in gesture.
+    private static func clap(_ g: Double) -> [Vec3] {
+        var out = knocks(g, at: [12], of: 30)
+        for i in 6 ..< 9 { out[i].x += [0.8, 2, 0.8][i - 6] }
+        return out
+    }
+    private static let wave = swing(1.7, 1.5) { sin(6 * .pi * $0) }
+    private static let builtIns: [(String, [Vec3])] = [
+        (Gestures.wave, wave), (Gestures.flick, knocks(7, at: [5], of: 20)), (Gestures.twist, turns(2, 2.2)),
+        (Gestures.doubleTap, knocks(2.5, at: [5, 16], of: 40)),
+    ]
+    /// Taught as the app does: each motion, then a second still.
+    private func taught(_ motions: [[Vec3]]) -> (template: GestureTemplate?, counts: [Int]) {
+        var r = MotionRecognizer(), counts: [Int] = []
+        r.teach("Mine")
+        for g in Self.still(49) + motions.flatMap({ $0 + Self.still(49) }) {
+            switch r.add(AcmSample(x: Int16((g.x * 1000).rounded()), y: Int16((g.y * 1000).rounded()), z: Int16((g.z * 1000).rounded()))) {
+            case .recorded(let n)?: counts.append(n)
+            case .taught(let t)?: return (t, counts)
+            default: break
+            }
+        }
+        return (nil, counts)
+    }
+
+    func testATaughtGestureTakesNoBuiltIn() throws {
+        var mine = try XCTUnwrap(taught([7, 8, 6].map(Self.clap)).template)
+        XCTAssertNil(mine.like)
+        mine.threshold = 10   // any shape is close enough
+        XCTAssertEqual(seen(Self.clap(7), MotionRecognizer(templates: [mine])), ["Mine"])
+        for (name, motion) in Self.builtIns { XCTAssertEqual(seen(motion, MotionRecognizer(templates: [mine])), [name]) }
+    }
+
+    /// Taught as a built-in gesture, two of the three times at least, it takes that one and no other.
+    func testAGestureTaughtAsABuiltInTakesThatOne() throws {
+        let twist = Self.turns(2, 2.2)
+        var mine = try XCTUnwrap(taught([Self.wave, twist, Self.wave]).template)
+        XCTAssertEqual(mine.like, Gestures.wave)
+        mine.threshold = 10
+        for (name, motion) in Self.builtIns {
+            XCTAssertEqual(seen(motion, MotionRecognizer(templates: [mine])), [name == Gestures.wave ? "Mine" : name])
+        }
+        XCTAssertEqual(seen(Self.clap(7), MotionRecognizer(templates: [mine])), [], "no built-in gesture is not a Wave")
+        XCTAssertNil(try XCTUnwrap(taught([Self.wave, twist, Self.clap(2.5)]).template).like, "no two alike")
+    }
+
+    /// The shape alone is not enough: the same movement at under half the size of the smallest recording is not the gesture.
+    func testAMuchSmallerMotionIsNotTheTaughtGesture() throws {
+        func nod(_ g: Double) -> [Vec3] { Self.swing(0.8, g) { sin(2 * .pi * $0) } }
+        var mine = try XCTUnwrap(taught([1.6, 1, 1.4].map(nod)).template)
+        mine.threshold = 10
+        XCTAssertEqual([0.4, 0.6, 1.1, 1.4].map { seen(nod($0), MotionRecognizer(templates: [mine])) }, [[], ["Mine"], ["Mine"], ["Mine"]])
+    }
+
+    /// The hand's small moves between the gestures being taught, the first of them too, are no recording.
+    func testASmallMoveWhileTeachingIsNoRecording() throws {
+        let move = Self.swing(0.6, 0.3) { sin(2 * .pi * $0) }
+        let (mine, counts) = taught([move, Self.wave, move, Self.wave, Self.wave])
+        XCTAssertEqual(counts, [1, 1, 1, 2])
+        XCTAssertEqual(try XCTUnwrap(mine).like, Gestures.wave)
+    }
+
+    /// Saved before GEST-5: no size and no built-in. It loads, and matches as it did, a built-in gesture too.
+    func testAGestureSavedBeforeStillLoadsAndMatches() throws {
+        var old = try XCTUnwrap(taught([7, 8, 6].map(Self.clap)).template)
+        (old.size, old.like, old.threshold) = (nil, nil, 10)
+        let json = String(decoding: try JSONEncoder().encode([old]), as: UTF8.self)
+        XCTAssertFalse(json.contains("size") || json.contains("like"), "as an earlier version wrote it")
+        let files = LiveMemoryFiles()
+        try files.writeDurably(GestureStore.path, Array(json.utf8))
+        let loaded = GestureStore(files: files).load()
+        XCTAssertEqual(loaded, .init(templates: [old], problem: nil, canSave: true))
+        for motion in [Self.clap(7), Self.clap(2.5), Self.wave] {
+            XCTAssertEqual(seen(motion, MotionRecognizer(templates: loaded.templates)), ["Mine"])
+        }
+    }
 }
