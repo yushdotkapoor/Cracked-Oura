@@ -495,9 +495,10 @@ final class GestureShortcutTests: XCTestCase {
     }
 
     /// Any other way to the background stops motion at once: with no Shortcut opened, one opened a while ago, one already
-    /// used up by a background and a return, or while a gesture is being taught. "Run it now" counts as a Shortcut.
+    /// used up by a background and a return, or while a gesture is being taught or recorded. "Run it now" counts as a
+    /// Shortcut.
     func testAnyOtherBackgroundStopsAtOnce() async {
-        for path in ["none", "long ago", "used up", "teaching", "run it now"] {
+        for path in ["none", "long ago", "used up", "teaching", "recording", "run it now"] {
             let lives = Lives(), opened = Opened(), sleeper = TestSleeper()
             let model = LiveModel(make: { lives.make() }, store: GestureStore(files: LiveMemoryFiles()), openURL: { opened.open($0) },
                                   now: { opened.now }, sleep: { await sleeper.sleep($0) })
@@ -511,6 +512,7 @@ final class GestureShortcutTests: XCTestCase {
                 leave(model)
                 comeBack(model)
             case "teaching": model.teach("Knock")
+            case "recording": model.record { _ in }
             default: break
             }
             XCTAssertEqual(lives.last?.stops, 0, path)

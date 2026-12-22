@@ -36,7 +36,11 @@ struct OuraRingApp: App {
                                          DispatchQueue.main.async { MainActor.assumeIsolated { UINotificationFeedbackGenerator().notificationOccurred(.success) } }
                                      },
                                      openURL: { url in
-                                         DispatchQueue.main.async { MainActor.assumeIsolated { UIApplication.shared.open(url) } }
+                                         DispatchQueue.main.async { MainActor.assumeIsolated {
+                                             // The app may have left the front since the gesture: dropped then, never queued.
+                                             guard UIApplication.shared.applicationState == .active else { return }
+                                             UIApplication.shared.open(url)
+                                         } }
                                      })
             } else {
                 screens = nil
