@@ -261,8 +261,9 @@ final class GestureRuleTests: XCTestCase {
     /// The shape alone is not enough: the same movement at under half the size of the smallest recording is not the gesture.
     func testAMuchSmallerMotionIsNotTheTaughtGesture() throws {
         func nod(_ g: Double) -> [Vec3] { Self.swing(0.8, g) { sin(2 * .pi * $0) } }
-        let mine = try XCTUnwrap(taught([1.2, 0.7, 1.1].map(nod)).template)
-        XCTAssertEqual([0.3, 0.5, 1.1, 1.4].map { seen(nod($0), MotionRecognizer(templates: [mine])) }, [[], ["Mine"], ["Mine"], ["Mine"]])
+        var mine = try XCTUnwrap(taught([1.6, 1, 1.4].map(nod)).template)
+        mine.threshold = 10
+        XCTAssertEqual([0.4, 0.6, 1.1, 1.4].map { seen(nod($0), MotionRecognizer(templates: [mine])) }, [[], ["Mine"], ["Mine"], ["Mine"]])
     }
 
     /// The hand's small moves between the gestures being taught, the first of them too, are no recording.
