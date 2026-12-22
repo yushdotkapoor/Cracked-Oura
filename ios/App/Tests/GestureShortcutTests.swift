@@ -60,7 +60,7 @@ final class GestureShortcutTests: XCTestCase {
         let files = LiveMemoryFiles()
         let model = LiveModel(make: { nil }, store: GestureStore(files: files))
         XCTAssertFalse(model.motionPage.runShortcuts, "off until turned on")
-        XCTAssertEqual(model.motionPage.gestures.map(\.shortcut), [nil, nil, nil])
+        XCTAssertEqual(model.motionPage.gestures.map(\.shortcut), Gestures.builtIn.map { _ in nil })
         model.setShortcut("  Lights & Music ", for: Gestures.wave)
         model.setShortcut("Ignored", for: "No such gesture")
         model.setRunShortcuts(true)
@@ -71,7 +71,7 @@ final class GestureShortcutTests: XCTestCase {
         model.setShortcut(" ", for: Gestures.wave)
         model.setRunShortcuts(false)
         XCTAssertEqual(GestureStore(files: files).loadActions(), GestureActions())
-        XCTAssertEqual(LiveModel(make: { nil }, store: GestureStore(files: files)).motionPage.gestures.map(\.shortcut), [nil, nil, nil])
+        XCTAssertEqual(LiveModel(make: { nil }, store: GestureStore(files: files)).motionPage.gestures.map(\.shortcut), Gestures.builtIn.map { _ in nil })
         // An unreadable file is none, the switch off.
         try? files.writeDurably(GestureStore.actionsPath, Array("{not json".utf8))
         XCTAssertEqual(GestureStore(files: files).loadActions(), GestureActions())

@@ -4,13 +4,13 @@
 // hand stays put for 240 ms, in whatever pose, which becomes the new rest; or it is cut at 4 s with no gesture (that is
 // walking, typing or an arm swing; so is the motion straight after the cut, up to the next 240 ms still). Each motion is
 // then, in this order: a taught gesture when its DTW distance to one of the gesture's recordings is within the gesture's
-// threshold (the closest one wins); a double tap (two knocks, 160-450 ms apart); a flick (one hard knock); a wave (at
-// least three swings of 2 g). A knock jumps from one sample to the next, a swing takes several.
+// threshold (the closest one wins); two knocks 160-450 ms apart (a double tap, clap or snap, by how much moves around
+// and between them); a flick (one hard knock from rest); a wave (at least three swings, over 1.1 s); a twist (at least
+// two swings: over and back). A knock jumps from one sample to the next, a swing takes several.
 //
 // GEST-2: the built-in thresholds come from the owner's labelled recording (ten of each gesture, a minute each of typing,
-// walking and resting). The knock thresholds have margin both ways; the wave's has little (at 1.8 g sloppy twists pass, at
-// 2.3 g small waves are missed), so a twist is not offered. At 50 Hz a snap or a clap is the same knock as a flick, and
-// two of them the same as a double tap. Letters drawn in the air need a gyroscope.
+// walking and resting; the ring on the left hand). A single clap and a single snap are not told apart reliably, so they
+// are not offered; most are refused as a flick. Letters drawn in the air need a gyroscope.
 
 import Foundation
 import RingCore
@@ -32,8 +32,9 @@ public struct GestureDetection: Equatable, Sendable {
 }
 
 public enum Gestures {
-    public static let wave = "Wave", flick = "Flick", doubleTap = "Double tap"
-    public static let builtIn = [wave, flick, doubleTap]
+    public static let wave = "Wave", flick = "Flick", doubleTap = "Double tap", twist = "Twist"
+    public static let doubleClap = "Double clap", doubleSnap = "Double snap"
+    public static let builtIn = [wave, flick, doubleTap, twist, doubleClap, doubleSnap]
     /// Recordings a taught gesture takes.
     public static let recordings = 3
     static let points = 32
@@ -94,12 +95,16 @@ public enum Gestures {
 
     /// A step (|sample - the one before|) over this part of the motion's peak-to-peak range is a knock, not a swing.
     static let sharp = 0.6
-    /// g: the step of each of two taps, and of a flick.
-    static let tapStep = 1.5, flickStep = 6.0
-    /// Samples between two taps (160-450 ms); steps closer than that are one knock.
-    static let tapGap = 8 ... 22
-    /// g, peak to peak, of a wave's swings: more than turning the hand over gives by gravity alone.
-    static let waveSwing = 2.0
+    /// g: the step of each of two knocks, and of a single one.
+    static let knockStep = 1.5, hardStep = 6.0
+    /// Samples between two knocks (160-450 ms); steps closer than that are one knock.
+    static let knockGap = 8 ... 22
+    /// The shake (g) of two knocks: over the first two claps, over the second two snaps, else two taps.
+    static let clapShake = 13.0, snapShake = 33.5
+    /// g: a step this big shortly before a hard knock is a clap's or a snap's, not a flick's, which starts from rest.
+    static let windUp = 1.05
+    /// g, peak to peak, of a wave's or a twist's swings, and the samples from which three of them are a wave.
+    static let swing = 1.5, waveLength = 54
 
     /// A built-in gesture in one motion (in g, gravity included), or nil. `before`: the sample before it.
     static func builtInGesture(_ motion: [Vec3], before: Vec3) -> String? {
@@ -109,19 +114,30 @@ public enum Gestures {
         let spread = motion.reduce(Vec3.zero) { $0 + ($1 - mean) * ($1 - mean) }
         let axis = spread.x >= spread.y && spread.x >= spread.z ? 0 : (spread.y >= spread.z ? 1 : 2)
         let main = ([before] + motion).map { $0[axis] }
-        if steps.max()! > sharp * (main.max()! - main.min()!) {
-            var knocks: [(at: Int, step: Double)] = []
-            for (i, step) in steps.enumerated() where step > tapStep {
-                if let last = knocks.last, i - last.at < tapGap.lowerBound {
-                    if step > last.step { knocks[knocks.count - 1] = (i, step) }
-                } else {
-                    knocks.append((i, step))
-                }
-            }
-            if knocks.count == 2, tapGap.contains(knocks[1].at - knocks[0].at) { return doubleTap }
-            return knocks.count == 1 && knocks[0].step > flickStep ? flick : nil
+        guard steps.max()! > sharp * (main.max()! - main.min()!) else {
+            let count = swings(main, swing)
+            return count >= 3 && motion.count > waveLength ? wave : (count >= 2 ? twist : nil)
         }
-        return swings(main, waveSwing) >= 3 ? wave : nil
+        var knocks: [(at: Int, step: Double)] = []
+        for (i, step) in steps.enumerated() where step > knockStep {
+            if let last = knocks.last, i - last.at < knockGap.lowerBound {
+                if step > last.step { knocks[knocks.count - 1] = (i, step) }
+            } else {
+                knocks.append((i, step))
+            }
+        }
+        guard let first = knocks.first, let last = knocks.last else { return nil }
+        func sum(_ from: Int, _ to: Int) -> Double { from > to ? 0 : steps[max(0, from) ... min(to, steps.count - 1)].reduce(0, +) }
+        if knocks.count > 1 {
+            guard knockGap.contains(last.at - first.at) else { return nil }
+            // How much moves around the knocks and between them: a finger rests between two taps, the hands swing
+            // back between two claps, the fingers grind through two snaps.
+            let shake = (sum(first.at - 6, last.at + 6) * sum(first.at + 3, last.at - 3)).squareRoot()
+            if shake > snapShake { return doubleSnap }
+            return knocks.count > 2 ? nil : (shake > clapShake ? doubleClap : doubleTap)
+        }
+        guard first.step > hardStep else { return nil }
+        return steps[max(0, first.at - 9) ..< max(0, first.at - 2)].contains { $0 > windUp } ? nil : flick
     }
 
     /// How many times `values` goes at least `size` one way, then the other.
@@ -244,7 +260,9 @@ public struct MotionRecognizer: Sendable {
             return .taught(template)
         }
         if shaped, let taught = Gestures.match(done, templates) { return .detected(taught) }
-        return Gestures.builtInGesture(done, before: before).map { .detected(GestureDetection(name: $0, confidence: nil)) }
+        guard let name = Gestures.builtInGesture(done, before: before),
+              !templates.contains(where: { $0.name == name }) else { return nil }   // taught before it was built in
+        return .detected(GestureDetection(name: name, confidence: nil))
     }
 }
 
@@ -266,7 +284,7 @@ extension MotionRecognizer {
         public init() {}
 
         /// "motion gestures: still median 1003 counts; motions 5 started, 4 ended, 1 capped; ended peak g p50 0.84
-        /// max 2.31; Wave 2, Flick 0, Double tap 1, taught 0; actions run 1"
+        /// max 2.31; Wave 2, Flick 0, Double tap 1, Twist 0, Double clap 0, Double snap 0, taught 0; actions run 1"
         public func line() -> String {
             func median<T: Comparable>(_ values: [T]) -> T? { values.isEmpty ? nil : values.sorted()[values.count / 2] }
             let scale = median(still).map { "\($0) counts" } ?? "none"

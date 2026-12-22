@@ -34,6 +34,9 @@ final class GestureRuleTests: XCTestCase {
     func testAFlickIsOneHardKnock() {
         XCTAssertEqual(seen(Self.knocks(7, at: [5], of: 20)), [Gestures.flick])
         XCTAssertEqual(seen(Self.knocks(5, at: [5], of: 20)), [], "a tap on a desk or a key")
+        var clap = Self.knocks(7, at: [12], of: 30)
+        for i in 6 ..< 9 { clap[i].x += [0.8, 2, 0.8][i - 6] }   // the hand swings in first
+        XCTAssertEqual(seen(clap), [], "a clap")
     }
 
     func testADoubleTapIsTwoKnocksApart() {
@@ -44,12 +47,43 @@ final class GestureRuleTests: XCTestCase {
         XCTAssertEqual(seen(Self.knocks(1.2, at: [5, 15], of: 40)), [], "soft")
     }
 
+    /// Two knocks with the same steps, told apart by how much moves around and between them.
+    func testADoubleClapAndADoubleSnapShakeMoreThanADoubleTap() {
+        func shaken(_ g: Double, _ gap: Int) -> [Vec3] {
+            var out = Self.knocks(7, at: [8, 8 + gap], of: 40)
+            for i in 11 ..< 8 + gap - 1 { out[i].x += i % 2 == 0 ? g : -g }
+            return out
+        }
+        XCTAssertEqual(seen(shaken(0, 11)), [Gestures.doubleTap])
+        XCTAssertEqual(seen(shaken(0.6, 11)), [Gestures.doubleClap])
+        XCTAssertEqual(seen(shaken(1.2, 16)), [Gestures.doubleSnap])
+    }
+
+    /// Over and back: two swings, however sloppy its end, in a second; three over a longer time are a wave.
+    func testATwistIsOverAndBack() {
+        XCTAssertEqual(seen(Self.swing(0.8, 2.2) { sin(.pi * $0) }), [Gestures.twist])
+        XCTAssertEqual(seen(Self.swing(0.8, 1.7) { sin(3 * .pi * $0) }), [Gestures.twist], "a swing too many")
+        XCTAssertEqual(seen(Self.swing(0.8, 1.2) { sin(.pi * $0) }), [], "a quarter turn, a cup lifted and put down")
+    }
+
+    /// A gesture taught under a name that is now a built-in's: only the taught one goes by it.
+    func testATaughtGestureKeepsItsNameFromABuiltIn() throws {
+        let circle = Self.swing(1, 1) { sin(2 * .pi * $0) }
+        let taught = Gestures.template(name: Gestures.twist, recordings: [circle, circle, circle])
+        let twist = Self.swing(0.8, 2.2) { sin(.pi * $0) }
+        XCTAssertEqual(seen(twist, MotionRecognizer(templates: [taught])), [])
+        XCTAssertEqual(seen(circle, MotionRecognizer(templates: [taught])), [Gestures.twist])
+        let store = GestureStore(files: LiveMemoryFiles())
+        try store.save([taught])
+        let rows = LiveModel(make: { nil }, store: store).motionPage.gestures.filter { $0.name == Gestures.twist }
+        XCTAssertEqual(rows.map(\.builtIn), [false], "one row")
+    }
+
     func testAWaveIsThreeBigSwings() {
-        for cycles in [2.0, 3, 4] {
+        for cycles in [2.5, 3, 4] {
             XCTAssertEqual(seen(Self.swing(cycles / 1.8, 1.5) { sin(2 * .pi * cycles * $0) }), [Gestures.wave], "\(cycles) cycles")
         }
-        XCTAssertEqual(seen(Self.swing(1.6, 0.8) { sin(2 * .pi * 3 * $0) }), [], "small")
-        XCTAssertEqual(seen(Self.swing(0.8, 2.4) { sin(.pi * $0) }), [], "there and back once: a twist, a hand turned over")
+        XCTAssertEqual(seen(Self.swing(1.6, 0.6) { sin(2 * .pi * 3 * $0) }), [], "small")
         XCTAssertEqual(seen(Self.swing(0.4, 2.4) { (1 - cos(.pi * $0)) / 2 } + [Vec3](repeating: Vec3(2.4, 0, 1), count: 30)), [], "one way")
     }
 

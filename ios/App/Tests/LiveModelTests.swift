@@ -698,7 +698,7 @@ final class LiveModelTests: XCTestCase {
         let teachRun = FakeLive(events: [.motion([])], waitsForStop: true)
         let haptics = LiveCollected<Int>()
         let model = LiveModel(make: { teachRun }, store: GestureStore(files: files), onDetect: { haptics.add(1) })
-        XCTAssertEqual(model.motionPage.gestures.map(\.name), ["Wave", "Flick", "Double tap"])
+        XCTAssertEqual(model.motionPage.gestures.map(\.name), Gestures.builtIn)
         let run = Task { await model.start(.motion) }
         while !teachRun.played { await Task.yield() }
         model.teach("  Circle ")
@@ -706,7 +706,7 @@ final class LiveModelTests: XCTestCase {
         // The fake's stream: feed the model as the session would.
         teachRun.send(samples)
         XCTAssertNil(model.motionPage.teaching)
-        XCTAssertEqual(model.motionPage.gestures.map(\.name), ["Wave", "Flick", "Double tap", "Circle"])
+        XCTAssertEqual(model.motionPage.gestures.map(\.name), Gestures.builtIn + ["Circle"])
         XCTAssertEqual(GestureStore(files: files).load().templates.map(\.name), ["Circle"], "saved on the phone")
         XCTAssertEqual(model.motionPage.trace.count, LiveModel.traceLength)
         teachRun.send(liveSamples(seconds: 1.1, circle(0.65)))

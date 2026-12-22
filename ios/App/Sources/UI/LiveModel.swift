@@ -562,7 +562,7 @@ public final class LiveModel: @unchecked Sendable {
 
     /// Under the lock.
     private func rows() -> [GestureRow] {
-        (Gestures.builtIn.map { GestureRow(name: $0, builtIn: true) }
+        (Gestures.builtIn.filter { name in !recognizer.templates.contains { $0.name == name } }.map { GestureRow(name: $0, builtIn: true) }
             + recognizer.templates.map { GestureRow(name: $0.name, builtIn: false) })
             .map { row in
                 var row = row

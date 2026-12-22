@@ -163,11 +163,11 @@ final class GestureSegmentationTests: XCTestCase {
         XCTAssertEqual(logged.count, 1, "\(logged)")
         let line = String(logged.first?.dropFirst("[ble] ".count) ?? "")
         print("GEST-0 line: \(line)")
-        XCTAssertEqual(line, "motion gestures: still median 1000 counts; motions 4 started, 4 ended, 0 capped; ended peak g p50 2.50 max 2.50; Wave 1, Flick 0, Double tap 3, taught 0; actions run 0")
+        XCTAssertEqual(line, "motion gestures: still median 1000 counts; motions 4 started, 4 ended, 0 capped; ended peak g p50 2.50 max 2.50; Wave 1, Flick 0, Double tap 3, Twist 0, Double clap 0, Double snap 0, taught 0; actions run 0")
         XCTAssertEqual(LogScrubber.scrub(line), line)
         let fixed = Self.lines()
-        XCTAssertEqual(fixed.first, "motion gestures: still median none; motions 0 started, 0 ended, 0 capped; ended peak g none; Wave 0, Flick 0, Double tap 0, taught 0; actions run 0")
-        XCTAssertEqual(fixed.last, "motion gestures: still median 1003 counts; motions 1234 started, 1200 ended, 34 capped; ended peak g p50 2.50 max 12.35; Wave 120, Flick 7, Double tap 45, taught 3; actions run 2")
+        XCTAssertEqual(fixed.first, "motion gestures: still median none; motions 0 started, 0 ended, 0 capped; ended peak g none; Wave 0, Flick 0, Double tap 0, Twist 0, Double clap 0, Double snap 0, taught 0; actions run 0")
+        XCTAssertEqual(fixed.last, "motion gestures: still median 1003 counts; motions 1234 started, 1200 ended, 34 capped; ended peak g p50 2.50 max 12.35; Wave 120, Flick 7, Double tap 45, Twist 0, Double clap 0, Double snap 0, taught 3; actions run 2")
         for line in fixed { XCTAssertEqual(LogScrubber.scrub(line), line) }
     }
 
@@ -203,7 +203,7 @@ final class GestureSegmentationTests: XCTestCase {
         }
         await session(Self.turn(1) { _ in 0 } + Self.turn(0.3) { u in 40 * u })   // stopped mid-motion, 40 degrees off
         await session(Self.turn(1) { _ in 0 } + liveTaps(at: 0) + Self.turn(0.8) { u in 60 * sin(2 * .pi * u) } + Self.turn(1) { _ in 0 })
-        XCTAssertEqual(log.lines.last, "[ble] motion gestures: still median 1000 counts; motions 2 started, 2 ended, 0 capped; ended peak g p50 2.50 max 2.50; Wave 0, Flick 0, Double tap 1, taught 0; actions run 0")
+        XCTAssertEqual(log.lines.last, "[ble] motion gestures: still median 1000 counts; motions 2 started, 2 ended, 0 capped; ended peak g p50 2.50 max 2.50; Wave 0, Flick 0, Double tap 1, Twist 0, Double clap 0, Double snap 0, taught 0; actions run 0")
         // Teaching asked for before Start records in the session.
         model.teach("Circle")
         let circles = (0 ..< 3).flatMap { _ in liveSamples(seconds: 1, circle(0.6)) }
