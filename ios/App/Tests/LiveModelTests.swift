@@ -607,7 +607,12 @@ final class LiveModelTests: XCTestCase {
         let heart = Task { await model.start(.heartRate) }
         while ring.runs < 1 { await Task.yield() }
         model.stop()   // still stopping until released
-        let tapped = Task { await model.start(.motion) }
+        let begun = Counter()
+        let tapped = Task {
+            begun.add()
+            await model.start(.motion)
+        }
+        while begun.value < 1 { await Task.yield() }   // asked for before the stop, however busy the machine
         for _ in 0 ..< 1000 { await Task.yield() }
         model.stop()   // the Motion screen left
         ring.release()
