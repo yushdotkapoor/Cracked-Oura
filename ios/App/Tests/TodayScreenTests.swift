@@ -4,7 +4,7 @@
 import Foundation
 import XCTest
 @testable import OuraRing
-import RingCore
+@testable import RingCore
 
 final class TodayScreenTests: XCTestCase {
     /// The app's own screens with a server's credentials, over a scripted transport; a token on the phone.
@@ -327,6 +327,78 @@ final class TodayScreenTests: XCTestCase {
         }
     }
 
+    /// UI-FIX-2: the ring's last tenth over a real upload pass after a session, by the files the server took. What each case
+    /// sees is every change of the board from the upload's start to its end.
+    func testTheUploadFillsTheLastTenth() async throws {
+        func fills(_ files: Int, gains: Bool = false, _ answers: [(Int) -> ScriptedTransport.Answer]) async throws -> [Double] {
+            let w = try World(), services = w.app.services, board = services.progress, now = w.app.clock.nowMs()
+            try w.app.addRing("RINGB", peripheralId: BackgroundLinksTests.ringB)
+            @Sendable func seal(_ n: Int) throws {
+                let id = testBatchId(n)
+                try services.state.update(sealing: [(id: id, body: sealedBatch(id, serial: "RINGB"))]) { state in
+                    state.outbox.append(OutboxEntry(batchId: id, serial: "RINGB", file: id + ".orb", attempts: 0, nextTryMs: 0,
+                                                    fetchedAtMs: now, ownClockRecords: 0, tzAtMs: []))
+                }
+            }
+            for n in 0 ..< files { try seal(n) }
+            for (n, answer) in answers.enumerated() {
+                let answer = answer(n)
+                w.transport.then { _ in
+                    if gains, n == 0 { try? seal(files) }   // another session's file, while the first is on its way
+                    return answer
+                }
+            }
+            board.set(.connecting)
+            board.set(.done)
+            let seen = CallList()
+            board.didSet = { seen.add($0.map { String(format: "%.4f", $0.fill) } ?? "end") }
+            await services.uploadAfterSession()
+            board.didSet = nil
+            XCTAssertEqual(w.transport.requests.count, answers.count)
+            XCTAssertEqual(seen.all.last, "end")
+            let fills = seen.all.compactMap(Double.init)
+            XCTAssertEqual(fills, fills.sorted(), "the ring went back")
+            return fills
+        }
+        let ok = { (n: Int) in stored(testBatchId(n)) }, busy = { (_: Int) in errorBody(500, "busy") }
+        let refused = { (_: Int) in errorBody(400, "bad_record") }
+        let all = try await fills(4, [ok, ok, ok, ok])
+        XCTAssertEqual(all, [0.9, 0.9, 0.925, 0.95, 0.975, 1])
+        // The pass sends what waited when it began; the gained file's own pass comes after it.
+        let gained = try await fills(3, gains: true, [ok, ok, ok])
+        XCTAssertEqual(gained, [0.9, 0.9, 0.925, 0.95, 0.975])
+        let backedOff = try await fills(2, [ok, busy])
+        XCTAssertEqual(backedOff, [0.9, 0.9, 0.95, 0.95], "the file that backed off is not a file sent")
+        let rejected = try await fills(2, [refused, ok])
+        XCTAssertEqual(rejected, [0.9, 0.9, 0.9, 0.95], "nor is one the server refused")
+        let nothing = try await fills(0, [])
+        XCTAssertEqual(nothing, [0.9, 0.9], "nothing to send")
+    }
+
+    /// Two passes in one upload (one that a sealed file started, then the session's own): a file that backed off in the
+    /// first still counts, and files gained in place of it do not hide it; once it is taken the ring is full.
+    func testAFileThatBackedOffStillCountsInTheNextPass() {
+        let board = SyncProgressBoard()
+        func files(_ ids: String...) -> [OutboxEntry] {
+            ids.map { OutboxEntry(batchId: $0, serial: "RINGB", file: $0, attempts: 0, nextTryMs: 0, fetchedAtMs: 0, ownClockRecords: 0, tzAtMs: []) }
+        }
+        board.upload(waiting: files("a"), taken: "z")
+        XCTAssertNil(board.current, "a pass with no sync shows nothing")
+        board.set(.connecting)
+        board.upload(waiting: files("a"), taken: "z")
+        XCTAssertEqual(board.current?.phase, .connecting, "nor over a running session")
+        board.set(.done)
+        board.beginUpload()
+        board.upload(waiting: files("a", "b"))
+        board.upload(waiting: files("b"))              // a backed off
+        board.upload(waiting: files("b", "c"))         // one gained in its place
+        board.upload(waiting: files("c"), taken: "b")
+        board.upload(waiting: files(), taken: "c")
+        XCTAssertEqual(board.current?.fill ?? 0, 0.9 + 0.1 * 2 / 3, accuracy: 1e-9)
+        board.upload(waiting: files(), taken: "a")
+        XCTAssertEqual(board.current?.fill, 1)
+    }
+
     /// SwiftUI may cancel the task of a pulled list or a tab that goes away: neither call is cancelled with it.
     func testACancelledPullStillGetsItsAnswers() async throws {
         let w = try await World.shown()
@@ -589,7 +661,7 @@ final class TodayViewSourceTests: XCTestCase {
             for gone in ["ProgressView", "spinner", "TimelineView", "Date"] { XCTAssertFalse(body.contains(gone), "\(part): \(gone)") }
         }
         XCTAssertTrue(shared.contains("Circle().trim(from: 0, to: fill)"))
-        XCTAssertTrue(shared.contains(".frame(width: 16, height: 16) .accessibilityHidden(true)"))
+        XCTAssertTrue(shared.contains(".frame(width: 16, height: 16) .geometryGroup() // moved by the words beside it, track and arc move as one .accessibilityHidden(true)"))
         XCTAssertTrue(shared.contains(".animation(reduceMotion ? nil : .easeOut(duration: 0.5), value: fill)"))
     }
 

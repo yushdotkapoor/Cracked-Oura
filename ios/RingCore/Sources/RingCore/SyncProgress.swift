@@ -17,21 +17,22 @@ public struct SyncProgress: Equatable, Sendable {
     /// and writes it as a percentage.
     public fileprivate(set) var fill: Double
 
-    public init(phase: Phase, readFraction: Double? = nil) {
+    /// `uploadFraction`: the share of the upload's files the server took, 0...1.
+    public init(phase: Phase, readFraction: Double? = nil, uploadFraction: Double? = nil) {
         self.phase = phase
         self.readFraction = readFraction
-        fill = Self.step(phase, readFraction)
+        fill = Self.step(phase, phase == .uploading ? uploadFraction : readFraction)
     }
 
-    /// Reading, the longest phase, has the most of the ring. An upload holds at its start: the board knows no total of its
-    /// files. An ended session adds nothing, as its upload is still to come.
-    static func step(_ phase: Phase, _ readFraction: Double?) -> Double {
+    /// Reading, the longest phase, has the most of the ring. `share` is of the phase's own work, nil while unknown.
+    /// An ended session adds nothing, as its upload is still to come.
+    static func step(_ phase: Phase, _ share: Double?) -> Double {
         switch phase {
         case .connecting: return 0.05
         case .unlocking: return 0.10
         case .preparing: return 0.15
-        case .reading: return 0.15 + 0.75 * (readFraction ?? 0)
-        case .uploading: return 0.90
+        case .reading: return 0.15 + 0.75 * (share ?? 0)
+        case .uploading: return 0.90 + 0.10 * (share ?? 0)
         case .done, .failed: return 0
         }
     }
@@ -52,6 +53,8 @@ public struct SyncProgress: Equatable, Sendable {
 public final class SyncProgressBoard: @unchecked Sendable {
     private let lock = NSLock()
     private var value: SyncProgress?
+    /// The running upload's files, by batch id, and how many of them the server took. Guarded by `lock`.
+    private var files = Set<String>(), sent = 0
     /// Tests only: called with each value set, outside the lock.
     var didSet: ((SyncProgress?) -> Void)?
 
@@ -72,7 +75,26 @@ public final class SyncProgressBoard: @unchecked Sendable {
     /// The app's upload pass after a session: shown only right after a session that ran (done or failed), so never after
     /// a skipped one, and never over a session under way.
     public func beginUpload() {
-        change { if $0?.active == false { $0 = SyncProgress(phase: .uploading) } }
+        change {
+            guard $0?.active == false else { return }
+            $0 = SyncProgress(phase: .uploading)
+            (files, sent) = ([], 0)
+        }
+    }
+
+    /// While an upload is shown: `waiting` is what the uploader may send now, `taken` the file the server just took. A file
+    /// that backed off or was refused stays one of the upload's files and is never taken, so such an upload does not fill
+    /// the ring.
+    public func upload(waiting: [OutboxEntry], taken: String? = nil) {
+        change {
+            guard $0?.phase == .uploading else { return }
+            files.formUnion(waiting.map(\.batchId))
+            if let taken {
+                files.insert(taken)
+                sent += 1
+            }
+            $0 = SyncProgress(phase: .uploading, uploadFraction: files.isEmpty ? nil : Double(sent) / Double(files.count))
+        }
     }
 
     /// The pass ended: nothing to show until the next session.

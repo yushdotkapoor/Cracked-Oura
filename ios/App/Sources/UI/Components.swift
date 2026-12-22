@@ -276,6 +276,7 @@ private struct SyncMark: View {
         }
         .padding(1.25)   // the half of the line outside the circles
         .frame(width: 16, height: 16)
+        .geometryGroup()   // moved by the words beside it, track and arc move as one
         .accessibilityHidden(true)
     }
 }
