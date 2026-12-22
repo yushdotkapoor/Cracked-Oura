@@ -297,34 +297,36 @@ extension MotionRecognizer {
 }
 
 /// GEST-3: which detections may run their gesture's Shortcut: one on its own, so that a gesture inside other movement
-/// does not fire. Fed every sample of a Motion session (a new one per session); counts samples (~49 Hz), so the time is
-/// the ring's streaming time, not the time the session took to connect.
-/// - Nothing in the first `settle` samples (3 s): the gravity estimate starts at the first sample and its low-pass
-///   (τ ~1 s) needs ~3τ; and the hand is still moving from tapping Start or coming back from Shortcuts.
-/// - The motion began after `calmBefore` samples (1 s) with no motion, and no motion begins within `calmAfter` samples
-///   (0.5 s, after the 240 ms of stillness that end it). Two hard knocks over ~245 ms apart with the
-///   hand still between them are two Flicks, the first followed and the second preceded by the other.
+/// does not fire. Fed every sample of a Motion session (a new one per session, and per return to the front); counts
+/// samples (~49 Hz), so the time is the ring's streaming time, not the time the session took to connect.
+///
+/// The motion began after `calmBefore` samples (1 s) with no motion, and no motion begins within `calmAfter` samples
+/// (0.5 s, after the 240 ms of stillness that end it). Two hard knocks over ~245 ms apart with the hand still between
+/// them are two Flicks, the first followed and the second preceded by the other.
+///
+/// GEST-2: no longer 3 s of settling first. A motion's end sets the rest pose, so a new session knows it after the calm;
+/// on the owner's recording one begun 0.6 s before a gesture saw the same as one begun long before.
 ///
 /// shortcut: a short walk after a pause can still give an isolated Wave; map Wave only if that is acceptable, or
 /// raise the calm from the owner's sessions.
 struct GestureTrigger: Sendable {
-    static let settle = 147, calmBefore = 49, calmAfter = 25
-    private var samples = 0
+    static let calmBefore = 49, calmAfter = 25
     /// Samples in a row outside a motion, and how many came before the motion now running or last ended.
     private var idle = 0, idleBefore = 0
     private var pending: String?
+    /// The calm before is there: a gesture now counts (or the motion now running, if it is one).
+    var ready: Bool { (idle > 0 ? idle : idleBefore) >= Self.calmBefore }
 
     /// One sample's step: `moving` the recognizer is in a motion after it, `detected` the gesture it gave. Returns a
     /// gesture once it has stood alone for `calmAfter` samples.
     mutating func step(moving: Bool, detected: String?) -> String? {
-        samples += 1
         if moving {
             if idle > 0 { idleBefore = idle }
             (idle, pending) = (0, nil)
             return nil
         }
         idle += 1
-        if let detected { pending = samples > Self.settle && idleBefore >= Self.calmBefore ? detected : nil }
+        if let detected { pending = idleBefore >= Self.calmBefore ? detected : nil }
         guard let found = pending, idle >= Self.calmAfter else { return nil }
         pending = nil
         return found

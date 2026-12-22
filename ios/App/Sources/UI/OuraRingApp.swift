@@ -145,7 +145,8 @@ private struct RootView: View {
             case .background: screens.today.phaseChanged(to: .background)
             default: screens.today.phaseChanged(to: .inactive)
             }
-            // LIVE-1: live is foreground only. LIVE-5: and on whenever the app is in front.
+            // LIVE-1: live is foreground only. LIVE-5: and on whenever the app is in front. GEST-2: motion runs on for a
+            // few seconds behind a Shortcut it opened.
             screens.live.phaseChanged(active: phase == .active, background: phase == .background)
         }
         #if DEBUG
