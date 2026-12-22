@@ -35,8 +35,8 @@ final class GestureAnyScreenTests: XCTestCase {
                          openURL: { opened.open($0) }, now: { opened.now }, unlocked: { unlocked.on }, sleep: { await sleeper.sleep($0) }))
     }
 
-    private func model(_ ring: ScriptRing) -> LiveModel {
-        mapped(LiveModel(make: { ring.make() }, store: GestureStore(files: LiveMemoryFiles()), sleep: { _ in }))
+    private func model(_ ring: ScriptRing, sleeper: TestSleeper? = nil) -> LiveModel {
+        mapped(LiveModel(make: { ring.make() }, store: GestureStore(files: LiveMemoryFiles()), sleep: { await sleeper?.sleep($0) }))
     }
 
     private func settle() async { for _ in 0 ..< 2000 { await Task.yield() } }
@@ -199,7 +199,7 @@ final class GestureAnyScreenTests: XCTestCase {
     // MARK: One stream only
 
     /// The ring misses one of the two: motion runs at once in their place, the card says why; heart rate goes first while
-    /// its own screen is open. It lasts for this run of the app, over the background too, and "Try again" tries both.
+    /// its own screen is open. "Try again" tries both.
     func testOneStreamOnlyGivesGesturesTheRing() async {
         let ring = ScriptRing([.oneStream])
         let model = model(ring)
@@ -218,21 +218,89 @@ final class GestureAnyScreenTests: XCTestCase {
         model.heartRateScreen(open: false)
         await waitUntil("motion again") { ring.runs.count == 4 && ring.streaming }
         XCTAssertEqual(ring.runs.last, .motion)
+        model.resume(.heartRate)
+        await waitUntil("both are tried again") { ring.runs.count == 5 && ring.streaming }
+        XCTAssertEqual(ring.runs.last, .both)
+        await end(model)
+    }
+
+    /// Goes to the background and back, with no Shortcut opened, and waits for the session that runs then.
+    private func away(_ model: LiveModel, _ ring: ScriptRing) async {
         leave(model)
         await waitUntil("stopped") { !model.isRunning }
         front(model)
-        await waitUntil("motion after the background") { ring.runs.count == 5 && ring.streaming }
-        XCTAssertEqual(ring.runs.last, .motion)
+        await waitUntil("a session streams") { ring.streaming }
+    }
+
+    /// A silent or stopped stream is forgotten at the next ordinary return: both are tried again, and if one is missing
+    /// again motion alone follows with no wait.
+    func testAnOrdinaryReturnTriesBothAgain() async {
+        let ring = ScriptRing([.oneStream, nil, .oneStream]), sleeper = TestSleeper()
+        let model = model(ring, sleeper: sleeper)
+        front(model)
+        await waitUntil("motion alone") { ring.runs.count == 2 && ring.streaming }
+        await away(model, ring)
+        await waitUntil("motion alone again") { ring.runs.count == 4 && ring.streaming }
+        XCTAssertEqual(ring.runs, [.both, .motion, .both, .motion])
+        await away(model, ring)
+        XCTAssertEqual(ring.runs.last, .both)
+        XCTAssertEqual(sleeper.asked, [], "no back-off on the way")
+        await end(model)
+    }
+
+    /// What the ring refused is remembered over ordinary returns, each on its own; "Try again" clears it.
+    func testARefusalIsRemembered() async {
+        let ring = ScriptRing([.oneStream], gone: "heart rate refused, status 01")
+        let model = model(ring)
+        front(model)
+        await waitUntil("motion alone") { ring.runs.count == 2 && ring.streaming }
+        await away(model, ring)
+        XCTAssertEqual(ring.runs, [.both, .motion, .motion])
         model.resume(.heartRate)
-        await waitUntil("both are tried again") { ring.runs.count == 6 && ring.streaming }
+        await waitUntil("both") { ring.runs.count == 4 && ring.streaming }
+        await away(model, ring)
+        XCTAssertEqual(ring.runs, [.both, .motion, .motion, .both, .both], "Try again cleared it")
+        await end(model)
+
+        for (gone, dead, after) in [("motion silent", LiveEnd.refused, LiveKind.heartRate), ("motion refused, status 02", .noMotion, .motion)] {
+            let ring = ScriptRing([.oneStream, dead], gone: gone)
+            let model = self.model(ring)
+            front(model)
+            await waitUntil("heart rate") { ring.runs.count == 3 && ring.streaming }
+            await away(model, ring)
+            XCTAssertEqual(ring.runs, [.both, .motion, .heartRate, after], "\(gone), then \(dead)")
+            await end(model)
+        }
+    }
+
+    /// Back from a Shortcut within its time: the kept session goes on and so does the fallback. Back later, with that session
+    /// stopped, is an ordinary return.
+    func testAReturnFromAShortcutKeepsTheFallback() async {
+        let ring = ScriptRing([.oneStream]), sleeper = TestSleeper()
+        let model = model(ring, sleeper: sleeper)
+        front(model)
+        await waitUntil("motion alone") { ring.runs.count == 2 && ring.streaming }
+        model.runShortcut("Lights")
+        leave(model)
+        await waitUntil("the wait") { sleeper.waiting == 1 }
+        front(model)
+        sleeper.wake()
+        await settle()
+        XCTAssertEqual([ring.runs.count, ring.stops], [2, 0], "the same session")
+        XCTAssertEqual(model.heartRate.message, LiveModel.givesWay)
+        model.motionScreen(open: true)
+        model.motionScreen(open: false)
+        await settle()
+        XCTAssertEqual([ring.runs.count, ring.stops], [2, 0], "and it stays")
+        model.runShortcut("Lights")
+        leave(model)
+        await waitUntil("the wait") { sleeper.waiting == 1 }
+        sleeper.wake()
+        await waitUntil("stopped") { !model.isRunning }
+        front(model)
+        await waitUntil("both") { ring.runs.count == 3 && ring.streaming }
         XCTAssertEqual(ring.runs.last, .both)
         await end(model)
-        let next = ScriptRing()
-        let nextRun = self.model(next)
-        front(nextRun)
-        await waitUntil("the app's next run tries both") { next.streaming }
-        XCTAssertEqual(next.runs, [.both])
-        await end(nextRun)
     }
 
     /// Motion does not come alone either: heart rate runs everywhere rather than nothing. The Motion screen still tries, and
@@ -251,16 +319,15 @@ final class GestureAnyScreenTests: XCTestCase {
             model.motionScreen(open: false)
             await waitUntil("heart rate again") { ring.runs.count == 5 && ring.streaming }
             XCTAssertEqual(ring.runs.last, .heartRate)
-            leave(model)
-            await waitUntil("stopped") { !model.isRunning }
-            front(model)
-            await waitUntil("heart rate after the background") { ring.runs.count == 6 && ring.streaming }
             model.motionScreen(open: true)
-            await waitUntil("motion comes") { ring.runs.count == 7 && ring.streaming }
+            model.resume(.motion)   // Start: its last end there could not clear by itself
+            await waitUntil("motion comes") { ring.runs.count == 6 && ring.streaming }
             model.motionScreen(open: false)
             await settle()
-            XCTAssertEqual(ring.runs.count, 7, "that session goes on: gestures have the ring again")
+            XCTAssertEqual(ring.runs.count, 6, "that session goes on: gestures have the ring again")
             XCTAssertTrue(ring.streaming)
+            await away(model, ring)
+            XCTAssertEqual(ring.runs.last, .both, "\(dead): a refusal the samples disproved is forgotten")
             await end(model)
         }
     }

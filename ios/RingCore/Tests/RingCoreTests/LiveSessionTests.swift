@@ -295,6 +295,7 @@ final class LiveSessionTests: XCTestCase {
             w.ring.liveHeartRateMode = mode
             let summary = w.runLive(w.live(), .heartRate)
             XCTAssertEqual(summary.end, .refused, "\(mode)")
+            XCTAssertTrue(summary.refused)
             XCTAssertEqual(Array(w.ring.writes[2...]), [hrStart, unsubscribe, off, restore], "\(mode): no subscription; its 0 all the same")
             XCTAssertNil(w.state.syncLatch, "a live refusal never latches the sync")
         }
@@ -375,6 +376,10 @@ final class LiveSessionTests: XCTestCase {
             guard let summary = box.value else { XCTFail("\(row.gone): never ended"); continue }
             XCTAssertEqual(summary.end, .oneStream, row.gone)
             XCTAssertEqual(summary.gone, row.gone)
+            XCTAssertEqual(summary.refused, row.gone.contains("refused"), row.gone)
+            if row.gone == "heart rate silent" {
+                XCTAssertGreaterThan(summary.acmFrames, 900, "motion streams all the while: only the heart rate is waited for")
+            }
             XCTAssertTrue(row.byMs.contains(summary.durationMs), "\(row.gone): \(summary.durationMs) ms")
             XCTAssertTrue(summary.line().contains(" s, ended: one stream only; arrived: \(row.arrived), \(row.gone); "), summary.line())
             XCTAssertEqual(Array(w.ring.writes.suffix(3)), [unsubscribe, off, restore], row.gone)
@@ -820,7 +825,9 @@ final class LiveSessionTests: XCTestCase {
                 w.sim.runUntil(ms: DrainWorld.start + 10_000)
                 XCTAssertEqual(box.value?.end, .stopped, row.label)
             } else {
-                XCTAssertEqual(w.runLive(live, .motion).end, row.end, row.label)
+                let summary = w.runLive(live, .motion)
+                XCTAssertEqual(summary.end, row.end, row.label)
+                XCTAssertFalse(summary.refused, "\(row.label): it says nothing of the streams")
                 XCTAssertFalse(w.ring.writes.contains(acmStart), "\(row.label): no start")
                 XCTAssertNil(w.ringState.liveCleanup, "\(row.label): no cleanup flag without a start")
             }

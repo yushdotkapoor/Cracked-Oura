@@ -11,12 +11,13 @@ import XCTest
 final class ScriptSession: LiveStreaming, @unchecked Sendable {
     private let lock = NSLock()
     let end: LiveEnd?
+    let gone: String?
     private var ranKind: LiveKind?
     private var stopped = false
     private var waiting: CheckedContinuation<Void, Never>?
     private var stopCount = 0
 
-    init(end: LiveEnd?) { self.end = end }
+    init(end: LiveEnd?, gone: String? = nil) { (self.end, self.gone) = (end, gone) }
 
     var kind: LiveKind? { lock.withLock { ranKind } }
     var stops: Int { lock.withLock { stopCount } }
@@ -26,6 +27,7 @@ final class ScriptSession: LiveStreaming, @unchecked Sendable {
         lock.withLock { ranKind = kind }
         if let end {
             var summary = LiveSummary(kind: kind, end: end)
+            if end == .oneStream { summary.gone = gone }
             if end == .timeLimit { summary.durationMs = kind.hasMotion ? LiveSession.motionLimitMs : LiveSession.heartRateLimitMs }
             return summary
         }
@@ -60,11 +62,14 @@ final class ScriptRing: @unchecked Sendable {
     private var script: [LiveEnd?]
     private var made: [ScriptSession] = []
 
-    init(_ script: [LiveEnd?] = []) { self.script = script }
+    /// GEST-6: `gone` of the sessions that end as `.oneStream`.
+    private let gone: String
+
+    init(_ script: [LiveEnd?] = [], gone: String = "heart rate silent") { (self.script, self.gone) = (script, gone) }
 
     func make() -> LiveStreaming {
         lock.withLock {
-            let session = ScriptSession(end: script.isEmpty ? nil : script.removeFirst())
+            let session = ScriptSession(end: script.isEmpty ? nil : script.removeFirst(), gone: gone)
             made.append(session)
             return session
         }

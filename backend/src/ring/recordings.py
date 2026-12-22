@@ -26,7 +26,7 @@ from .errors import RingError
 DIR_NAME = "gesture_recordings"
 VERSION = 1
 MAX_BYTES = 1_048_576
-MAX_SAMPLES = 6_000  # of a step: a live motion session is 2 minutes of about 49 a second
+MAX_SAMPLES = 6_000  # of a step: 2 minutes of about 49 a second
 CUES = 10
 # label -> the cues of a complete step (GestureLabel in ios/App/Sources/GestureRecording.swift)
 LABELS: Dict[str, int] = {

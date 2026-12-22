@@ -181,6 +181,9 @@ public struct LiveSummary: Equatable, Sendable {
     public var motionStatus: String?
     /// GEST-6: which stream of `.both` did not come or stopped, and how: "motion silent".
     public var gone: String?
+    /// GEST-6: the ring said no to a live start, or to one of the two of `.both`: asking again gives the same answer. Not
+    /// a refusal while authenticating, which says nothing of the streams.
+    public var refused: Bool { failure == nil && (end == .refused || gone?.contains(" refused, ") == true) }
     /// The status byte of the ring's reply to the live heart rate start (`2f .. 23`), as hex.
     public var startStatus: String?
     public var offAcked: Bool?

@@ -12,8 +12,9 @@
 //
 // GEST-6: with Run Shortcuts on and a Shortcut given, gestures work on every screen: one session streams heart rate and
 // motion together (`LiveKind.both`) and goes on from screen to screen. Whether a ring sends both is not known, so the
-// first session that misses one of them settles it for this run of the app (`alone`): then motion runs everywhere, and
-// heart rate on the "Live heart rate" screen; or heart rate everywhere, if motion does not come alone either.
+// first session that misses one of them settles it for now (`alone`): then motion runs everywhere, and heart rate on the
+// "Live heart rate" screen; or heart rate everywhere, if motion does not come alone either. The next return to the front
+// tries both again, unless the ring refused (`refused`) or the session was kept behind a Shortcut.
 
 import Foundation
 import RingCore
@@ -110,9 +111,11 @@ public final class LiveModel: @unchecked Sendable {
     private var recorder: (@Sendable (MotionTap) -> Void)?
     /// GEST-6: the "Live heart rate" screen is open: heart rate goes first if the ring sends only one.
     private var heartRateOpen = false
-    /// GEST-6: nil until a session of both missed a stream; then the one that runs in its place. In memory only: a single
-    /// failure never settles it for good.
+    /// GEST-6: nil until a session of both missed a stream; then the one that runs in its place, until the next return to
+    /// the front that finds no session kept.
     private var alone: LiveKind?
+    /// GEST-6: what `alone` goes back to then: nil, or what a refusal by the ring settled for this run of the app.
+    private var refused: LiveKind?
     /// GEST-6: whether the dashboard is unlocked. Asked outside `lock`.
     private let unlocked: @Sendable () -> Bool
     /// GEST-6, under the lock: a gesture can run a Shortcut.
@@ -268,10 +271,12 @@ public final class LiveModel: @unchecked Sendable {
     private func settle(_ kind: LiveKind, _ summary: LiveSummary) -> Bool {
         if kind == .both, summary.end == .oneStream {
             alone = .motion
+            if summary.refused { refused = alone }
             return true
         }
-        guard kind == .motion, alone != nil, summary.end == .noMotion || summary.end == .refused else { return false }
+        guard kind == .motion, alone != nil, summary.end == .noMotion || summary.refused else { return false }
         alone = .heartRate
+        if summary.refused { refused = alone }
         return wanted != .motion
     }
 
@@ -374,7 +379,7 @@ public final class LiveModel: @unchecked Sendable {
             blocked = []
             failures = 0
             guard kind == .heartRate, alone == .motion, wanted == .motion else { return false }
-            alone = nil
+            (alone, refused) = (nil, nil)
             return true
         }
         if both { halt() }
@@ -475,6 +480,7 @@ public final class LiveModel: @unchecked Sendable {
             }
             if active { inFront = true }
             if background { inFront = false }
+            if front, running == nil || stopping { alone = refused }   // GEST-6: no session was kept: both are tried again
             if front { (motionHeld, blocked, failures, typing) = (false, [], 0, false) }
             return (front, away)
         }
@@ -609,7 +615,7 @@ public final class LiveModel: @unchecked Sendable {
             case .motionGap:
                 break
             case .motion(let samples):
-                if alone == .heartRate { alone = .motion }   // GEST-6: it came after all, on the Motion screen
+                if alone == .heartRate { (alone, refused) = (.motion, nil) }   // GEST-6: it came after all, on the Motion screen
                 for sample in samples {
                     motion.trace.append(Vec3(Double(sample.x), Double(sample.y), Double(sample.z)) / 1000)
                     let output = recognizer.add(sample)
