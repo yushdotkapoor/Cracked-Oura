@@ -59,23 +59,43 @@ final class GestureRuleTests: XCTestCase {
         XCTAssertEqual(seen(shaken(1.2, 16)), [Gestures.doubleSnap])
     }
 
-    /// Over and back: two swings, however sloppy its end, in a second; three over a longer time are a wave.
-    func testATwistIsOverAndBack() {
-        XCTAssertEqual(seen(Self.swing(0.8, 2.2) { sin(.pi * $0) }), [Gestures.twist])
-        XCTAssertEqual(seen(Self.swing(0.8, 1.7) { sin(3 * .pi * $0) }), [Gestures.twist], "a swing too many")
-        XCTAssertEqual(seen(Self.swing(0.8, 1.2) { sin(.pi * $0) }), [], "a quarter turn, a cup lifted and put down")
+    /// A wrist turned over and back, also with a swing too many: no wave, which lasts longer.
+    func testATwistIsNoGesture() {
+        XCTAssertEqual(seen(Self.swing(0.8, 2.2) { sin(.pi * $0) }), [])
+        XCTAssertEqual(seen(Self.swing(0.8, 1.7) { sin(3 * .pi * $0) }), [], "a swing too many")
+    }
+
+    /// Two hard knocks too far apart in one motion (the hand moves on between them): no double and no Flick.
+    func testTwoKnocksTooFarApartInOneMotionAreNothing() {
+        for g in [2.5, 7] {
+            var motion = Self.knocks(g, at: [5, 35], of: 60)
+            for i in 6 ..< 35 { motion[i].x += i % 8 < 4 ? 0.2 : -0.2 }
+            XCTAssertEqual(seen(motion), [], "\(g) g")
+        }
+    }
+
+    /// A knock is a jump from one sample to the next, whatever its shape: one spread over a few samples counts, one on the
+    /// motion's first sample that dies away slowly too; a quick wave has none.
+    func testAKnockIsAJump() {
+        func add(_ shape: [Double], at: [Int], of count: Int) -> [Vec3] {
+            var out = Self.still(count)
+            for i in at { for (k, g) in shape.enumerated() { out[i + k].z += g } }
+            return out
+        }
+        XCTAssertEqual(seen(add([2.2, 2.9, 0.7], at: [5, 16], of: 40)), [Gestures.doubleTap])
+        XCTAssertEqual(seen(add([7, 5.6, 4.3, 3, 1.7, 0.4], at: [0], of: 20)), [Gestures.flick])
+        XCTAssertEqual(seen(Self.swing(1.4, 1.5) { sin(2 * .pi * 6.5 * 1.4 * $0) }), [Gestures.wave])
     }
 
     /// A gesture taught under a name that is now a built-in's: only the taught one goes by it.
     func testATaughtGestureKeepsItsNameFromABuiltIn() throws {
         let circle = Self.swing(1, 1) { sin(2 * .pi * $0) }
-        let taught = Gestures.template(name: Gestures.twist, recordings: [circle, circle, circle])
-        let twist = Self.swing(0.8, 2.2) { sin(.pi * $0) }
-        XCTAssertEqual(seen(twist, MotionRecognizer(templates: [taught])), [])
-        XCTAssertEqual(seen(circle, MotionRecognizer(templates: [taught])), [Gestures.twist])
+        let taught = Gestures.template(name: Gestures.flick, recordings: [circle, circle, circle])
+        XCTAssertEqual(seen(Self.knocks(7, at: [5], of: 20), MotionRecognizer(templates: [taught])), [])
+        XCTAssertEqual(seen(circle, MotionRecognizer(templates: [taught])), [Gestures.flick])
         let store = GestureStore(files: LiveMemoryFiles())
         try store.save([taught])
-        let rows = LiveModel(make: { nil }, store: store).motionPage.gestures.filter { $0.name == Gestures.twist }
+        let rows = LiveModel(make: { nil }, store: store).motionPage.gestures.filter { $0.name == Gestures.flick }
         XCTAssertEqual(rows.map(\.builtIn), [false], "one row")
     }
 
@@ -85,6 +105,17 @@ final class GestureRuleTests: XCTestCase {
         }
         XCTAssertEqual(seen(Self.swing(1.6, 0.6) { sin(2 * .pi * 3 * $0) }), [], "small")
         XCTAssertEqual(seen(Self.swing(0.4, 2.4) { (1 - cos(.pi * $0)) / 2 } + [Vec3](repeating: Vec3(2.4, 0, 1), count: 30)), [], "one way")
+    }
+
+    /// A hand that drifts a little off the rest and stays put is in no motion: the calm goes on, and no peak is logged.
+    func testAHandThatStaysPutOffTheEstimateIsCalm() {
+        var r = MotionRecognizer()
+        for i in 0 ..< 120 {
+            _ = r.add(AcmSample(x: i < 60 ? 0 : 160, y: 0, z: 1000))
+            XCTAssertFalse(r.moving, "\(i)")
+        }
+        XCTAssertEqual([r.stats.started, r.stats.ended], [1, 1])
+        XCTAssertEqual(r.stats.peaks, [])
     }
 
     /// The hand ends in another pose: the motion ends 240 ms after it stops, not when the gravity estimate gets there.

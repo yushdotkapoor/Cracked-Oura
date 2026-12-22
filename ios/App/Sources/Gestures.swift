@@ -5,12 +5,13 @@
 // walking, typing or an arm swing; so is the motion straight after the cut, up to the next 240 ms still). Each motion is
 // then, in this order: a taught gesture when its DTW distance to one of the gesture's recordings is within the gesture's
 // threshold (the closest one wins); two knocks 160-450 ms apart (a double tap, clap or snap, by how much moves around
-// and between them); a flick (one hard knock from rest); a wave (at least three swings, over 1.1 s); a twist (at least
-// two swings: over and back). A knock jumps from one sample to the next, a swing takes several.
+// and between them); a flick (one hard knock from rest); a wave (at least three swings, over 1.1 s). A knock jumps from
+// one sample to the next, a swing takes several.
 //
 // GEST-2: the built-in thresholds come from the owner's labelled recording (ten of each gesture, a minute each of typing,
 // walking and resting; the ring on the left hand). A single clap and a single snap are not told apart reliably, so they
-// are not offered; most are refused as a flick. Letters drawn in the air need a gyroscope.
+// are not offered; most are refused as a flick. Nor is a twist: any movement over and back is one. Letters drawn in the
+// air need a gyroscope.
 
 import Foundation
 import RingCore
@@ -32,9 +33,9 @@ public struct GestureDetection: Equatable, Sendable {
 }
 
 public enum Gestures {
-    public static let wave = "Wave", flick = "Flick", doubleTap = "Double tap", twist = "Twist"
+    public static let wave = "Wave", flick = "Flick", doubleTap = "Double tap"
     public static let doubleClap = "Double clap", doubleSnap = "Double snap"
-    public static let builtIn = [wave, flick, doubleTap, twist, doubleClap, doubleSnap]
+    public static let builtIn = [wave, flick, doubleTap, doubleClap, doubleSnap]
     /// Recordings a taught gesture takes.
     public static let recordings = 3
     static let points = 32
@@ -103,7 +104,8 @@ public enum Gestures {
     static let clapShake = 13.0, snapShake = 33.5
     /// g: a step this big shortly before a hard knock is a clap's or a snap's, not a flick's, which starts from rest.
     static let windUp = 1.05
-    /// g, peak to peak, of a wave's or a twist's swings, and the samples from which three of them are a wave.
+    /// g, peak to peak, of a wave's swings, and the samples over which three of them are a wave. A sloppy twist has three
+    /// too, in at most 46 samples; the owner's waves took 62 or more.
     static let swing = 1.5, waveLength = 54
 
     /// A built-in gesture in one motion (in g, gravity included), or nil. `before`: the sample before it.
@@ -115,8 +117,7 @@ public enum Gestures {
         let axis = spread.x >= spread.y && spread.x >= spread.z ? 0 : (spread.y >= spread.z ? 1 : 2)
         let main = ([before] + motion).map { $0[axis] }
         guard steps.max()! > sharp * (main.max()! - main.min()!) else {
-            let count = swings(main, swing)
-            return count >= 3 && motion.count > waveLength ? wave : (count >= 2 ? twist : nil)
+            return swings(main, swing) >= 3 && motion.count > waveLength ? wave : nil
         }
         var knocks: [(at: Int, step: Double)] = []
         for (i, step) in steps.enumerated() where step > knockStep {
@@ -185,8 +186,8 @@ public struct MotionRecognizer: Sendable {
     public mutating func teach(_ name: String) { teaching = (name, []) }
     public mutating func cancelTeaching() { teaching = nil }
     public mutating func forget(_ name: String) { templates.removeAll { $0.name == name } }
-    /// In a motion (GestureTrigger's calm before and after).
-    var moving: Bool { !motion.isEmpty }
+    /// In a motion (GestureTrigger's calm before and after). Not while it has only stayed put, a little off the estimate.
+    var moving: Bool { motion.count > quiet }
 
     public enum Output: Equatable, Sendable {
         case detected(GestureDetection)
@@ -234,7 +235,7 @@ public struct MotionRecognizer: Sendable {
         self.gravity = motion.suffix(quiet).reduce(Vec3.zero, +) / Double(quiet)   // the pose held is the rest
         (motion, dynamic, quiet) = ([], [], 0)
         stats.ended += 1
-        stats.peaks.append(doneDynamic.map { ($0 * $0).sum().squareRoot() }.max() ?? 0)
+        if let peak = doneDynamic.map({ ($0 * $0).sum().squareRoot() }).max() { stats.peaks.append(peak) }   // none: it stayed put
         if afterCap {   // the tail of capped activity (the owner stopping walking): no gesture, no recording
             afterCap = false
             return nil
@@ -284,7 +285,7 @@ extension MotionRecognizer {
         public init() {}
 
         /// "motion gestures: still median 1003 counts; motions 5 started, 4 ended, 1 capped; ended peak g p50 0.84
-        /// max 2.31; Wave 2, Flick 0, Double tap 1, Twist 0, Double clap 0, Double snap 0, taught 0; actions run 1"
+        /// max 2.31; Wave 2, Flick 0, Double tap 1, Double clap 0, Double snap 0, taught 0; actions run 1"
         public func line() -> String {
             func median<T: Comparable>(_ values: [T]) -> T? { values.isEmpty ? nil : values.sorted()[values.count / 2] }
             let scale = median(still).map { "\($0) counts" } ?? "none"

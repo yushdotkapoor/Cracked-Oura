@@ -29,6 +29,11 @@ final class GestureSegmentationTests: XCTestCase {
         } + turn(hold) { _ in end }
     }
 
+    /// `seconds` of a smooth sway of ±1.2 g along x: what a wave does, but for its length.
+    private static func sway(_ seconds: Double, _ hz: Double) -> [AcmSample] {
+        (0 ..< Int(seconds * Self.hz)).map { AcmSample(x: Int16((1200 * sin(2 * .pi * hz * Double($0) / Self.hz)).rounded()), y: 0, z: 1000) }
+    }
+
     /// A slow tilt to 20 degrees over a second, then held.
     private static let tiltAndHold = turn(1) { _ in 0 } + turn(1) { u in 20 * (1 - cos(.pi * u)) / 2 } + turn(5) { _ in 20 }
 
@@ -61,7 +66,7 @@ final class GestureSegmentationTests: XCTestCase {
     /// Continuous activity runs into the 200-sample cap: no gesture, built-in or taught, however long it goes on.
     func testAMotionAtTheCapIsNoGesture() {
         var r = MotionRecognizer(templates: [Gestures.template(name: "Swing", recordings: (0 ..< 3).map { _ in
-            Self.turn(4) { u in 25 * sin(2 * .pi * 4 * u) }.map { Vec3(Double($0.x), Double($0.y), Double($0.z)) / 1000 }
+            Self.sway(4, 1).map { Vec3(Double($0.x), Double($0.y), Double($0.z)) / 1000 }
         })])
         let start = Int(Self.hz)
         let waving = Self.turn(1) { _ in 0 } + Self.turn(Double(MotionRecognizer.longest + 10) / Self.hz) { u in 40 * sin(2 * .pi * 12 * u) }
@@ -73,19 +78,19 @@ final class GestureSegmentationTests: XCTestCase {
         XCTAssertEqual(seen, [], "nothing at or before the cap")
         XCTAssertEqual(r.stats.capped, 1)
         XCTAssertEqual(r.stats.ended, 0)
-        // ±25 degrees at 1 Hz, then still: its tail after the last cap is the same activity.
-        let swinging = Self.turn(1) { _ in 0 } + Self.turn(20) { u in 25 * sin(2 * .pi * 20 * u) } + Self.turn(2) { _ in 0 }
+        // ±1.2 g at 1 Hz, then still: its tail after the last cap is the same activity, however like a wave.
+        let swinging = Self.turn(1) { _ in 0 } + Self.sway(19, 1) + Self.turn(2) { _ in 0 }
         XCTAssertEqual(detections(swinging, &r), [], "an arm swing")
         XCTAssertGreaterThan(r.stats.ended, 0, "it stopped")
     }
 
-    /// Walking: 2 Hz along x at 0.35 and 0.5 g for 20, 10 and 6 s, from every phase of a cycle, then 2 s still. No
+    /// Walking: 2 Hz along x at 0.35 and 1.2 g (swings as big as a wave's) for 20, 10 and 6 s, from every phase of a cycle, then 2 s still. No
     /// gesture: the capped motions give none, nor does the tail after the last cap that ends when the owner stops. The
     /// gravity estimate after a cap is the low-pass alone (a cap's quiet tail of 1-11 samples is no held pose). A real
     /// wave once the owner stood still is a Wave.
     func testWalkingIsNoGestureAndACapLeavesGravityTheLowPass() throws {
         for seconds in [20.0, 10, 6] {
-            for amplitude in [0.35, 0.5] {
+            for amplitude in [0.35, 1.2] {
                 for delay in 0 ..< 25 {
                     let what = "\(seconds) s at \(amplitude) g, delay \(delay)"
                     let n = Int(seconds * Self.hz)
@@ -131,13 +136,13 @@ final class GestureSegmentationTests: XCTestCase {
         XCTAssertEqual(r.stats.capped, 1)
     }
 
-    /// Walks of 0.4 g at 2 Hz that fade out over their last second, of lengths that leave no tail after the last cap
+    /// Walks of 1.2 g at 2 Hz that fade out over their last second, of lengths that leave no tail after the last cap
     /// as well as ones that do; then 2 s still and a wave: the walk gives nothing, the wave one Wave.
     func testAFadingWalkThenAWaveIsOneWave() {
         for length in stride(from: 300, through: 700, by: 7) {
             let fade = Int(Self.hz)
             let walk = (0 ..< length).map { i in
-                let amplitude = 0.4 * min(1, Double(length - i) / Double(fade))
+                let amplitude = 1.2 * min(1, Double(length - i) / Double(fade))
                 return AcmSample(x: Int16((amplitude * sin(2 * .pi * 2 * Double(i) / Self.hz) * 1000).rounded()), y: 0, z: 1000)
             }
             var r = MotionRecognizer()
@@ -163,11 +168,11 @@ final class GestureSegmentationTests: XCTestCase {
         XCTAssertEqual(logged.count, 1, "\(logged)")
         let line = String(logged.first?.dropFirst("[ble] ".count) ?? "")
         print("GEST-0 line: \(line)")
-        XCTAssertEqual(line, "motion gestures: still median 1000 counts; motions 4 started, 4 ended, 0 capped; ended peak g p50 2.50 max 2.50; Wave 1, Flick 0, Double tap 3, Twist 0, Double clap 0, Double snap 0, taught 0; actions run 0")
+        XCTAssertEqual(line, "motion gestures: still median 1000 counts; motions 4 started, 4 ended, 0 capped; ended peak g p50 2.50 max 2.50; Wave 1, Flick 0, Double tap 3, Double clap 0, Double snap 0, taught 0; actions run 0")
         XCTAssertEqual(LogScrubber.scrub(line), line)
         let fixed = Self.lines()
-        XCTAssertEqual(fixed.first, "motion gestures: still median none; motions 0 started, 0 ended, 0 capped; ended peak g none; Wave 0, Flick 0, Double tap 0, Twist 0, Double clap 0, Double snap 0, taught 0; actions run 0")
-        XCTAssertEqual(fixed.last, "motion gestures: still median 1003 counts; motions 1234 started, 1200 ended, 34 capped; ended peak g p50 2.50 max 12.35; Wave 120, Flick 7, Double tap 45, Twist 0, Double clap 0, Double snap 0, taught 3; actions run 2")
+        XCTAssertEqual(fixed.first, "motion gestures: still median none; motions 0 started, 0 ended, 0 capped; ended peak g none; Wave 0, Flick 0, Double tap 0, Double clap 0, Double snap 0, taught 0; actions run 0")
+        XCTAssertEqual(fixed.last, "motion gestures: still median 1003 counts; motions 1234 started, 1200 ended, 34 capped; ended peak g p50 2.50 max 12.35; Wave 120, Flick 7, Double tap 45, Double clap 0, Double snap 0, taught 3; actions run 2")
         for line in fixed { XCTAssertEqual(LogScrubber.scrub(line), line) }
     }
 
@@ -203,7 +208,7 @@ final class GestureSegmentationTests: XCTestCase {
         }
         await session(Self.turn(1) { _ in 0 } + Self.turn(0.3) { u in 40 * u })   // stopped mid-motion, 40 degrees off
         await session(Self.turn(1) { _ in 0 } + liveTaps(at: 0) + Self.turn(0.8) { u in 60 * sin(2 * .pi * u) } + Self.turn(1) { _ in 0 })
-        XCTAssertEqual(log.lines.last, "[ble] motion gestures: still median 1000 counts; motions 2 started, 2 ended, 0 capped; ended peak g p50 2.50 max 2.50; Wave 0, Flick 0, Double tap 1, Twist 0, Double clap 0, Double snap 0, taught 0; actions run 0")
+        XCTAssertEqual(log.lines.last, "[ble] motion gestures: still median 1000 counts; motions 2 started, 2 ended, 0 capped; ended peak g p50 2.50 max 2.50; Wave 0, Flick 0, Double tap 1, Double clap 0, Double snap 0, taught 0; actions run 0")
         // Teaching asked for before Start records in the session.
         model.teach("Circle")
         let circles = (0 ..< 3).flatMap { _ in liveSamples(seconds: 1, circle(0.6)) }

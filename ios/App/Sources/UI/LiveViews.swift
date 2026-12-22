@@ -179,7 +179,7 @@ struct MotionView: View {
                     Text(verbatim: page.ready ? "Ready for a gesture." : "Not ready: hold your hand still for a second.")
                         .font(Theme.Typeface.label).foregroundStyle(page.ready ? Theme.Palette.accent : Theme.Palette.textMuted)
                 }
-                Text(verbatim: "Wave: swing your hand from side to side, firmly, at least twice each way. Twist: turn your wrist over and back, as with a key. Flick: from rest, one hard, sharp flick. Double tap: two firm taps on a table, about a quarter second apart. Double clap and Double snap: two quick ones, as you normally would.")
+                Text(verbatim: "Wave: swing your hand from side to side, firmly, at least twice each way. Flick: from rest, one hard, sharp flick. Double tap: two firm taps on a table, about a quarter second apart. Double clap and Double snap: two quick ones, as you normally would.")
                     .font(Theme.Typeface.caption).foregroundStyle(Theme.Palette.textFaint)
                     .fixedSize(horizontal: false, vertical: true)
                 Text(verbatim: "Tap a gesture to give it a Shortcut. With Run Shortcuts on and this screen open, do the gesture with your hand still before and after. Leave it off while trying or teaching gestures.")
