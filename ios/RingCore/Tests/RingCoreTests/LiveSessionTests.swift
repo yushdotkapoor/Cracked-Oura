@@ -496,6 +496,11 @@ final class LiveSessionTests: XCTestCase {
             let times = w.ring.writeTimes.suffix(3)
             XCTAssertLessThan(times.last! - times.first!, 500, "\(length)")
         }
+        // Only a notification that holds motion is read the live way: any other goes through the frame parser, as before.
+        let reply: [UInt8] = [0x07, 0x01, 0x00], beat: [UInt8] = [0x2f, 0x08, 0x28, 0x02, 0x00, 0x02, 0x00, 0x00, 0x59, 0x13]
+        XCTAssertNil(LiveParse.withMotion(reply))
+        XCTAssertNil(LiveParse.withMotion(beat + reply))
+        XCTAssertEqual(LiveParse.withMotion(beat + [0x33, 0x0c, 0x32, 1] + [UInt8](repeating: 0, count: 12) + reply)?.map(\.tag), [0x2f, 0x33, 0x07])
     }
 
     /// A pause shorter than two looks with no beat either (a weak link), and beats that are all invalid (the hand moves),
