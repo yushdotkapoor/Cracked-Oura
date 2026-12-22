@@ -529,7 +529,13 @@ public final class DrainEngine: @unchecked Sendable {
             outcome = .error(reason: "state commit failed")
         }
 
-        if case .ok = outcome { deps.progress?.set(.done) } else { deps.progress?.set(.failed) }
+        if fromPairing {
+            deps.progress?.clear()
+        } else if case .ok = outcome {
+            deps.progress?.set(.done)
+        } else {
+            deps.progress?.set(.failed)
+        }
         // A28 §7.10: R16's session ended by a cancel of the wizard's run is no outcome of the ring's: nothing
         // of it is saved (gap-g3-1).
         if fromPairing && Task.isCancelled {

@@ -309,11 +309,11 @@ final class TodayScreenTests: XCTestCase {
             }
             board.set(.connecting)
             board.read(0.97)
-            XCTAssertEqual(w.today.stripNow().pill, "Reading 97%")
+            XCTAssertEqual(w.today.stripNow().pill, "Reading 88%")
             board.set(end)
-            XCTAssertEqual(w.today.stripNow().pill, "Reading 97%", "\(end)")
+            XCTAssertEqual(w.today.stripNow().pill, "Reading 88%", "\(end)")
             wait(4_999)
-            XCTAssertEqual(w.today.stripNow().syncing?.mark, .ring(0.97), "\(end)")
+            XCTAssertEqual(w.today.stripNow().syncing?.percent, 88, "\(end)")
             board.beginUpload()
             XCTAssertEqual(w.today.stripNow().syncing?.phase, .uploading, "\(end): the wait was not cached")
             board.endUpload()
@@ -573,17 +573,24 @@ final class TodayViewSourceTests: XCTestCase {
         }
     }
 
-    /// UI-FIX-1: a running sync is the pill's round mark, one size in every phase; nothing is filled by the clock.
-    func testTheSyncPillHasARoundMark() throws {
+    /// UI-FIX-2: a running sync is the pill's progress ring in every phase, never a spinner; nothing is filled by the clock.
+    func testTheSyncPillHasAProgressRing() throws {
         let view = try source("TodayView.swift"), shared = try source("Components.swift")
-        XCTAssertTrue(view.contains("StatusPill(text: strip.pill, tone: strip.tone, mark: strip.syncing?.mark) .frame(minHeight: 44)"))
+        XCTAssertTrue(view.contains("StatusPill(text: strip.pill, tone: strip.tone, fill: strip.syncing?.fill) .frame(minHeight: 44)"))
         XCTAssertTrue(view.contains(".accessibilityLabel(Text(verbatim: strip.text))"))
         for gone in ["ProgressView(value:", ".progressViewStyle(.linear)", "truncatingRemainder"] {
             XCTAssertFalse(view.contains(gone) || shared.contains(gone), gone)
         }
-        XCTAssertTrue(shared.contains("case .spinner: ProgressView().progressViewStyle(.circular)"))
-        XCTAssertTrue(shared.contains("Circle().trim(from: 0, to: share)"))
-        XCTAssertTrue(shared.contains("} .frame(width: 12, height: 12) .accessibilityHidden(true)"))
+        XCTAssertTrue(shared.contains("if let fill { SyncMark(fill: fill) } else"))
+        for (file, part) in [(shared, "struct StatusPill: View"), (shared, "private struct SyncMark: View"), (view, "private struct SyncPill: View")] {
+            let rest = try XCTUnwrap(file.range(of: part)).upperBound
+            let body = file[rest...].components(separatedBy: " struct ")[0]
+            XCTAssertTrue(body.contains("var body: some View"), part)
+            for gone in ["ProgressView", "spinner", "TimelineView", "Date"] { XCTAssertFalse(body.contains(gone), "\(part): \(gone)") }
+        }
+        XCTAssertTrue(shared.contains("Circle().trim(from: 0, to: fill)"))
+        XCTAssertTrue(shared.contains(".frame(width: 16, height: 16) .accessibilityHidden(true)"))
+        XCTAssertTrue(shared.contains(".animation(reduceMotion ? nil : .easeOut(duration: 0.5), value: fill)"))
     }
 
     /// The one line that draws an own score's "(own)" label and its note.

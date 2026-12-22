@@ -76,7 +76,10 @@ final class DrainProgressTests: XCTestCase {
         XCTAssertEqual(shares, shares.sorted(), "the share fell")
         XCTAssertTrue(shares.allSatisfy { $0 >= 0 && $0 <= 1 })
         XCTAssertGreaterThan(shares.last!, 0.9, "a caught-up session read nearly all: \(shares)")
-        XCTAssertEqual(board.current, SyncProgress(phase: .done, readFraction: shares.last))
+        XCTAssertEqual(board.current?.phase, .done)
+        XCTAssertEqual(board.current?.readFraction, shares.last)
+        XCTAssertEqual(seen.map(\.fill), seen.map(\.fill).sorted(), "the ring went back")
+        XCTAssertEqual(board.current?.fill, 0.15 + 0.75 * shares.last!, "its end leaves the ring where it was")
 
         // The upload after it, as the app runs it.
         board.beginUpload()
@@ -97,6 +100,19 @@ final class DrainProgressTests: XCTestCase {
         XCTAssertEqual(w.session(), .ok)
         XCTAssertTrue(seen.contains { $0.phase == .reading })
         XCTAssertTrue(seen.allSatisfy { $0.readFraction == nil })
+    }
+
+    /// Ring setup's session has no upload pass after it: it empties the board, so the next sync starts afresh.
+    func testRingSetupsSessionEndsItsSync() {
+        let board = SyncProgressBoard()
+        var seen: [SyncProgress] = []
+        board.didSet = { if let p = $0 { seen.append(p) } }
+        let w = world(board)
+        XCTAssertEqual(w.session(fromPairing: true), .ok)
+        XCTAssertGreaterThan(seen.last?.fill ?? 0, 0.5)
+        XCTAssertNil(board.current)
+        board.set(.connecting)
+        XCTAssertEqual(board.current?.fill, 0.05)
     }
 
     /// A session that fails ends the board failed; an upload may then show.

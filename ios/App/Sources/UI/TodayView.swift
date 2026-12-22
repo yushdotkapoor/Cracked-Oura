@@ -116,7 +116,7 @@ private struct SyncPill: View {
         HStack(spacing: Theme.Space.xs) {
             if strip.showsSyncNow { Button("Sync now", action: syncNow).font(.caption.weight(.semibold)).tint(Theme.Palette.accent) }
             Button { follow(strip.kind) } label: {
-                StatusPill(text: strip.pill, tone: strip.tone, mark: strip.syncing?.mark)
+                StatusPill(text: strip.pill, tone: strip.tone, fill: strip.syncing?.fill)
                     .frame(minHeight: 44).contentShape(Rectangle())
             }
             .buttonStyle(.plain)

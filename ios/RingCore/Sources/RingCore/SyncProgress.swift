@@ -9,14 +9,31 @@ public struct SyncProgress: Equatable, Sendable {
         case connecting, unlocking, preparing, reading, uploading, done, failed
     }
 
-    public var phase: Phase
+    public let phase: Phase
     /// The share of the ring's time between the session's start cursor and the ring's counter at PREP that the cursor has
     /// passed, 0...1, never lower than before in the session. Nil without a counter estimate (no clock epoch yet).
-    public var readFraction: Double?
+    public let readFraction: Double?
+    /// How far the whole sync is, 0...1: its phase's `step`, which the board never lowers within a sync. The strip draws it
+    /// and writes it as a percentage.
+    public fileprivate(set) var fill: Double
 
     public init(phase: Phase, readFraction: Double? = nil) {
         self.phase = phase
         self.readFraction = readFraction
+        fill = Self.step(phase, readFraction)
+    }
+
+    /// Reading, the longest phase, has the most of the ring. An upload holds at its start: the board knows no total of its
+    /// files. An ended session adds nothing, as its upload is still to come.
+    static func step(_ phase: Phase, _ readFraction: Double?) -> Double {
+        switch phase {
+        case .connecting: return 0.05
+        case .unlocking: return 0.10
+        case .preparing: return 0.15
+        case .reading: return 0.15 + 0.75 * (readFraction ?? 0)
+        case .uploading: return 0.90
+        case .done, .failed: return 0
+        }
     }
 
     /// The drain or its upload is under way.
@@ -30,6 +47,8 @@ public struct SyncProgress: Equatable, Sendable {
 }
 
 /// The latest progress of the app's sessions, shared by the drain engines and the app; the strip reads `current`.
+/// One sync is all that is set until the board is empty again (`endUpload`, `clear`): a session that starts before then,
+/// a reconnect or another ring's, goes on with it.
 public final class SyncProgressBoard: @unchecked Sendable {
     private let lock = NSLock()
     private var value: SyncProgress?
@@ -61,9 +80,14 @@ public final class SyncProgressBoard: @unchecked Sendable {
         change { if $0?.phase == .uploading { $0 = nil } }
     }
 
+    /// Ring setup's session ended: no upload pass follows it that would end the sync.
+    public func clear() { change { $0 = nil } }
+
     private func change(_ body: (inout SyncProgress?) -> Void) {
         let now: SyncProgress? = lock.withLock {
+            let before = value?.fill ?? 0
             body(&value)
+            if let fill = value?.fill { value?.fill = max(before, fill) }   // never back within a sync
             return value
         }
         didSet?(now)
