@@ -397,19 +397,85 @@ final class GestureAnyScreenTests: XCTestCase {
         await end(model)
     }
 
-    /// Neither stream came: both are tried again, each time later, and nothing is settled.
-    func testBothSilentTriesBothAgain() async {
+    /// Neither stream came: both are tried once more, then motion alone; the next ordinary return tries both again.
+    func testSilentTwiceTriesMotionAlone() async {
         let ring = ScriptRing([.bothSilent, .bothSilent]), sleeper = TestSleeper()
         let model = model(ring, sleeper: sleeper)
         front(model)
-        for _ in 0 ..< 2 {
+        await waitUntil("the wait") { sleeper.waiting == 1 }
+        XCTAssertEqual(LiveCardFace(model.heartRate).line, "The ring sent nothing. Live starts again by itself.")
+        sleeper.wake()
+        await waitUntil("motion alone") { ring.runs.count == 3 && ring.streaming }
+        XCTAssertEqual(ring.runs, [.both, .both, .motion])
+        XCTAssertEqual(sleeper.asked, [2_000], "motion follows at once")
+        XCTAssertEqual(model.heartRate.message, LiveModel.givesWay(nil))
+        await away(model, ring)
+        XCTAssertEqual(ring.runs.last, .both)
+        await end(model)
+    }
+
+    /// Motion does not come alone either: heart rate everywhere. If that doesn't come too, the ring is not said to lack it.
+    func testSilentTwiceAndNoMotionLeavesHeartRate() async {
+        for none in [false, true] {
+            let ring = ScriptRing([.bothSilent, .bothSilent, .noMotion] + (none ? [.noBeats] : [])), sleeper = TestSleeper()
+            let model = model(ring, sleeper: sleeper)
+            front(model)
             await waitUntil("the wait") { sleeper.waiting == 1 }
-            XCTAssertEqual(LiveCardFace(model.heartRate).line, "The ring sent nothing. Live starts again by itself.")
             sleeper.wake()
+            await waitUntil("heart rate") { ring.runs.count == 4 && (none ? !model.isRunning : ring.streaming) }
+            XCTAssertEqual(ring.runs, [.both, .both, .motion, .heartRate])
+            XCTAssertEqual(sleeper.asked, [2_000])
+            XCTAssertEqual(model.motionPage.notWorking, "Gestures don't work now. The ring sent no motion. Tap Start to try again.")
+            if none {
+                let face = LiveCardFace(model.heartRate)
+                XCTAssertEqual([face.line, face.button], ["No heart rate could be read.", "Try again"])
+            }
+            await end(model)
         }
-        await waitUntil("both") { ring.runs.count == 3 && ring.streaming }
-        XCTAssertEqual(ring.runs, [.both, .both, .both])
-        XCTAssertEqual(sleeper.asked, [2_000, 5_000])
+    }
+
+    /// "Try again" after that starts the count over too: a connect that fails then settles nothing.
+    func testTryAgainAfterSilentTwiceCountsAnew() async {
+        let ring = ScriptRing([.bothSilent, .bothSilent, .latched, .connectFailed]), sleeper = TestSleeper()
+        let model = model(ring, sleeper: sleeper)
+        front(model)
+        await waitUntil("the wait") { sleeper.waiting == 1 }
+        sleeper.wake()
+        await waitUntil("motion ended") { ring.runs.count == 3 && !model.isRunning }
+        model.resume(.heartRate)
+        await waitUntil("the wait") { sleeper.waiting == 1 }
+        sleeper.wake()
+        await waitUntil("a stream") { ring.runs.count == 5 && ring.streaming }
+        XCTAssertEqual(ring.runs, [.both, .both, .motion, .both, .both])
+        await end(model)
+    }
+
+    /// Only two in a row count: not over a session that got the streams, however it ended, nor over an ordinary return. A
+    /// connect that failed between them says nothing.
+    func testTheSilentCountStartsOver() async {
+        for (script, came, last) in [([.bothSilent, .bothSilent, .bothSilent], [1], LiveKind.both), ([.bothSilent, .linkLost, .bothSilent], [1], .both),
+                                     ([.bothSilent, .connectFailed, .bothSilent], [], .motion)] as [([LiveEnd?], Set<Int>, LiveKind)] {
+            let ring = ScriptRing(script, came: came), sleeper = TestSleeper()
+            let model = model(ring, sleeper: sleeper)
+            front(model)
+            for _ in 0 ..< (last == .both ? 3 : 2) {
+                await waitUntil("the wait") { sleeper.waiting == 1 }
+                sleeper.wake()
+            }
+            await waitUntil("a stream") { ring.runs.count == 4 && ring.streaming }
+            XCTAssertEqual(ring.runs, [.both, .both, .both, last], "\(script)")
+            await end(model)
+        }
+        let ring = ScriptRing([.bothSilent, .bothSilent]), sleeper = TestSleeper()
+        let model = model(ring, sleeper: sleeper)
+        front(model)
+        await waitUntil("the wait") { sleeper.waiting == 1 }
+        leave(model)
+        front(model)
+        await waitUntil("both waits") { sleeper.waiting == 2 }
+        sleeper.wake()
+        await waitUntil("a stream") { ring.runs.count == 3 && ring.streaming }
+        XCTAssertEqual(ring.runs, [.both, .both, .both], "a return")
         await end(model)
     }
 

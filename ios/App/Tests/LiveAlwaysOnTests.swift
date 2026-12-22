@@ -19,7 +19,11 @@ final class ScriptSession: LiveStreaming, @unchecked Sendable {
 
     private let stoppedAfterMs: UInt64
 
-    init(end: LiveEnd?, gone: String? = nil, stoppedAfterMs: UInt64 = 0) { (self.end, self.gone, self.stoppedAfterMs) = (end, gone, stoppedAfterMs) }
+    private let came: Bool
+
+    init(end: LiveEnd?, gone: String? = nil, stoppedAfterMs: UInt64 = 0, came: Bool = false) {
+        (self.end, self.gone, self.stoppedAfterMs, self.came) = (end, gone, stoppedAfterMs, came)
+    }
 
     var kind: LiveKind? { lock.withLock { ranKind } }
     var stops: Int { lock.withLock { stopCount } }
@@ -30,6 +34,7 @@ final class ScriptSession: LiveStreaming, @unchecked Sendable {
         if let end {
             var summary = LiveSummary(kind: kind, end: end)
             if end == .oneStream { summary.gone = gone }
+            if came { (summary.acmFrames, summary.beats) = (500, 20) }
             if end == .motionStopped { summary.durationMs = stoppedAfterMs }
             if end == .timeLimit { summary.durationMs = kind.hasMotion ? LiveSession.motionLimitMs : LiveSession.heartRateLimitMs }
             return summary
@@ -69,14 +74,16 @@ final class ScriptRing: @unchecked Sendable {
     private let gone: String
     /// GEST-6: how long the sessions that end as `.motionStopped` streamed.
     private let stoppedAfterMs: UInt64
+    /// GEST-6: which sessions, from 0, got both streams before their scripted end.
+    private let came: Set<Int>
 
-    init(_ script: [LiveEnd?] = [], gone: String = "heart rate silent", stoppedAfterMs: UInt64 = 20_000) {
-        (self.script, self.gone, self.stoppedAfterMs) = (script, gone, stoppedAfterMs)
+    init(_ script: [LiveEnd?] = [], gone: String = "heart rate silent", stoppedAfterMs: UInt64 = 20_000, came: Set<Int> = []) {
+        (self.script, self.gone, self.stoppedAfterMs, self.came) = (script, gone, stoppedAfterMs, came)
     }
 
     func make() -> LiveStreaming {
         lock.withLock {
-            let session = ScriptSession(end: script.isEmpty ? nil : script.removeFirst(), gone: gone, stoppedAfterMs: stoppedAfterMs)
+            let session = ScriptSession(end: script.isEmpty ? nil : script.removeFirst(), gone: gone, stoppedAfterMs: stoppedAfterMs, came: came.contains(made.count))
             made.append(session)
             return session
         }

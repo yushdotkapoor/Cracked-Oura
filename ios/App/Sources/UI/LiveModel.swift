@@ -13,8 +13,9 @@
 // GEST-6: with Run Shortcuts on and a Shortcut given, gestures work on every screen: one session streams heart rate and
 // motion together (`LiveKind.both`) and goes on from screen to screen. Whether a ring sends both is not known, so the
 // first session that gets only one of them settles it for now (`alone`): then motion runs everywhere, and heart rate on the
-// "Live heart rate" screen; or heart rate everywhere, if motion does not come alone either. The next return to the front
-// tries both again, unless the ring refused (`refused`) or the session was kept behind a Shortcut.
+// "Live heart rate" screen; or heart rate everywhere, if motion does not come alone either. Two sessions in a row that get
+// neither settle it the same way (`silent`). The next return to the front tries both again, unless the ring
+// refused (`refused`) or the session was kept behind a Shortcut.
 
 import Foundation
 import RingCore
@@ -120,6 +121,8 @@ public final class LiveModel: @unchecked Sendable {
     private var alone: Fallback?
     /// GEST-6: what `alone` goes back to then: nil, or what a refusal by the ring settled for this run of the app.
     private var refused: Fallback?
+    /// GEST-6: the sessions of both in a row that got neither stream: a ring may send nothing when asked for both.
+    private var silent = 0
     /// `why`: what the screens say about it.
     private struct Fallback { let kind: LiveKind, why: String }
     /// GEST-6: whether the dashboard is unlocked. Asked outside `lock`.
@@ -283,7 +286,9 @@ public final class LiveModel: @unchecked Sendable {
 
     /// GEST-6, under the lock, as a session ends: what it says about streaming both. True: another kind runs in its place now.
     private func settle(_ kind: LiveKind, _ summary: LiveSummary) -> Bool {
-        if kind == .both, summary.end == .oneStream {
+        if summary.acmFrames + summary.beats > 0 { silent = 0 } else if summary.end == .bothSilent { silent += 1 }
+        if kind == .both, summary.end == .oneStream || silent > 1 {
+            silent = 0
             alone = Fallback(kind: .motion, why: Self.givesWay(summary.gone))
             if summary.refused { refused = alone }
             return true
@@ -309,6 +314,8 @@ public final class LiveModel: @unchecked Sendable {
             // Nothing measured stays on the page once the session ended (the app switcher's snapshot too).
             if kind.hasHeartRate {
                 (heart.running, heart.message, heart.bpm) = (false, text(.heartRate), nil)
+                // GEST-6: a ring that sent no motion either may just be on its charger.
+                if summary.end == .noBeats, alone != nil { heart.message = "No heart rate could be read." }
                 heart.canTryAgain = blocked.contains(kind)
             }
             if kind == .motion, alone?.kind == .motion {   // GEST-6: the card says what keeps both away now
@@ -497,7 +504,7 @@ public final class LiveModel: @unchecked Sendable {
             }
             if active { inFront = true }
             if background { (inFront, typing) = (false, false) }   // not on the return: the keyboard may be up again by then
-            if front, running == nil || stopping { alone = refused }   // GEST-6: no session was kept: both are tried again
+            if front, running == nil || stopping { (alone, silent) = (refused, 0) }   // GEST-6: no session was kept: both are tried again
             if front { (motionHeld, blocked, failures) = (false, [], 0) }
             return (front, away)
         }
