@@ -8,9 +8,9 @@
 // least three swings of 2 g). A knock jumps from one sample to the next, a swing takes several.
 //
 // GEST-2: the built-in thresholds come from the owner's labelled recording (ten of each gesture, a minute each of typing,
-// walking and resting), each about midway between what it must take and what it must refuse. At 50 Hz a snap or a clap
-// is the same knock as a flick, and two of them the same as a double tap; a sloppy twist and a small wave overlap, so a
-// twist is not offered. Letters drawn in the air need a gyroscope.
+// walking and resting). The knock thresholds have margin both ways; the wave's has little (at 1.8 g sloppy twists pass, at
+// 2.3 g small waves are missed), so a twist is not offered. At 50 Hz a snap or a clap is the same knock as a flick, and
+// two of them the same as a double tap. Letters drawn in the air need a gyroscope.
 
 import Foundation
 import RingCore

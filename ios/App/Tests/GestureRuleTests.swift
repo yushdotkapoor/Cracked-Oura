@@ -92,8 +92,8 @@ final class GestureRuleTests: XCTestCase {
         }
     }
 
-    /// A gesture taught before GEST-2, as saved: its recordings ended in up to 2 s of the held pose. It still matches.
-    func testATaughtGestureSavedWithALongTailStillMatches() throws {
+    /// A gesture taught before GEST-2, as saved: its recordings ended in some of the held pose. It still matches.
+    func testATaughtGestureSavedWithAStillTailStillMatches() throws {
         let nod = Self.swing(0.8, 1) { sin(2 * .pi * $0) }
         let old = Gestures.template(name: "Nod", recordings: [4, 8, 12].map { nod + Self.still($0) })
         let saved = try JSONDecoder().decode([GestureTemplate].self, from: JSONEncoder().encode([old]))
