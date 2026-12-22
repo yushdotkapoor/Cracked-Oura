@@ -248,6 +248,27 @@ final class GestureAnyScreenTests: XCTestCase {
         await end(model)
     }
 
+    /// Back before the background's stop has ended the old session: no session is kept, so both are tried.
+    func testAQuickOrdinaryReturnTriesBothToo() async {
+        let first = FakeLive(end: .oneStream), slow = FakeLive(waitsForStop: true), last = FakeLive(waitsForStop: true)
+        let left = LiveCollected<Bool>()
+        let model = mapped(LiveModel(make: {
+            left.add(true)
+            return [first, slow, last][left.items.count - 1]
+        }, store: GestureStore(files: LiveMemoryFiles())))
+        front(model)
+        await waitUntil("motion alone") { slow.played }
+        XCTAssertEqual(slow.runs, [.motion])
+        slow.stopsSlowly = true
+        leave(model)
+        front(model)
+        slow.stopsSlowly = false
+        slow.stop()
+        await waitUntil("the next") { last.played }
+        XCTAssertEqual(last.runs, [.both])
+        await end(model)
+    }
+
     /// What the ring refused is remembered over ordinary returns, each on its own; "Try again" clears it.
     func testARefusalIsRemembered() async {
         let ring = ScriptRing([.oneStream], gone: "heart rate refused, status 01")
