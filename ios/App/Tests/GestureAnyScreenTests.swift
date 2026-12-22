@@ -149,6 +149,28 @@ final class GestureAnyScreenTests: XCTestCase {
         await end(model)
     }
 
+    /// Typing on any screen looks like taps: nothing opens while the keyboard is up, nor for a gesture begun then.
+    func testNoShortcutRunsWhileTyping() async throws {
+        let lives = Lives(), opened = Opened()
+        let model = model(lives, opened)
+        front(model)
+        await waitUntil("both run") { lives.last?.played == true }
+        lives.last?.send(Self.still(1))
+        model.keyboard(shown: true)
+        lives.last?.send(Self.doubleTap + Self.still(1) + [Self.spike])
+        model.keyboard(shown: false)
+        lives.last?.send([AcmSample](repeating: Self.rest, count: 9) + [Self.spike] + Self.still(1))
+        XCTAssertEqual(opened.urls.count, 0)
+        lives.last?.send(Self.doubleTap)
+        XCTAssertEqual(opened.urls.count, 1)
+        opened.advance(LiveModel.leavingS)
+        await end(model)
+        let app = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Sources/UI/OuraRingApp.swift")
+        let text = try String(contentsOf: app, encoding: .utf8)
+        XCTAssertTrue(text.contains("keyboardWillShowNotification)) { _ in screens.live.keyboard(shown: true) }"))
+        XCTAssertTrue(text.contains("keyboardDidHideNotification)) { _ in screens.live.keyboard(shown: false) }"))
+    }
+
     /// Off the Motion screen the phone buzzes for a Shortcut that opens, not for each movement that looks like a gesture, and
     /// the stream redraws no heart rate card.
     func testTheOtherScreensStayQuiet() async {

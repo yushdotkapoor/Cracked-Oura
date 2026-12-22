@@ -143,6 +143,9 @@ private struct RootView: View {
         .onOpenURL { url in
             if screens.open(url) { navigation.showServer() }
         }
+        // GEST-6: typing looks like taps to the ring, on every screen with a field.
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in screens.live.keyboard(shown: true) }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in screens.live.keyboard(shown: false) }
         .onChange(of: scenePhase, initial: true) { _, phase in
             switch phase {
             case .active: screens.today.phaseChanged(to: .active)

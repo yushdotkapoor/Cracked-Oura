@@ -138,6 +138,8 @@ public final class LiveModel: @unchecked Sendable {
     private var trigger = GestureTrigger()
     /// UI-FIX-1: a gesture's Shortcut sheet is open: no gesture opens a Shortcut (typing looks like taps).
     private var sheetOpen = false
+    /// GEST-6: the keyboard is up, on any screen: as `sheetOpen`.
+    private var typing = false
     /// When a gesture last opened a Shortcut: none for `cooldown` after it, across sessions.
     private var lastAction: TimeInterval?
     /// 3 s: a gesture done again because Shortcuts is slow to appear, or is missing, does not run it twice. Back from a
@@ -212,14 +214,14 @@ public final class LiveModel: @unchecked Sendable {
     /// would end it without its OFF and restore, leaving the ring streaming (LIVE-4 review, F1).
     ///
     /// A start that waited begins only if it is still wanted (LIVE-4 review, N1 and N2). Each is checked under the lock,
-    /// after the wait: the app is not in the background, and no stop (Stop, the Motion screen opened or left) came since
+    /// after the wait: the app is not in the background, the kind did not end for good meanwhile, and no stop (Stop, the Motion screen opened or left) came since
     /// the start was asked for.
     public func start(_ kind: LiveKind) async { await start(kind, asked: lock.withLock { stops }) }
 
     private func start(_ kind: LiveKind, asked: Int) async {
         while true {
             let next: Next = lock.withLock {
-                guard !Task.isCancelled, !background, stops == asked else { return .refused }
+                guard !Task.isCancelled, !background, stops == asked, !blocked.contains(kind) else { return .refused }
                 if running != nil { return stopping ? runTask.map(Next.wait) ?? .refused : .refused }
                 guard let made = make() else {
                     if kind.hasMotion { motion.message = "Pair a ring first." }
@@ -473,7 +475,7 @@ public final class LiveModel: @unchecked Sendable {
             }
             if active { inFront = true }
             if background { inFront = false }
-            if front { (motionHeld, blocked, failures) = (false, [], 0) }
+            if front { (motionHeld, blocked, failures, typing) = (false, [], 0, false) }
             return (front, away)
         }
         if let away {
@@ -542,6 +544,14 @@ public final class LiveModel: @unchecked Sendable {
         lock.withLock {
             sheetOpen = open
             if !open { trigger = GestureTrigger() }
+        }
+    }
+
+    /// GEST-6: the keyboard came up or went, on any screen (OuraRingApp): as the sheet, typing looks like taps.
+    public func keyboard(shown: Bool) {
+        lock.withLock {
+            typing = shown
+            if !shown { trigger = GestureTrigger() }
         }
     }
 
@@ -671,10 +681,10 @@ public final class LiveModel: @unchecked Sendable {
     }
 
     /// Under the lock. The URL of the Shortcut `gesture` runs now: the switch on, a Shortcut given, nothing being
-    /// taught, no Shortcut sheet open, the app active, and none opened within `cooldown`. GEST-6: outside the Motion screen
+    /// taught, no Shortcut sheet nor keyboard open, the app active, and none opened within `cooldown`. GEST-6: outside the Motion screen
     /// the dashboard must be unlocked too: a locked app has not checked who holds the phone, and codes are typed then.
     private func shortcutURL(_ gesture: String, unlocked: Bool) -> URL? {
-        guard actions.run, unlocked || motionOpen, !sheetOpen, !inactive, recognizer.teaching == nil, !coolingDown,
+        guard actions.run, unlocked || motionOpen, !sheetOpen, !typing, !inactive, recognizer.teaching == nil, !coolingDown,
               let shortcut = actions.shortcuts[gesture] else { return nil }
         return GestureActions.url(running: shortcut)
     }
