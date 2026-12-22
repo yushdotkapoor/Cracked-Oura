@@ -484,6 +484,20 @@ final class LiveSessionTests: XCTestCase {
         }
     }
 
+    /// A stop's reply behind an accelerometer frame in one notification is read, whatever that frame's length byte says:
+    /// no wait for a reply that came, and no "no reply" in the line.
+    func testAStopsReplyBehindMotionIsRead() {
+        for length: UInt8 in [0x0e, 0x0c] {
+            let w = DrainWorld()
+            (w.ring.acmLengthByte, w.ring.stopRepliesBehindMotion) = (length, true)
+            let summary = w.runLive(w.live(), .both, limitMs: 10_000)
+            XCTAssertTrue(summary.line().hasSuffix("; off acked, restore status 00, unsubscribe status 00"), "\(length): \(summary.line())")
+            XCTAssertEqual(Array(w.ring.writes.suffix(3)), [unsubscribe, off, restore])
+            let times = w.ring.writeTimes.suffix(3)
+            XCTAssertLessThan(times.last! - times.first!, 500, "\(length)")
+        }
+    }
+
     /// A pause shorter than two looks with no beat either (a weak link), and beats that are all invalid (the hand moves),
     /// are not a missing stream.
     func testAShortPauseOrInvalidBeatsKeepBoth() {

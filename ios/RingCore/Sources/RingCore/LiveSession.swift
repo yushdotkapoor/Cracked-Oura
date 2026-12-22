@@ -113,6 +113,13 @@ public enum LiveParse {
     /// 10 bytes (one sample) for 0x08 or less, as that byte may say less than is there (0x0c for 14 bytes), else 16; one cut
     /// short after its first sample is still given, for that sample. Not `FrameParser`, which drops the whole notification
     /// for a cut-short last frame.
+    /// GEST-6: how a stop's replies are read (`CommandSender.request`): a reply may share its notification with accelerometer
+    /// frames, which `FrameParser` sizes by their length byte. Nil without one: read as every other reply.
+    static let withMotion: @Sendable ([UInt8]) -> [Frame]? = { bytes in
+        let read = frames(bytes).frames
+        return read.contains { $0.tag == 0x33 } ? read : nil
+    }
+
     static func frames(_ n: [UInt8]) -> (frames: [Frame], partial: Bool) {
         var frames: [Frame] = []
         var i = 0
@@ -631,7 +638,7 @@ public final class LiveSession: @unchecked Sendable {
         // LIVE-2: the subscription back to 0 first, also in a cleanup, and in a motion session that kept a heart rate flag.
         if s.kind.hasHeartRate || s.heartRatePending {
             do {
-                let reply = try await sender.request(.liveHeartRateUnsubscribe, context: context, timeoutMs: Self.replyMs) {
+                let reply = try await sender.request(.liveHeartRateUnsubscribe, context: context, timeoutMs: Self.replyMs, split: LiveParse.withMotion) {
                     $0.tag == 0x2f && $0.payload.count > 1 && $0.payload[0] == 0x27 && $0.payload[1] == 0x02
                 }
                 s.unsubscribeStatus = reply.payload.count > 2 ? DrainEngine.hexByte(reply.payload[2]) : "none"
@@ -644,7 +651,7 @@ public final class LiveSession: @unchecked Sendable {
             }
         }
         do {
-            _ = try await sender.request(.liveOff, context: context, timeoutMs: Self.replyMs) { $0.tag == 0x07 }
+            _ = try await sender.request(.liveOff, context: context, timeoutMs: Self.replyMs, split: LiveParse.withMotion) { $0.tag == 0x07 }
             (s.offAcked, s.offWritten) = (true, true)
         } catch LinkError.timeout {
             (s.offAcked, s.offWritten) = (false, true)   // written; no reply
