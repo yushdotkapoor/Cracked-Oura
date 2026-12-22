@@ -173,6 +173,7 @@ final class LiveRing5ParseTests: XCTestCase {
             ("motion, beat", acm(0x0e, 2) + beat, [2, 0], false),
             ("beat, motion", beat + acm(0x0e, 2), [0, 2], false),
             ("one sample, beat", acm(0x08, 1) + beat, [1, 0], false),
+            ("one sample whose length byte says less", acm(0x06, 1) + beat, [1, 0], false),
             ("open_oura's length byte", acm(0x0c, 2) + beat + acm(0x0c, 2), [2, 0, 2], false),
             ("two motion frames", acm(0x0e, 2) + acm(0x0e, 2), [2, 2], false),
             ("one sample twice", acm(0x08, 1) + acm(0x08, 1), [1, 1], false),

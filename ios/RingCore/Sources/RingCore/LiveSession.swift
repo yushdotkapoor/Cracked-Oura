@@ -110,14 +110,15 @@ public enum LiveParse {
 
     /// LIVE-2: the whole frames of a notification, in order (a Ring 5 packs several into one), and whether bytes were
     /// left that make no whole frame. GEST-6: an accelerometer frame's size is not what its length byte says (`acm`): it is
-    /// 10 bytes for 0x08 (one sample), else 16; one cut short after its first sample is still given, for that sample. Not `FrameParser`, which
-    /// drops the whole notification for a cut-short last frame.
+    /// 10 bytes (one sample) for 0x08 or less, as that byte may say less than is there (0x0c for 14 bytes), else 16; one cut
+    /// short after its first sample is still given, for that sample. Not `FrameParser`, which drops the whole notification
+    /// for a cut-short last frame.
     static func frames(_ n: [UInt8]) -> (frames: [Frame], partial: Bool) {
         var frames: [Frame] = []
         var i = 0
         while i + 2 <= n.count {
             let motion = n[i] == 0x33
-            let size = motion ? (n[i + 1] == 0x08 ? 10 : 16) : 2 + Int(n[i + 1])
+            let size = motion ? (n[i + 1] <= 0x08 ? 10 : 16) : 2 + Int(n[i + 1])
             let end = min(i + size, n.count)
             guard end == i + size || motion && end - i >= 10 else { break }
             frames.append(Frame(tag: n[i], payload: Array(n[(i + 2) ..< end])))
