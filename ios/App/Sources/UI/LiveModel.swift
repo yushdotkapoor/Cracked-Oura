@@ -123,6 +123,8 @@ public final class LiveModel: @unchecked Sendable {
     private var refused: Fallback?
     /// GEST-6: the sessions of both in a row that got neither stream: a ring may send nothing when asked for both.
     private var silent = 0
+    /// LIVE-5: the number of the retry planned last; it waits while that is still `retryNumber`.
+    private var planned: Int?
     /// `why`: what the screens say about it.
     private struct Fallback { let kind: LiveKind, why: String }
     /// GEST-6: whether the dashboard is unlocked. Asked outside `lock`.
@@ -216,16 +218,34 @@ public final class LiveModel: @unchecked Sendable {
 
     public var heartRate: HeartRatePage {
         lock.withLock {
-            guard gesturesRun, let alone, alone.kind == .motion, running == .motion else { return heart }
-            return HeartRatePage(pulses: heart.pulses, message: alone.why, canTryAgain: true, givesWay: true)
+            if gesturesRun, let alone, alone.kind == .motion, running == .motion {
+                return HeartRatePage(pulses: heart.pulses, message: alone.why, canTryAgain: true, givesWay: true)
+            }
+            var page = heart
+            page.message = kept(page.message)
+            // GEST-6: what is wanted now need not be what ended last: if it cannot start by itself, the card has the button.
+            if running == nil, blocked.contains(wanted) { page.canTryAgain = true }
+            return page
         }
     }
     public var motionPage: MotionPage {
         lock.withLock {
             var page = motion
-            if gesturesRun, let alone, alone.kind == .heartRate { page.notWorking = alone.why }
+            page.message = kept(page.message)
+            if gesturesRun, let alone, alone.kind == .heartRate {   // Start shows only while no session runs
+                page.notWorking = alone.why + (motion.running ? "" : " Tap Start to try again.")
+            }
             return page
         }
+    }
+    /// LIVE-5: a retry waits for its back-off now.
+    var retryWaits: Bool { lock.withLock { planned == retryNumber } }
+
+    /// Under the lock: `message`, without its promise of a retry unless one waits now (a screen or the switch may have
+    /// changed what is wanted since).
+    private func kept(_ message: String?) -> String? {
+        guard planned != retryNumber, let message, message.hasSuffix(" " + Self.again) else { return message }
+        return String(message.dropLast(Self.again.count + 1))
     }
     public var isRunning: Bool { lock.withLock { running != nil } }
 
@@ -245,7 +265,7 @@ public final class LiveModel: @unchecked Sendable {
                 if running != nil { return stopping ? runTask.map(Next.wait) ?? .refused : .refused }
                 guard let made = make() else {
                     if kind.hasMotion { motion.message = "Pair a ring first." }
-                    if kind.hasHeartRate { (heart.message, heart.canTryAgain) = ("Pair a ring first.", true) }
+                    if kind.hasHeartRate || alone?.kind == .motion { (heart.message, heart.canTryAgain) = ("Pair a ring first.", true) }
                     return .noRing
                 }
                 running = kind
@@ -294,7 +314,7 @@ public final class LiveModel: @unchecked Sendable {
             return true
         }
         guard kind == .motion, alone != nil, summary.end == .noMotion || summary.refused else { return false }
-        alone = Fallback(kind: .heartRate, why: "Gestures don't work now. \(Self.text(summary.end, .motion)) Tap Start to try again.")
+        alone = Fallback(kind: .heartRate, why: "Gestures don't work now. \(Self.text(summary.end, .motion))")
         if summary.refused { refused = alone }
         return wanted != .motion
     }
@@ -307,10 +327,15 @@ public final class LiveModel: @unchecked Sendable {
             runTask = nil
             stopping = false
             recentBeats = []
+            let inPlace = alone?.kind == .motion   // before `settle` changes it
             // GEST-6: a session with motion at its limit begins again at once: each second without one misses gestures.
             let now = settle(kind, summary) || kind.hasMotion && summary.end == .timeLimit && !holds(kind)
             let retry = now ? nil : plan(kind, summary)
-            let text = { (page: LiveKind) in Self.text(summary.end, page) + (retry == nil && !now ? "" : " " + Self.again) }
+            // "Sent nothing" only of a session that got nothing.
+            let came = summary.end == .bothSilent && summary.acmFrames + summary.beats > 0
+            let text = { (page: LiveKind) in
+                (came ? "The ring stopped sending." : Self.text(summary.end, page)) + (retry == nil ? "" : " " + Self.again)
+            }
             // Nothing measured stays on the page once the session ended (the app switcher's snapshot too).
             if kind.hasHeartRate {
                 (heart.running, heart.message, heart.bpm) = (false, text(.heartRate), nil)
@@ -318,7 +343,9 @@ public final class LiveModel: @unchecked Sendable {
                 if summary.end == .noBeats, alone != nil { heart.message = "No heart rate could be read." }
                 heart.canTryAgain = blocked.contains(kind)
             }
-            if kind == .motion, alone?.kind == .motion {   // GEST-6: the card says what keeps both away now
+            // GEST-6: the card says what keeps motion away now. Not for a stop: heart rate may be wanted next, and what the
+            // card says of it stays.
+            if kind == .motion, inPlace, summary.end != .stopped {
                 (heart.message, heart.canTryAgain) = (text(.motion), blocked.contains(kind))
             }
             if kind.hasMotion {
@@ -335,8 +362,12 @@ public final class LiveModel: @unchecked Sendable {
         if let retry {
             Task { [weak self, sleep] in
                 await sleep(retry.ms)
-                guard let self, lock.withLock({ self.retryNumber == retry.number }) else { return }
-                ensure()
+                let due: Bool? = self?.lock.withLock {
+                    guard self?.retryNumber == retry.number else { return false }
+                    self?.planned = nil   // it waits no longer
+                    return true
+                }
+                if due == true { self?.ensure() }
             }
         } else if now || summary.end == .stopped {
             ensure()   // a switch between motion and heart rate whose own start was refused, at most
@@ -355,6 +386,7 @@ public final class LiveModel: @unchecked Sendable {
         let ms = Self.backOffMs[min(failures, Self.backOffMs.count - 1)]
         failures += 1
         retryNumber += 1
+        planned = retryNumber
         return (ms, retryNumber)
     }
 
@@ -422,6 +454,7 @@ public final class LiveModel: @unchecked Sendable {
         let goesOn = lock.withLock { running != nil && !stopping && running == wanted }
         if !goesOn { halt() }
         ensure()
+        notify()   // what the card offers goes by what is wanted
     }
 
     /// GEST-6: the "Live heart rate" screen opened or was left. It changes the session only if the ring sends one at a time.

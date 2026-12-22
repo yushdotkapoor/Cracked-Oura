@@ -6,6 +6,75 @@ import RingCore
 import XCTest
 @testable import OuraRing
 
+/// A ring whose sessions stream until the test ends them, each with the end the test gives it.
+private final class HeldRing: @unchecked Sendable {
+    final class Session: LiveStreaming, @unchecked Sendable {
+        private let lock = NSLock()
+        private var waiting: CheckedContinuation<LiveSummary?, Never>?
+        private var stopped = false, returned = false
+        private var ran: LiveKind?
+        /// Whether a sample comes as it begins.
+        let motion: Bool
+
+        init(motion: Bool) { self.motion = motion }
+
+        var kind: LiveKind? { lock.withLock { ran } }
+        var streaming: Bool { lock.withLock { waiting != nil } }
+        /// Not on its way in or out.
+        var idle: Bool { lock.withLock { waiting != nil || returned } }
+
+        func run(_ kind: LiveKind, onEvent: @escaping @Sendable (LiveEvent) -> Void) async -> LiveSummary {
+            lock.withLock { ran = kind }
+            if motion, kind.hasMotion { onEvent(.motion([AcmSample(x: 0, y: 0, z: 1000)])) }
+            let given: LiveSummary? = await withCheckedContinuation { c in
+                let now: Bool = lock.withLock {
+                    if stopped { return true }
+                    waiting = c
+                    return false
+                }
+                if now { c.resume(returning: nil) }
+            }
+            lock.withLock { returned = true }
+            return given ?? LiveSummary(kind: kind, end: .stopped)
+        }
+
+        func stop() { resume(nil) }
+        func end(_ summary: LiveSummary) { resume(summary) }
+
+        private func resume(_ summary: LiveSummary?) {
+            let c: CheckedContinuation<LiveSummary?, Never>? = lock.withLock {
+                if summary == nil { stopped = true }
+                defer { waiting = nil }
+                return waiting
+            }
+            c?.resume(returning: summary)
+        }
+    }
+
+    private let lock = NSLock()
+    private var made: [Session] = []
+    private var sendsMotion = true, isPaired = true
+
+    var motion: Bool {
+        get { lock.withLock { sendsMotion } }
+        set { lock.withLock { sendsMotion = newValue } }
+    }
+    var paired: Bool {
+        get { lock.withLock { isPaired } }
+        set { lock.withLock { isPaired = newValue } }
+    }
+    var last: Session? { lock.withLock { made.last } }
+    var idle: Bool { lock.withLock { made }.allSatisfy(\.idle) }
+
+    func make() -> LiveStreaming? {
+        lock.withLock {
+            guard isPaired else { return nil }
+            made.append(Session(motion: sendsMotion))
+            return made.last
+        }
+    }
+}
+
 final class GestureAnyScreenTests: XCTestCase {
     private typealias Lives = GestureShortcutTests.Lives
     private typealias Opened = GestureShortcutTests.Opened
@@ -533,6 +602,309 @@ final class GestureAnyScreenTests: XCTestCase {
         let text = try String(contentsOf: views, encoding: .utf8)
         XCTAssertTrue(text.contains("if let problem = page.notWorking {"))
         XCTAssertTrue(text.contains("Text(verbatim: problem)"))
+    }
+
+    // MARK: Nothing left dead
+
+    /// With motion in heart rate's place, heart rate fails on its own screen. Leaving and opening that screen again stops
+    /// motion: the card still says what failed, with its button, and "Try again" starts heart rate.
+    func testTheCardKeepsItsButtonWhenMotionIsStoppedForIt() async {
+        let ring = ScriptRing([.oneStream, nil, .noBeats])
+        let model = model(ring)
+        front(model)
+        await waitUntil("motion alone") { ring.runs.count == 2 && ring.streaming }
+        model.heartRateScreen(open: true)
+        await waitUntil("no heart rate") { ring.runs.count == 3 && !model.isRunning }
+        var face = LiveCardFace(model.heartRate)
+        XCTAssertEqual([face.line, face.button], ["No heart rate could be read.", "Try again"])
+        model.heartRateScreen(open: false)
+        await waitUntil("motion again") { ring.runs.count == 4 && ring.streaming }
+        model.heartRateScreen(open: true)
+        await waitUntil("motion stopped") { !model.isRunning }
+        await settle()
+        XCTAssertEqual(ring.runs.count, 4, "heart rate does not start by itself")
+        face = LiveCardFace(model.heartRate)
+        XCTAssertEqual([face.line, face.button], ["No heart rate could be read.", "Try again"])
+        model.resume(.heartRate)
+        await waitUntil("heart rate") { ring.runs.count == 5 && ring.streaming }
+        XCTAssertEqual(ring.runs.last, .heartRate)
+        await end(model)
+    }
+
+    /// The same failure, then Run Shortcuts is turned off: heart rate is wanted on every screen and cannot start by itself.
+    func testTheCardKeepsItsButtonWhenTheSwitchGoesOff() async {
+        let ring = ScriptRing([.oneStream, nil, .noBeats])
+        let model = model(ring)
+        front(model)
+        await waitUntil("motion alone") { ring.runs.count == 2 && ring.streaming }
+        model.heartRateScreen(open: true)
+        await waitUntil("no heart rate") { ring.runs.count == 3 && !model.isRunning }
+        model.heartRateScreen(open: false)
+        await waitUntil("motion again") { ring.runs.count == 4 && ring.streaming }
+        model.motionScreen(open: true)
+        model.setRunShortcuts(false)
+        model.motionScreen(open: false)
+        await waitUntil("motion stopped") { !model.isRunning }
+        await settle()
+        XCTAssertEqual(ring.runs.count, 4)
+        let face = LiveCardFace(model.heartRate)
+        XCTAssertEqual([face.line, face.button], ["No heart rate could be read.", "Try again"])
+        model.resume(.heartRate)
+        await waitUntil("heart rate") { ring.runs.count == 5 && ring.streaming }
+        XCTAssertEqual(ring.runs.last, .heartRate)
+        await end(model)
+    }
+
+    /// Heart rate failed, then motion in its place fails to connect and, tried again, sends nothing: nothing runs. The
+    /// card says what happened last, promises nothing and has its button.
+    func testNothingIsPromisedWhenNeitherCanStart() async {
+        let ring = ScriptRing([.oneStream, nil, .noBeats, .connectFailed, .noMotion]), sleeper = TestSleeper()
+        let model = model(ring, sleeper: sleeper)
+        front(model)
+        await waitUntil("motion alone") { ring.runs.count == 2 && ring.streaming }
+        model.heartRateScreen(open: true)
+        await waitUntil("no heart rate") { ring.runs.count == 3 && !model.isRunning }
+        model.heartRateScreen(open: false)
+        await waitUntil("the wait") { sleeper.waiting == 1 }
+        var face = LiveCardFace(model.heartRate)
+        XCTAssertEqual([face.line, face.button], ["The ring could not be reached. Keep it near the phone. Live starts again by itself.", nil])
+        sleeper.wake()
+        await waitUntil("no motion") { ring.runs.count == 5 && !model.isRunning }
+        await settle()
+        XCTAssertEqual(ring.runs.count, 5)
+        XCTAssertEqual(sleeper.waiting, 0)
+        face = LiveCardFace(model.heartRate)
+        XCTAssertEqual([face.line, face.button], ["The ring sent no motion.", "Try again"])
+        XCTAssertEqual(model.motionPage.message, "The ring sent no motion.")
+        model.resume(.heartRate)
+        await waitUntil("heart rate") { ring.runs.count == 6 && ring.streaming }
+        XCTAssertEqual(ring.runs.last, .heartRate)
+        await end(model)
+    }
+
+    /// A retry waits, and a screen changes what is wanted to something that cannot start by itself: the promise goes.
+    func testAPromiseGoesWithItsRetry() async {
+        let ring = ScriptRing([.oneStream, nil, .noBeats, .connectFailed]), sleeper = TestSleeper()
+        let model = model(ring, sleeper: sleeper)
+        front(model)
+        await waitUntil("motion alone") { ring.runs.count == 2 && ring.streaming }
+        model.heartRateScreen(open: true)
+        await waitUntil("no heart rate") { ring.runs.count == 3 && !model.isRunning }
+        model.heartRateScreen(open: false)
+        await waitUntil("the wait") { sleeper.waiting == 1 }
+        XCTAssertTrue(model.retryWaits)
+        XCTAssertEqual(model.motionPage.message, "The ring could not be reached. Keep it near the phone. Live starts again by itself.")
+        let card = NSObject(), told = Counter()
+        model.onChange(for: card) { told.add() }
+        model.heartRateScreen(open: true)
+        XCTAssertFalse(model.retryWaits)
+        XCTAssertEqual(told.value, 1, "the card is told, though no session began or ended")
+        let face = LiveCardFace(model.heartRate)
+        XCTAssertEqual([face.line, face.button], ["The ring could not be reached. Keep it near the phone.", "Try again"])
+        XCTAssertEqual(model.motionPage.message, "The ring could not be reached. Keep it near the phone.")
+        sleeper.wake()
+        await settle()
+        XCTAssertEqual(ring.runs.count, 4, "the retry that waited does nothing")
+        withExtendedLifetime(card) {}
+        await end(model)
+    }
+
+    /// A retry that fired waits no longer, also when it found a session running and began none.
+    func testARetryThatFiredWaitsNoLonger() async {
+        let ring = ScriptRing([.connectFailed]), sleeper = TestSleeper()
+        let model = model(ring, sleeper: sleeper)
+        front(model)
+        await waitUntil("the wait") { sleeper.waiting == 1 }
+        XCTAssertTrue(model.retryWaits)
+        let direct = Task { await model.start(.both) }
+        await waitUntil("a session") { ring.runs.count == 2 && ring.streaming }
+        sleeper.wake()
+        await waitUntil("it fired") { !model.retryWaits }
+        await end(model)
+        await direct.value
+    }
+
+    /// The ring is unpaired while motion runs in heart rate's place: the card says so and has its button.
+    func testTheCardHasItsButtonWithoutARing() async {
+        let ring = ScriptRing([.oneStream, .linkLost]), sleeper = TestSleeper(), paired = Flag(true)
+        let model = mapped(LiveModel(make: { paired.on ? ring.make() : nil }, store: GestureStore(files: LiveMemoryFiles()),
+                                     sleep: { await sleeper.sleep($0) }))
+        front(model)
+        await waitUntil("the wait") { sleeper.waiting == 1 }
+        XCTAssertEqual(ring.runs, [.both, .motion])
+        paired.on = false
+        sleeper.wake()
+        await waitUntil("told") { model.heartRate.message == "Pair a ring first." }
+        XCTAssertEqual(LiveCardFace(model.heartRate).button, "Try again")
+        await end(model)
+    }
+
+    /// "Sent nothing" is said only of a session that got nothing.
+    func testBothThatCameAndStoppedDidNotSendNothing() async {
+        let ring = ScriptRing([.bothSilent], came: [0]), sleeper = TestSleeper()
+        let model = model(ring, sleeper: sleeper)
+        front(model)
+        await waitUntil("the wait") { sleeper.waiting == 1 }
+        XCTAssertEqual(LiveCardFace(model.heartRate).line, "The ring stopped sending. Live starts again by itself.")
+        XCTAssertEqual(model.motionPage.message, "The ring stopped sending. Live starts again by itself.")
+        sleeper.wake()
+        await waitUntil("both again") { ring.runs.count == 2 && ring.streaming }
+        await end(model)
+    }
+
+    /// The Motion screen does not say "Tap Start" while its own try runs: Stop shows then.
+    func testNoTapStartWhileTheMotionScreenTries() async {
+        let ring = HeldRing()
+        ring.motion = false
+        let model = mapped(LiveModel(make: { ring.make() }, store: GestureStore(files: LiveMemoryFiles())))
+        front(model)
+        func ended(_ kind: LiveKind, _ end: LiveEnd, gone: String? = nil) async {
+            await waitUntil("\(kind) streams") { ring.last?.kind == kind && ring.last?.streaming == true }
+            var summary = LiveSummary(kind: kind, end: end)
+            summary.gone = gone
+            ring.last?.end(summary)
+        }
+        await ended(.both, .oneStream, gone: "motion silent")
+        await ended(.motion, .noMotion)
+        await waitUntil("heart rate") { ring.last?.kind == .heartRate && ring.last?.streaming == true }
+        model.motionScreen(open: true)
+        await waitUntil("its try") { ring.last?.kind == .motion && ring.last?.streaming == true && model.motionPage.running }
+        XCTAssertEqual(model.motionPage.notWorking, "Gestures don't work now. The ring sent no motion.")
+        await ended(.motion, .noMotion)
+        await waitUntil("ended") { !model.isRunning }
+        XCTAssertEqual(model.motionPage.notWorking, "Gestures don't work now. The ring sent no motion. Tap Start to try again.")
+        await end(model)
+    }
+
+    /// SplitMix64: the same walk for the same seed.
+    private struct Dice: RandomNumberGenerator {
+        var state: UInt64
+        mutating func next() -> UInt64 {
+            state &+= 0x9E37_79B9_7F4A_7C15
+            var z = state
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+    }
+
+    /// How a session of `kind` may end, the ends that settle something more often than each of the others.
+    private static func ending(_ kind: LiveKind, motion: Bool, _ dice: inout Dice) -> LiveSummary {
+        var ends: [(LiveEnd, String?)] = [LiveEnd.connectFailed, .linkLost, .busy, .sync, .wizard, .timeLimit, .noRing, .latched, .authFailed,
+                                          .guardRefused, .stateFailed, .refused].map { ($0, nil) }
+        switch kind {
+        case .heartRate: ends += [(.noBeats, nil), (.noBeats, nil), (.noBeats, nil)]
+        case .motion: ends += [(motion ? .motionStopped : .noMotion, nil), (motion ? .motionStopped : .noMotion, nil), (.refused, nil)]
+        case .both:
+            let gone = motion ? ["heart rate silent", "motion stopped", "heart rate refused, status 01"] : ["motion silent", "motion refused, status 02"]
+            ends += gone.map { (.oneStream, $0) } + gone.map { (.oneStream, $0) } + [(.bothSilent, nil), (.bothSilent, nil)]
+        }
+        let (end, gone) = ends.randomElement(using: &dice)!
+        var summary = LiveSummary(kind: kind, end: end)
+        summary.gone = end == .oneStream ? gone : nil
+        summary.acmFrames = motion && kind.hasMotion ? 100 : 0
+        summary.durationMs = Bool.random(using: &dice) ? 5_000 : 90_000
+        return summary
+    }
+
+    /// A seeded random walk over what the owner and the ring can do: the sessions' ends, the screens, the switch, leaving
+    /// (with a Shortcut or not) and returning, the back-off's time, "Try again", Start and Stop, the ring sending motion or
+    /// not, paired or not. While the app is in front a session runs, or a retry waits, or the screen shown has a button
+    /// that starts one; and no text promises a retry that does not wait.
+    func testARandomWalkLeavesNothingDead() async {
+        enum Screen { case other, motion, heartRate }
+        var checks = 0
+        for seed: UInt64 in 1 ... 100 {
+            var dice = Dice(state: seed)
+            let ring = HeldRing(), sleeper = TestSleeper(), opened = Opened()
+            let model = mapped(LiveModel(make: { ring.make() }, store: GestureStore(files: LiveMemoryFiles()), openURL: { opened.open($0) },
+                                         now: { opened.now }, sleep: { await sleeper.sleep($0) }))
+            var screen = Screen.other, inFront = true, trail: [String] = []
+            func go(_ to: Screen) {
+                if screen == .motion { model.motionScreen(open: false) }
+                if screen == .heartRate { model.heartRateScreen(open: false) }
+                screen = to
+                if to == .motion { model.motionScreen(open: true) }
+                if to == .heartRate { model.heartRateScreen(open: true) }
+            }
+            front(model)
+            for step in 0 ..< 200 {
+                let roll = Int.random(in: 0 ..< 16, using: &dice)
+                switch roll {
+                case 0 ... 3:
+                    guard let session = ring.last, session.streaming, let kind = session.kind else { continue }
+                    let summary = Self.ending(kind, motion: session.motion, &dice)
+                    session.end(summary)
+                    trail.append("\(kind) ends: \(summary.end.rawValue) \(summary.gone ?? "")")
+                case 4, 5:
+                    sleeper.wake()
+                    opened.advance(20)
+                    trail.append("time passes")
+                case 6 ... 8 where inFront:
+                    let to = [Screen.other, .motion, .heartRate][roll - 6]
+                    guard to != screen else { continue }
+                    go(to)
+                    trail.append("to \(to)")
+                case 9 where inFront && screen == .motion:
+                    model.setRunShortcuts(!model.motionPage.runShortcuts)
+                    trail.append("switch \(model.motionPage.runShortcuts)")
+                case 10 where inFront:
+                    if Bool.random(using: &dice) { model.runShortcut("Lights") }
+                    leave(model)
+                    inFront = false
+                    trail.append("leaves")
+                case 10, 11 where !inFront:
+                    front(model)
+                    inFront = true
+                    trail.append("returns")
+                case 12, 13 where inFront:
+                    if screen == .motion {
+                        let running = model.motionPage.running
+                        if running { model.stop() } else { model.resume(.motion) }
+                        trail.append(running ? "Stop" : "Start")
+                    } else {
+                        guard LiveCardFace(model.heartRate).button != nil else { continue }
+                        model.resume(.heartRate)
+                        trail.append("Try again")
+                    }
+                case 14:
+                    ring.motion.toggle()
+                    trail.append("motion \(ring.motion)")
+                    continue
+                case 15 where Int.random(in: 0 ..< 3, using: &dice) == 0:
+                    ring.paired.toggle()
+                    trail.append("paired \(ring.paired)")
+                    continue
+                default:
+                    continue
+                }
+                for _ in 0 ..< 300 { await Task.yield() }
+                await waitUntil("the sessions settle") { ring.idle }
+                for _ in 0 ..< 300 { await Task.yield() }
+                guard inFront else { continue }
+                checks += 1
+                let onMotion = screen == .motion
+                // A session runs, a retry waits, or a button starts one: Start on the Motion screen, else the card's.
+                let alive: @Sendable () -> Bool = {
+                    model.isRunning || model.retryWaits || (onMotion ? !model.motionPage.running : LiveCardFace(model.heartRate).button != nil)
+                }
+                let deadline = Date() + 5   // on a busy machine a start may still be on its way
+                while !alive(), Date() < deadline { try? await Task.sleep(nanoseconds: 1_000_000) }
+                guard alive() else {
+                    return XCTFail("seed \(seed), step \(step): nothing runs or waits, and no button: \(trail.suffix(14))")
+                }
+                let motion = model.motionPage
+                for message in [model.heartRate.message, motion.message] where message?.contains(LiveModel.again) == true {
+                    XCTAssertTrue(model.retryWaits, "seed \(seed), step \(step): \(message ?? "") \(trail.suffix(14))")
+                }
+                XCTAssertFalse(motion.running && motion.notWorking?.contains("Tap Start") == true, "seed \(seed), step \(step)")
+            }
+            leave(model)
+            model.stop()
+            sleeper.wake()
+            await waitUntil("stopped") { !model.isRunning }
+        }
+        XCTAssertGreaterThan(checks, 6_000)
     }
 
     // MARK: The app's session
