@@ -274,7 +274,8 @@ def test_constants_of_c3_n():
     assert C.METHOD_CHANGE_METRICS == frozenset({
         "body.skin_temp_deviation", "body.skin_temp", "night.lowest_hr_raw", "night.lowest_heart_rate",
         "night.total_sleep", "night.efficiency", "night.latency", "night.awake_time", "night.time_in_bed",
-        "own.sleep_score", "own.readiness_score", "own.activity_score"})
+        "own.sleep_score", "own.readiness_score", "own.activity_score",
+        "own.active_calories", "own.total_calories"})
     assert "night.average_hrv" not in C.METHOD_CHANGE_METRICS
     assert all(mid in metric_catalog.CATALOG for mid in C.METHOD_CHANGE_METRICS)
     assert "body.skin_temp_deviation" in C.NO_PERCENT_METRICS

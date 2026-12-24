@@ -20,6 +20,9 @@ Contract 1, for the app's decoder:
 - A verdict score that is our own (own_scores.py, only once the owner shows it, only where Oura's is missing) has
   id "own.<kind>_score", the label "Sleep (own)" or "Readiness (own)", its own usual range, and two more keys:
   "source": "own" and "note", why it is missing or that it is calibrating (else null). Oura's scores have neither key.
+- Our own calories and detected workouts (energy.py, only once the owner shows them) are two more tiles, ids
+  "own.active_calories" and "own.total_calories" with the note OWN_NOTE, and workouts items with "source": "own"
+  and OWN_NOTE in their label. Workouts of Oura's on the day win: ours are then left out.
 - An answer is at most MAX_ANSWER_BYTES. Imported text (tag and workout names, and the sentences insights builds
   from them) is cut to MAX_LABEL or MAX_SENTENCE, ending in "…". If the answer is still over, a section of
   TEXT_SECTIONS is sent as {"kind", "fallback"} only, which the app shows as that one line of text.
@@ -33,7 +36,7 @@ from datetime import date, datetime, timedelta
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from typing import Any, Dict, List, Optional
 
-from backend.src import data_api, insights
+from backend.src import data_api, energy, insights
 from backend.src.insights import text
 from backend.src.metric_catalog import CATALOG
 
@@ -76,6 +79,8 @@ TILE_LABELS = {
     "night.average_breath": "Breathing rate",
     "activity.steps": "Steps",
 }
+ENERGY_LABELS = {"own.active_calories": "Active calories", "own.total_calories": "Total calories"}
+OWN_NOTE = "Our own estimate"
 SCORES = (("sleep", "sleep.score", "Sleep"), ("readiness", "readiness.score", "Readiness"),
           ("activity", "activity.score", "Activity"))
 # What the verdict uses when Oura's scores are missing (ScoreHero.tsx MEASURED).
@@ -465,14 +470,16 @@ def _night(detail: dict) -> dict:
 def _spark(mid: str, day: date) -> Dict[str, Any]:
     start = day - timedelta(days=SPARK_DAYS - 1)
     # shortcut: 30 daily points, under MAX_POINTS, so nothing is bucketed; bucket once a series can be longer (API2).
-    points = insights.baseline_series(mid, start.isoformat(), day.isoformat())["points"]
+    points = insights.baseline_series(mid, start.isoformat(), day.isoformat(), allow_own=CATALOG[mid].own)["points"]
     return {"start": start.isoformat(), "end": day.isoformat(), "v": [p["v"] for p in points],
             "low": [p["low"] for p in points], "high": [p["high"] for p in points]}
 
 
 def _tiles(detail: dict, base: Dict[str, dict], day: date) -> dict:
     metrics, items = detail["metrics"], []
-    for tid in TODAY_TILES:
+    own = {f"own.{k}": v for k, v in (detail.get("own_energy") or {}).items() if f"own.{k}" in base}
+    metrics = {**metrics, **own}
+    for tid in (*TODAY_TILES, *own):
         fallback = TILE_FALLBACK.get(tid)
         source = fallback if metrics.get(tid) is None and fallback and metrics.get(fallback) is not None else tid
         spark = _spark(source, day)
@@ -484,14 +491,15 @@ def _tiles(detail: dict, base: Dict[str, dict], day: date) -> dict:
         info_source = _info(source)
         low, high = (b["low"], b["high"]) if b else (None, None)
         items.append({
-            "id": tid, "source": source, "label": TILE_LABELS[tid],
+            "id": tid, "source": source, "label": ENERGY_LABELS.get(tid) or TILE_LABELS[tid],
             "display": format_metric_text(info, value), "value": value, "unit": info["unit"],
             "value_kind": value_kind(tid),
             "vs_usual": vs_usual(b), "sentence": describe_vs_usual(info_source, b),
             "diff": diff_from_usual(info_source, value, b and b["baseline"]),
             "baseline": b and b["baseline"], "low": low, "high": high,
             "usual": format_range(info, low, high) if low is not None and high is not None else None,
-            "good": b and b["good"], "note": "From raw readings" if source != tid else None, "spark": spark,
+            "good": b and b["good"], "note": "From raw readings" if source != tid else OWN_NOTE if tid in own else None,
+            "spark": spark,
         })
     fallback = "; ".join(f"{t['label']} {t['display']}" for t in items) or "No key metrics for this day."
     return {"kind": "tiles", "fallback": fallback, "items": items}
@@ -580,6 +588,15 @@ def _workouts(detail: dict) -> Optional[dict]:
                       "distance_m": w["distance"], "display": " · ".join(x for x in details if x),
                       "value_kind": "duration"})
     if not items:
+        for w in ((detail.get("own_energy") or {}).get("workouts") or [])[:MAX_ITEMS]:
+            bpm = w["average_heart_rate"]
+            items.append({"label": f"Active bout ({OWN_NOTE.lower()})", "intensity": None,
+                          "start_time": w["start_time"], "end_time": w["end_time"],
+                          "time": clock_from_local(w["start_time"]), "minutes": w["minutes"], "calories": None,
+                          "distance_m": None, "value_kind": "duration", "source": "own",
+                          "display": " · ".join([format_hm(w["minutes"]), f"{format_number(w['average_met'], 1)} MET",
+                                                 *([f"{bpm} bpm"] if bpm is not None else [])])})
+    if not items:
         return None
     return {"kind": "workouts", "fallback": "Workouts: " + ", ".join(i["label"] for i in items), "items": items}
 
@@ -611,7 +628,9 @@ def today(day: str, ring: Optional[dict]) -> dict:
                  | set(TILE_FALLBACK.values()))
     base = {b["id"]: b for b in insights.baselines(d.isoformat(), ids)["metrics"]}
     own_ids = sorted(o["id"] for o in _own(detail).values())
-    if own_ids:  # the own scores' usual range is their own history, never Oura's (design 6.1: the third caller)
+    if detail["own_energy"]:
+        own_ids += energy.shown_metrics()
+    if own_ids:  # the own scores' (and calories') usual range is their own history, never Oura's (design 6.1)
         base.update({b["id"]: b for b in insights.baselines(d.isoformat(), own_ids, allow_own=True)["metrics"]})
     rng = data_api.metrics_overview()["data_range"]  # None when the only rows are workouts, resilience or sessions
     last_day = rng["last"] if rng else detail["day"]

@@ -88,7 +88,7 @@ def test_metrics_overview(seeded_db):
 def test_latest_day(seeded_db):
     end = seeded_db["end"]
     day = data_api.get_day("latest")
-    assert set(day) == {"day", "prev_day", "next_day", "scores", "own_scores", "metrics", "night", "tags",
+    assert set(day) == {"day", "prev_day", "next_day", "scores", "own_scores", "own_energy", "metrics", "night", "tags",
                         "night_tags", "workouts", "resilience"}
     assert day["own_scores"] is None  # no ring interval: the export era has no own scores
     assert day["day"] == end.isoformat()

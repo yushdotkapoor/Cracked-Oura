@@ -39,7 +39,7 @@ DEVICE = "test-phone"
 MIN = 60_000
 HOUR = 3_600_000
 DAY = 86_400_000
-READINGS = ("heart_rate", "temperature", "ring_battery", "ring_activity_5min")
+READINGS = ("heart_rate", "temperature", "ring_battery", "ring_activity_5min", "ring_met_5min")
 COUNTERS = ("undated_records", "outside_interval_records", "approx_dated_records", "ambiguous_records",
             "undated_windows", "far_windows")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -325,9 +325,12 @@ def stored_rows(ring: Ring) -> derive.ChunkRows:
         activity = [(datetime.fromisoformat(r[0]), *r[1:]) for r in conn.execute(
             "SELECT timestamp, worn_min, moving_slots, known_slots, worn_mask, known_mask, motion15_mask "
             "FROM ring_activity_5min WHERE ring_id = ? ORDER BY timestamp", (ring.id,))]
+        met = [(datetime.fromisoformat(r[0]), *r[1:]) for r in conn.execute(
+            "SELECT timestamp, met0_x10, met1_x10, met2_x10, met3_x10, met4_x10 "
+            "FROM ring_met_5min WHERE ring_id = ? ORDER BY timestamp", (ring.id,))]
     finally:
         conn.close()
-    return derive.ChunkRows(hr, temp, batt, sessions, activity)
+    return derive.ChunkRows(hr, temp, batt, sessions, activity, met)
 
 
 SERIES_FIELDS = ("hr_data", "hrv_data", "average_heart_rate", "average_hrv", "lowest_heart_rate")
@@ -347,6 +350,7 @@ def assert_equals_one_derive(ring: Ring, skip_series: bool = False, one_bin: boo
     assert got.temperature == sorted(want.temperature)
     assert got.ring_battery == sorted(want.ring_battery)
     assert got.activity == sorted(want.activity)
+    assert got.met == sorted(want.met, key=lambda r: r[0])
     expected = sorted(want.sessions, key=lambda s: s["id"])
     if skip_series:
         expected = [{k: v for k, v in s.items() if k not in SERIES_FIELDS} for s in expected]
@@ -2501,11 +2505,14 @@ def test_a_zone_entry_that_arrives_after_the_records_it_covers(env, zones):
 
 
 @pytest.mark.parametrize("tag, body", [(layouts.TAG_SLEEP_ACM, layouts.encode_sleep_acm([1.0] * 6)),
-                                       (layouts.TAG_IBI_AMPLITUDE, layouts.encode_ibi_amplitude([(1000, 8)] * 6))])
-def test_0x72_and_0x60_count_in_no_record_counter_but_a_malformed_one_is_a_decode_error(env, tag, body):
-    """WP-C and WP-E: 0x72 and 0x60 are decoded but left out of the six record counters (pipeline.UNCOUNTED_TAGS), so
-    they cannot move a `cli ring status` warning. Records before, inside and long after the interval (the last one
-    undated) leave every counter as it was; the one malformed record inside the interval is a decode error."""
+                                       (layouts.TAG_IBI_AMPLITUDE, layouts.encode_ibi_amplitude([(1000, 8)] * 6)),
+                                       (layouts.TAG_ACTIVITY_MET, layouts.encode_activity_met([10] * 13))])
+def test_0x72_0x60_and_0x50_count_in_no_record_counter_but_a_malformed_one_is_a_decode_error(env, tag, body):
+    """WP-C, WP-E and METRICS-2: 0x72, 0x60 and 0x50 are decoded but left out of the six record counters
+    (pipeline.UNCOUNTED_TAGS), so they cannot move a `cli ring status` warning. Records before, inside and long after
+    the interval (the last one undated) leave every counter as it was; the one malformed record inside the interval
+    is a decode error."""
+    short = 1 if tag == layouts.TAG_ACTIVITY_MET else 11
     cut = ms(2026, 2, 2)
     origin = cut - HOUR
     ring = Ring(cut)
@@ -2515,11 +2522,11 @@ def test_0x72_and_0x60_count_in_no_record_counter_but_a_malformed_one_is_a_decod
     assert before["outside_interval_records"] > 0                    # the anchors before the cutover
     times = [cut - 30 * MIN + 30_000 * i for i in range(5)] + [cut + 30 * MIN + 30_000 * i for i in range(5)]
     extra = [wrec(t - origin, tag, body) for t in times + [cut + 40 * DAY]]
-    bad = wrec(cut + HOUR - origin, tag, body[:11])
+    bad = wrec(cut + HOUR - origin, tag, body[:short])
     ring.upload(ordered(extra + [bad]), received_ms=cut + 2 * HOUR + 2 * MIN)
     ring.run()
     assert {k: state(ring.id)[k] for k in COUNTERS} == before
-    bad_id = rows("SELECT id FROM ring_record WHERE ring_id = ? AND tag = ? AND length(body) = 11",
-                  (ring.id, tag))[0][0]
+    bad_id = rows("SELECT id FROM ring_record WHERE ring_id = ? AND tag = ? AND length(body) = ?",
+                  (ring.id, tag, short))[0][0]
     assert rows("SELECT record_id, error FROM ring_decode_error") == [(bad_id, "LayoutError")]
     ring.check()

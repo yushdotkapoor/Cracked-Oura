@@ -271,7 +271,7 @@ def _contributors(mid: str, day: str) -> List[dict]:
     A score's contributors on `day` as {id, label, value, display}: Oura's (export days only), or an own score's
     (own_scores.component: its label says "(not counted)" where its weight is 0; none while it is hidden).
     """
-    if CATALOG[mid].own:
+    if CATALOG[mid].own and mid.endswith("_score"):  # the own calories have no contributors
         try:
             entry = (data_api.get_day(day)["own_scores"] or {}).get(mid[len("own."):-len("_score")])
         except data_api.NotFound:

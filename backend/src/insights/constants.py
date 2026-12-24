@@ -45,6 +45,8 @@ METHOD_CHANGE_METRICS = frozenset({
     "own.sleep_score",  # the own scores exist in the ring era only; their usual is never Oura-era
     "own.readiness_score",
     "own.activity_score",
+    "own.active_calories",
+    "own.total_calories",
 })
 
 # --- Date windows --------------------------------------------------------------------------------
@@ -87,6 +89,8 @@ MIN_SCALE = {
     "night.lowest_hr_raw": 1.0,  # bpm
     "night.average_breath": 0.3,  # breaths/min
     "activity.steps": 500.0,
+    "own.active_calories": 25.0,  # kcal
+    "own.total_calories": 50.0,  # kcal
 }
 
 # --- Anomalies and multi-day events --------------------------------------------------------------

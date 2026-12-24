@@ -4,7 +4,7 @@
 
 The ring protocol knowledge in this repository, the command frames and the record layouts the iOS bridge
 (`ios/`) and the backend (`backend/src/ring/`) use, comes from open_oura,
-https://github.com/Th0rgal/open_oura (read at commit e57c43c). Test files that copy open_oura's test data
+https://github.com/Th0rgal/open_oura (read at commit e57c43c; the activity record 0x50 at ef5d6c3). Test files that copy open_oura's test data
 also carry its notice themselves. open_oura is distributed under this licence:
 
 ```

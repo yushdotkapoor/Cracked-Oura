@@ -224,7 +224,7 @@ RING_TABLES = (
 _DATA_TABLES = (
     "sleep", "readiness", "activity", "resilience", "sleep_session", "workout", "meditation",
     "heart_rate", "temperature", "ring_battery", "ring_configuration", "tag", "cardiovascular_age",
-    "ring_activity_5min",
+    "ring_activity_5min", "ring_met_5min",
 ) + RING_TABLES
 
 
@@ -305,7 +305,7 @@ def call_without_blocking(call, fifo_path, seconds: float = 5.0):
     return out[0]
 
 
-RING_READING_TABLES = ("heart_rate", "temperature", "ring_battery", "ring_activity_5min")
+RING_READING_TABLES = ("heart_rate", "temperature", "ring_battery", "ring_activity_5min", "ring_met_5min")
 RING_FILES = ("ring_keys.json", "ring_devices.json", "backup_status.json", "instance_role")
 RING_CACHED_MODULES = ("backend.src.ring.devices", "backend.src.ring.keys", "backend.src.ring.role")
 

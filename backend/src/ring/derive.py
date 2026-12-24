@@ -1,6 +1,6 @@
 """
 Derivations from decoded ring records (design v3, section F2): the rows of heart_rate, temperature,
-ring_battery, sleep_session and ring_activity_5min that one decode chunk writes.
+ring_battery, sleep_session, ring_activity_5min and ring_met_5min that one decode chunk writes.
 
 Pure: no I/O, no database, no wall clock. `derive` is a function of exactly its arguments (the samples in
 any order, the time-zone map, the serial, `convert_ds` and `interval`) and the named constants below. It is
@@ -107,6 +107,7 @@ from typing import Any, Callable, Iterable, Optional, Sequence, Union
 
 from backend.src.ingestion.timezones import TimezoneMap
 from backend.src.ring.layouts import (
+    ActivityMet,
     Battery,
     BedtimeWindow,
     Beats,
@@ -126,6 +127,7 @@ __all__ = [
     "half_up",
     "movement_item",
     "ibi_keep",
+    "met_minutes",
     "SKIN_TEMP_SOURCE",
 ]
 
@@ -202,6 +204,11 @@ WEAR_46_INTERVAL_MS = 60_000              # the measured 0x46 interval mode (60 
 WEAR_JOIN_GAP_MS = WEAR_46_INTERVAL_MS // 2  # worn spans this close join: interpolated record times jitter
 WEAR_MIN_SKIN_C = 30.0                    # as raw_metrics.MIN_SKIN_TEMP: a 0x46 record at or above marks wear
 
+# --- ring_met_5min (METRICS-2) ---
+MET_BIN_MS = HR_BIN_MS                    # five one-minute values a row, on the heart_rate grid
+MET_MINUTE_MS = 60_000                    # a 0x50 byte is one minute
+MET_BIN_MINUTES = MET_BIN_MS // MET_MINUTE_MS
+
 # --- ring_battery: the pipeline writes these with each level (the columns are NOT NULL; the ring does not say) ---
 BATTERY_CHARGING = False
 BATTERY_IN_CHARGER = False
@@ -250,6 +257,7 @@ class ChunkRows:
     activity: (local timestamp, worn_min, moving_slots, known_slots, worn_mask, known_mask, motion15_mask), one per
     5-minute bin holding a 0x46 or 0x47 record; worn_mask bit i is minute i of the bin, known_mask and
     motion15_mask bit k are 30-s slot k.
+    met: (local timestamp, MET x 10 of minutes 0 to 4 or None), one per 5-minute bin with at least one value.
     """
 
     heart_rate: list[tuple[datetime, int, str]] = field(default_factory=list)
@@ -257,6 +265,8 @@ class ChunkRows:
     ring_battery: list[tuple[datetime, int]] = field(default_factory=list)
     sessions: list[dict] = field(default_factory=list)
     activity: list[tuple[datetime, int, int, int, int, int, int]] = field(default_factory=list)
+    met: list[tuple[datetime, Optional[int], Optional[int], Optional[int], Optional[int], Optional[int]]] = field(
+        default_factory=list)
 
 
 def half_up(value: Union[int, Fraction]) -> int:
@@ -671,6 +681,37 @@ def _merge_spans(spans: Iterable[tuple[int, int]], join_gap_ms: int) -> list[tup
     return [(start, end) for start, end in merged]
 
 
+def met_minutes(record_ms: int, met_x10: Sequence[Optional[int]]) -> list[tuple[int, int]]:
+    """
+    (UTC minute = unix_ms // 60000, MET x 10) of each value of a 0x50 record dated record_ms.
+
+    The one place that knows a 0x50 record's order and time: the last byte is the minute that ends at the record's
+    time and each byte before it is one minute earlier, as a batched record is stamped at its last sample here. No
+    source proves it on a Ring 5; devtools/energy_check.py compares it with the 0x47 motion at other shifts and in
+    the other order. A minute is rounded to the nearest whole one, because record times are interpolated.
+    """
+    out = []
+    for index, value in enumerate(met_x10):
+        if value is not None:
+            end = _batched_ms(record_ms, len(met_x10), index, MET_MINUTE_MS)
+            out.append(((end - MET_MINUTE_MS // 2) // MET_MINUTE_MS, value))
+    return out
+
+
+def _met_rows(samples: Sequence[Sample], tz: TimezoneMap, interval: Optional[IntervalBounds]) -> list[tuple]:
+    """ring_met_5min: every minute whose start is inside the interval; of two values for one minute the first stays."""
+    minutes: dict[int, int] = {}
+    for sample in samples:
+        if isinstance(sample.decoded, ActivityMet):
+            for minute, value in met_minutes(sample.unix_ms, sample.decoded.met_x10):
+                if _admits(interval, minute * MET_MINUTE_MS):
+                    minutes.setdefault(minute, value)
+    bins = sorted({minute // MET_BIN_MINUTES for minute in minutes})
+    return _keep_first_local(
+        (_local(tz, b * MET_BIN_MS), *(minutes.get(b * MET_BIN_MINUTES + i) for i in range(MET_BIN_MINUTES)))
+        for b in bins if _admits(interval, b * MET_BIN_MS))
+
+
 def derive(samples: Sequence[Sample], tz: TimezoneMap, serial: str,
            convert_ds: Callable[[int, int], Optional[int]], *,
            interval: Optional[IntervalBounds] = None) -> ChunkRows:
@@ -717,4 +758,5 @@ def derive(samples: Sequence[Sample], tz: TimezoneMap, serial: str,
         ring_battery=_battery_rows(ordered, tz, interval),
         sessions=sessions,
         activity=_activity_rows(ordered, tz, interval),
+        met=_met_rows(ordered, tz, interval),
     )

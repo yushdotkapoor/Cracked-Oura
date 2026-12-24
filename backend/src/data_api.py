@@ -27,7 +27,7 @@ import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
-from . import metric_catalog, own_scores
+from . import energy, metric_catalog, own_scores
 from .metric_catalog import RESILIENCE_LEVELS, SHARED, data_range, load_daily, load_tag_events
 from .ring.db import sql_datetime
 from .ring.intervals import first_cutover_local
@@ -326,6 +326,7 @@ def get_day(day: DateLike) -> dict:
         level = conn.execute(text("SELECT level FROM resilience WHERE day = :d"), params).scalar()
 
         own_scores_block = own_scores.block(conn, d)
+        own_energy_block = energy.block(conn, d)
 
     row = load_daily(list(SHARED), d, d, engine=engine).iloc[0]
     metrics = {metric_id: _float(row[metric_id]) for metric_id in SHARED}
@@ -364,6 +365,7 @@ def get_day(day: DateLike) -> dict:
                          "contributors": _contributors("activity", activity.contributors) if activity else []},
         },
         "own_scores": own_scores_block,
+        "own_energy": own_energy_block,
         "metrics": metrics,
         "night": night,
         "tags": [_tag_dict(t) for t in tags.itertuples() if t.day == d],

@@ -4,6 +4,7 @@ parameter parsing and JSON helpers shared by the analyses.
 
 The snapshot is keyed on the database file's mtime and size (and the WAL file's, if any), so
 a sync or import invalidates it automatically; nothing is recomputed between data changes.
+The own calories also depend on the owner's profile, so a new profile replaces it too.
 Metric columns load lazily, so an endpoint that needs 13 metrics never pays for all 55.
 """
 from __future__ import annotations
@@ -197,9 +198,11 @@ _snapshot: Optional[Snapshot] = None
 
 
 def snapshot() -> Snapshot:
-    """The current snapshot; rebuilt when the database file changed."""
+    """The current snapshot; rebuilt when the database file or the energy profile changed."""
+    from backend.src import energy  # late import, as in _db_signature
+
     global _snapshot
-    signature = _db_signature()
+    signature = (_db_signature(), energy.profile())
     with _cache_lock:
         if _snapshot is None or _snapshot.signature != signature:
             _snapshot = Snapshot(signature)
