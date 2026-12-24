@@ -14,9 +14,10 @@ minutes sent twice, and the rank correlation of MET with the 0x47 motion at each
 order the decoder uses (last_is_newest) and the reverse (first_is_newest). A best shift of +L means our minutes are L
 minutes too early.
 
-A gate is pass, fail or insufficient (too little data, or no profile). The three verdict lines say which components may
-be shown: each is the worst of its own gates and the ring's four. The database is opened read-only (immutable), with
-score_agreement's guard: if the file changes during the run, only a DatabaseChanged error is printed; run it again.
+A gate is pass, fail or insufficient (too little data, no profile, or two byte orders that cannot be told apart). The
+three verdict lines say which components may be shown: each is the worst of its own gates and the ring's four, and for
+the total also covered_for_total. The database is opened read-only (immutable), with score_agreement's guard: if the
+file changes during the run, only a DatabaseChanged error is printed; run it again.
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ MIN_REST_MINUTES = 300
 REST_MET = (0.9, 1.1)          # the median MET of resting minutes, inclusive
 MIN_RING_DAYS = 5              # whole days: the first and the last are left out
 MIN_COVERED = 600              # the median day's minutes; energy.MIN_COVERED_MIN
+MIN_FULL_COVERED = 1320        # the same for the total calories' verdict only; energy.FULL_COVERED_MIN
 MAX_REPEATED_PCT = 10
 TIMING_DAYS = 28               # the newest days the shifts are compared on
 MAX_SHIFT = 15
@@ -66,8 +68,8 @@ MIN_ORDER_MARGIN = 0.02        # the used order's best correlation above the rev
 
 SECTIONS = ("meta", "calories", "workouts", "ring", "timing", "verdict")
 METRICS = (None, "active_calories", "total_calories", "workouts", "rest_asleep", "rest_awake", "rest",
-           "covered_minutes", "repeated_minutes", "record_minutes", "last_is_newest", "first_is_newest",
-           "order_and_shift")
+           "covered_minutes", "covered_for_total", "repeated_minutes", "record_minutes", "last_is_newest",
+           "first_is_newest", "order_and_shift")
 GATES = ("pass", "fail", "insufficient")
 STEP = {"r": 0.01, "bias_pct": 1, "median_error_pct": 1, "found_pct": 5, "confirmed_pct": 5, "median_met": 0.1,
         "median_minutes": 10, "median_length": 1, "share_pct": 1, "best_r": 0.01, "best_shift": 1}
@@ -141,11 +143,12 @@ def calories(days: dict, profile) -> dict:
 
     limits = {"active_calories": (ACTIVE_MIN_R, ACTIVE_MAX_BIAS_PCT, ACTIVE_MAX_MEDIAN_ERROR_PCT),
               "total_calories": (None, TOTAL_MAX_BIAS_PCT, TOTAL_MAX_MEDIAN_ERROR_PCT)}
+    needed = (energy.MIN_COVERED_MIN, energy.FULL_COVERED_MIN)
     out = {}
     for at, (metric, (min_r, max_bias, max_error)) in enumerate(limits.items()):
         pairs = []
         for day, (minutes, *theirs) in days.items() if profile else ():
-            if len(minutes) >= energy.MIN_COVERED_MIN and theirs[at]:  # a 0 is no calories, not a small number
+            if len(minutes) >= needed[at] and theirs[at]:  # a 0 is no calories, not a small number
                 mets = minutes.values()
                 ours = energy.active_kcal(mets, profile) if at == 0 else energy.total_kcal(mets, profile, day)
                 pairs.append((ours, theirs[at]))
@@ -255,14 +258,16 @@ def resting(ring_met: list, sleeps: list) -> str:
     return _gate("ring", "rest", enough, enough and REST_MET[0] <= float(np.median(values)) <= REST_MET[1], len(values))
 
 
-def coverage(ring_met: list) -> str:
+def coverage(ring_met: list) -> tuple:
+    """The gates (of every component, of the total alone)."""
     counts = Counter(ring.local(minute * 60_000).date() for ring, met in ring_met for minute in met)
     whole = [counts.get(min(counts) + timedelta(days=i), 0)
              for i in range(1, (max(counts) - min(counts)).days)] if counts else []
     if whole:
         _number("ring", "covered_minutes", "median_minutes", float(np.median(whole)), len(whole))
     enough = len(whole) >= MIN_RING_DAYS
-    return _gate("ring", "covered_minutes", enough, enough and float(np.median(whole)) >= MIN_COVERED, len(whole))
+    return tuple(_gate("ring", metric, enough, enough and float(np.median(whole)) >= limit, len(whole))
+                 for metric, limit in (("covered_minutes", MIN_COVERED), ("covered_for_total", MIN_FULL_COVERED)))
 
 
 def repeated(ring_met: list) -> str:
@@ -317,9 +322,11 @@ def timing(rings: list) -> str:
                     _number("timing", name, "best_shift", values.index(best[name]) - MAX_SHIFT, n)
             used = found["last_is_newest"][0]
             top = best["last_is_newest"]
-            ok = (top >= MIN_TIMING_R and abs(used.index(top) - MAX_SHIFT) <= MAX_BEST_SHIFT
-                  and (not several or top - best["first_is_newest"] >= MIN_ORDER_MARGIN))  # one-value records: no order
-            return _gate("timing", "order_and_shift", True, ok, fewest)
+            margin = top - best["first_is_newest"]
+            told = not several or abs(margin) >= MIN_ORDER_MARGIN  # one-value records have no order
+            ok = ((not several or margin > 0) and top >= MIN_TIMING_R
+                  and abs(used.index(top) - MAX_SHIFT) <= MAX_BEST_SHIFT)
+            return _gate("timing", "order_and_shift", told, ok, fewest)
     return _gate("timing", "order_and_shift", False, False, 0)
 
 
@@ -338,7 +345,10 @@ def _check(conn, profile) -> None:
     ring_met = [(ring, ring.met()) for ring in rings if ring.records]
     sleeps = sorted(sessions({"bedtime_start": a, "bedtime_end": b} for a, b in conn.execute(
         "SELECT bedtime_start, bedtime_end FROM sleep_session WHERE substr(id, 1, 5) = 'ring-'")))
-    shared = [resting(ring_met, sleeps), coverage(ring_met), repeated(ring_met), timing(rings)]
+    rest = resting(ring_met, sleeps)
+    covered, covered_for_total = coverage(ring_met)
+    shared = [rest, covered, repeated(ring_met), timing(rings)]
+    gates["total_calories"] = worst([gates["total_calories"], covered_for_total])
     for component in energy.COMPONENTS:
         emit("verdict", component, "gate", worst([gates[component], *shared]))
 

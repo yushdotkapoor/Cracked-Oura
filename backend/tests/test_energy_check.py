@@ -59,9 +59,10 @@ def _met_by_minute(rest: int) -> list:
     return out
 
 
-def _plant_ring(rest: int = 10, reverse: bool = False, shift: int = 0) -> Ring:
+def _plant_ring(rest: int = 10, reverse: bool = False, shift: int = 0, skip: tuple = (0, 0)) -> Ring:
     """The 0x50 records of `_met_by_minute`, last byte = the minute ending at the record, unless the ring is made to
-    write them the other way round or `shift` minutes late; and two 0x47 a minute that follow the MET."""
+    write them the other way round or `shift` minutes late, or to leave out the minutes of the day from
+    skip[0] to skip[1]; and two 0x47 a minute that follow the MET."""
     ring = Ring(CUT, serial=SERIAL)
     origin, rng = CUT - HOUR, random.Random(9)
     met = _met_by_minute(rest)
@@ -74,7 +75,7 @@ def _plant_ring(rest: int = 10, reverse: bool = False, shift: int = 0) -> Ring:
                 records.append(wrec(CUT + m * MIN + slot - origin, layouts.TAG_MOTION, layouts.encode_motion(seconds)))
         for end in range(N, len(met) + 1, N):
             if day * 1440 < end <= (day + 1) * 1440:
-                values = met[end - N:end]
+                values = [None if skip[0] <= m % 1440 < skip[1] else met[m] for m in range(end - N, end)]
                 records.append(wrec(CUT + (end + shift) * MIN - origin, layouts.TAG_ACTIVITY_MET,
                                     layouts.encode_activity_met(values[::-1] if reverse else values)))
         records.append(bedtime(origin, at + 7 * HOUR + MIN, at, at + 7 * HOUR))
@@ -118,6 +119,12 @@ def check(ring_env, monkeypatch, capsys, tmp_path):
     yield run
     _clear_ring_state()
     _empty_data_tables()
+
+
+@pytest.fixture
+def clean_out():
+    yield
+    sa._OUT.clear()
 
 
 VERDICTS = [("verdict", c) for c in energy.COMPONENTS]
@@ -169,6 +176,89 @@ def test_wrong_calories_and_missing_workouts_fail_only_their_own_verdict(check):
 
 def test_an_empty_database_is_insufficient(check):
     assert set(check().values()) == {"insufficient"}
+
+
+def _days_of(spread: float) -> dict:
+    """40 Oura days of 1440 minutes with 60 to 99 at 4 MET, whose active calories are ours, high and low by `spread`."""
+    out = {}
+    for i in range(40):
+        start = datetime(2026, 1, 5) + timedelta(days=i)
+        mets = {start + m * energy.MINUTE: 4.0 if m < 60 + i else 1.0 for m in range(1440)}
+        factor = 1 + spread * (1 if i % 2 else -1)
+        out[start.date()] = (mets, energy.active_kcal(mets.values(), P) * factor,
+                             energy.total_kcal(mets.values(), P, start.date()))
+    return out
+
+
+def test_active_calories_need_the_correlation_too(clean_out):
+    assert ec.calories(_days_of(0.05), P)["active_calories"] == "pass"
+    sa._OUT.clear()
+    assert ec.calories(_days_of(0.18), P) == {"active_calories": "fail", "total_calories": "pass"}
+    found = {(x["metric"], x["statistic"]): x["value"] for x in map(json.loads, sa._OUT)}
+    assert found[("active_calories", "r")] < ec.ACTIVE_MIN_R                      # and only that is outside its limit
+    assert abs(found[("active_calories", "bias_pct")]) <= ec.ACTIVE_MAX_BIAS_PCT
+    assert found[("active_calories", "median_error_pct")] <= ec.ACTIVE_MAX_MEDIAN_ERROR_PCT
+
+
+def test_a_partly_covered_oura_day_is_not_compared_as_a_total(clean_out):
+    days = {d: ({t: m for t, m in mets.items() if t.hour < 21}, a, b) for d, (mets, a, b) in _days_of(0).items()}
+    assert ec.calories(days, P) == {"active_calories": "pass", "total_calories": "insufficient"}
+
+
+@pytest.mark.parametrize("listed, expected", [(25, "pass"), (24, "fail")])
+def test_half_of_our_bouts_must_be_workouts_of_oura_s(clean_out, listed, expected):
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE workout (start_time, end_time)")
+    days = {}
+    for i in range(50):
+        start = datetime(2026, 1, 5) + timedelta(days=i)
+        days[start.date()] = ({start + m * energy.MINUTE: 4.0 for m in range(30)}, None, None)
+        if i < listed:
+            conn.execute("INSERT INTO workout VALUES (?, ?)", (str(start), str(start + timedelta(minutes=30))))
+    assert ec.workouts(conn, days) == expected
+    assert '"found_pct", "value": 100' in "".join(sa._OUT)
+
+
+@pytest.mark.parametrize("minutes, expected", [
+    (590, ("fail", "fail")), (600, ("pass", "fail")), (1319, ("pass", "fail")), (1320, ("pass", "pass"))])
+def test_the_coverage_gates(clean_out, minutes, expected):
+    class Fake:
+        def local(self, at):
+            return datetime(2026, 1, 1) + timedelta(milliseconds=at)
+
+    def met(days):
+        return {d * 1440 + m: 10 for d in range(days) for m in range(minutes)}
+
+    assert ec.coverage([(Fake(), met(7))]) == expected                             # five whole days
+    assert ec.coverage([(Fake(), met(6))]) == ("insufficient", "insufficient")
+
+
+def test_too_few_full_days_fail_the_total_only(check):
+    from backend.src.database import engine
+
+    with engine.begin() as conn:
+        _plant_oura(conn)
+    _plant_ring(skip=(1080, 1260))                                                 # three hours a day off the finger
+    gates = check()
+    assert [k for k, v in gates.items() if v != "pass"] == [("ring", "covered_for_total"),
+                                                            ("verdict", "total_calories")]
+
+
+@pytest.mark.parametrize("ours, reverse, expected", [
+    (0.50, 0.48, "pass"), (0.50, 0.49, "insufficient"), (0.49, 0.50, "insufficient"), (0.48, 0.50, "fail"),
+    (0.29, 0.10, "fail"), (0.25, 0.24, "insufficient")])
+def test_the_order_gate_when_the_orders_are_close(clean_out, monkeypatch, ours, reverse, expected):
+    class Fake:
+        records, motion = [(0, (10, 20))], {}
+
+        def met(self, backwards):
+            return backwards
+
+    monkeypatch.setattr(ec, "shifts", lambda met, motion: (
+        [0.0] * ec.MAX_SHIFT + [reverse if met else ours] + [0.0] * ec.MAX_SHIFT, 5000))
+    assert ec.timing([Fake()]) == expected
 
 
 def test_records_that_overlap_fail_the_repeated_gate():
@@ -223,9 +313,10 @@ def test_the_document_states_the_limits_the_code_has():
     doc = (Path(__file__).resolve().parents[2] / "docs/dev/energy-check.md").read_text(encoding="utf-8")
     prefixes = r"(MIN|MAX|ACTIVE|TOTAL|ERA|TIMING|REST|WORKOUT)_\w+"
     limits = {k: v for k, v in vars(ec).items() if re.fullmatch(prefixes, k)}
-    assert len(limits) == 22
+    assert len(limits) == 23
     for name, value in limits.items():
         shown = " to ".join(str(v) for v in value) if isinstance(value, tuple) else str(value)
         assert f"| `{name}` | {shown} |" in doc, name
     assert ec.VERSION in doc and ec.MIN_COVERED == energy.MIN_COVERED_MIN
+    assert ec.MIN_FULL_COVERED == energy.FULL_COVERED_MIN and f"{energy.BOUT_SHARE_PCT} %" in doc
     assert derive.MET_MINUTE_MS == 60_000

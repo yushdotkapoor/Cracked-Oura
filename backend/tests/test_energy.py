@@ -59,6 +59,14 @@ def _minutes(*mets, start=T):
     ([5.0] * 6 + [1.0] * 3 + [5.0] * 6, []),                                    # three do: two bouts of six minutes
     ([3.0, 1.0, 1.0] * 5, []),                                                  # the mean must reach 3 MET as well
     ([4.0] * 10 + [1.0] * 5 + [6.0] * 12, [(0, 10, 4.0), (15, 27, 6.0)]),
+    # 80 % of a bout's minutes at 3 MET or more, a missing minute counting against it like an easy one:
+    ([3.0, None, None] * 3 + [3.0], []),                                        # values at minutes 0, 3, 6 and 9 only
+    ([9.0, 1.0, 1.0] * 3 + [9.0], []),                                          # the same minutes, easy between: 4.2
+    ([8.0, 1.0, 1.0] * 20, []),                                                 # one minute in three, mean 3.3 MET
+    ([4.0] * 4 + [None] + [4.0] * 3 + [1.0] + [4.0], [(0, 10, (32 + 1) / 9)]),  # 8 of 10
+    ([4.0] * 4 + [None] + [4.0] * 2 + [1.0] * 2 + [4.0], []),                   # 7 of 10
+    # A sparse tail does not cost the solid part: 20 of 20, then 2 of the tail's (22 of 26); a third makes 23 of 29.
+    ([4.0] * 20 + [None, None, 4.0] * 10, [(0, 26, 4.0)]),
 ])
 def test_bouts_by_hand(mets, expected):
     assert energy.bouts(_minutes(*mets)) == [
@@ -66,7 +74,8 @@ def test_bouts_by_hand(mets, expected):
 
 
 @pytest.mark.parametrize("change", [{"weight_kg": 29}, {"weight_kg": float("nan")}, {"height_cm": 1.75}, {"sex": "x"},
-                                    {"birth_year": 2010}, {"birth_year": 1900}, {"birth_year": None}])
+                                    {"birth_year": 2010}, {"birth_year": 1900}, {"birth_year": None},
+                                    {"birth_year": float("inf")}, {"weight_kg": 10 ** 400}])
 def test_a_profile_out_of_range_is_none(change):
     good = {"weight_kg": 70, "height_cm": 175, "birth_year": 1990, "sex": "male"}
     assert energy.make_profile(good, DAY) == P
@@ -141,7 +150,7 @@ def test_everything_is_hidden_until_shown(ring_days):
 
 def test_without_a_profile_calories_are_absent_and_workouts_are_not(ring_days):
     assert cli.main(["energy", "show", *energy.COMPONENTS]) == 0
-    assert _own() == {"active_calories": None, "total_calories": None, "workouts": [BOUT]}
+    assert _own() == {"active_calories": None, "total_calories": None, "covered_minutes": None, "workouts": [BOUT]}
     assert load_daily(["own.active_calories", "own.total_calories"], DAY, DAY).isna().all().all()
     page = app_view.today(DAY.isoformat(), None)
     assert not [t for s in page["sections"] if s["kind"] == "tiles" for t in s["items"] if t["id"].startswith("own.")]
@@ -153,30 +162,34 @@ def test_the_calories_of_a_whole_a_short_and_an_unfinished_day(ring_days):
     cli.main(["energy", "set-profile", *ARGS])
     cli.main(["energy", "show", "active_calories", "total_calories"])
     # 45 x 4 x 70 / 60 = 210; 1618.75 + 210 = 1828.75
-    assert _own() == {"active_calories": 210, "total_calories": 1829, "workouts": None}
-    # 12-04: 20 x 1 x 70 / 60 = 23.3, and it is over, because 12-05 has minutes.
-    assert _own(date(2026, 12, 4)) == {"active_calories": 23, "total_calories": 1642, "workouts": None}
+    assert _own() == {"active_calories": 210, "total_calories": 1829, "covered_minutes": 1440, "workouts": None}
+    # 12-04: 20 x 1 x 70 / 60 = 23.3. It is over, because 12-05 has minutes, but 11 hours make no total.
+    assert _own(date(2026, 12, 4)) == {"active_calories": 23, "total_calories": None, "covered_minutes": 660,
+                                       "workouts": None}
     # 12-05: 595 minutes are under the 600 a day needs. 12-01 is the cutover's day, 12-02 has no minutes.
-    assert _own(date(2026, 12, 5)) == dict.fromkeys(energy.COMPONENTS)
-    assert _own(date(2026, 12, 2)) == dict.fromkeys(energy.COMPONENTS)
+    assert _own(date(2026, 12, 5)) == dict.fromkeys((*energy.COMPONENTS, energy.COVERED))
+    assert _own(date(2026, 12, 2)) == dict.fromkeys((*energy.COMPONENTS, energy.COVERED))
     found = load_daily(["own.active_calories", "own.total_calories"], date(2026, 12, 1), date(2026, 12, 5))
     assert found["own.active_calories"].dropna().to_dict() == {DAY: 210, date(2026, 12, 4): 23}
 
 
-def test_the_last_day_has_no_total_until_it_is_over(ring_days):
+def test_a_total_needs_22_hours_and_a_day_that_is_over(ring_days):
     from backend.src.database import engine
 
     cli.main(["energy", "set-profile", *ARGS])
-    cli.main(["energy", "show", "active_calories", "total_calories"])
-    with engine.begin() as conn:
-        kept = conn.execute(text("SELECT * FROM ring_met_5min WHERE timestamp >= '2026-12-05'")).fetchall()
-        conn.execute(text("DELETE FROM ring_met_5min WHERE timestamp >= '2026-12-05'"))
-    try:
-        assert _own(date(2026, 12, 4)) == {"active_calories": 23, "total_calories": None, "workouts": None}
-    finally:
-        with engine.begin() as conn:
-            for r in kept:
-                conn.exec_driver_sql("INSERT INTO ring_met_5min VALUES (?, ?, ?, ?, ?, ?, ?)", tuple(r))
+    day, both = date(2026, 12, 8), list(energy.CALORIES)
+    with engine.connect() as conn:
+        def found():
+            return {k: v.to_dict() for k, v in energy.load(conn, both, day, day).items()}
+
+        _plant(conn, day, [1.0] * 1260 + [4.0] * 59 + [None])                  # 1319 minutes
+        _plant(conn, day + timedelta(days=1), [1.0] * 5)
+        assert found() == {"active_calories": {day: 206}, "total_calories": {}}      # 59 x 3 x 70 / 60 = 206.5
+        conn.execute(text("UPDATE ring_met_5min SET met4_x10 = 40 WHERE timestamp LIKE '2026-12-08 21:55%'"))
+        assert found() == {"active_calories": {day: 210}, "total_calories": {day: 1829}}
+        conn.execute(text("DELETE FROM ring_met_5min WHERE timestamp >= '2026-12-09'"))
+        assert found() == {"active_calories": {day: 210}, "total_calories": {}}
+        conn.rollback()
 
 
 def test_today_and_the_metric_screen_mark_them_as_ours(ring_days):
@@ -195,6 +208,13 @@ def test_today_and_the_metric_screen_mark_them_as_ours(ring_days):
     body = ring_days.get(f"/api/app/v1/metric/own.active_calories?end={DAY}").json()
     assert body["current"]["value"] == 210 and "not Oura's number" in body["description"]
     assert body["contributors"] == []
+    # A partly covered day says so, and is not called low. 11 hours: 660 minutes.
+    page = ring_days.get("/api/app/v1/today?day=2026-12-04").json()
+    tiles = {t["id"]: t for s in page["sections"] if s["kind"] == "tiles" for t in s["items"]}
+    active = tiles["own.active_calories"]
+    assert (active["display"], active["note"]) == ("23 kcal", "Our own estimate, from 11 h of data")
+    assert active["usual"] is active["baseline"] is active["diff"] is active["good"] is None
+    assert tiles["own.total_calories"]["value"] is None and tiles["own.total_calories"]["note"] == "Our own estimate"
     # A workout of Oura's on the day wins.
     detail = data_api.get_day(DAY.isoformat())
     detail["workouts"] = [{"id": "w", "activity": "running", "intensity": None, "start_time": "2026-12-03T18:00:00",
@@ -234,6 +254,40 @@ def test_a_bout_across_midnight_is_whole_and_belongs_to_its_first_day(ring_days)
             "average_heart_rate": None}]
         assert energy.workouts(conn, date(2026, 12, 7)) == []
         conn.rollback()
+
+
+def test_a_bout_s_heart_rate_is_weighted_ours_and_needs_80_percent_of_it(ring_days):
+    from backend.src.database import engine
+
+    start = datetime(2026, 12, 8, 10, 3)
+    with engine.connect() as conn:
+        def rate(minutes):
+            return energy._heart_rate(conn, start, start + minutes * MINUTE)
+
+        def plant(minute, bpm, ring):
+            conn.execute(text("INSERT INTO heart_rate VALUES (:t, :b, 'awake', :r)"),
+                         {"t": sql_datetime(datetime(2026, 12, 8, 10, minute)), "b": bpm, "r": ring})
+
+        plant(0, 100, 1)
+        plant(5, 160, 1)
+        plant(7, 30, None)                              # Oura's
+        assert rate(7) == 143                           # 10:03 to 10:10: (2 x 100 + 5 x 160) / 7 = 142.9
+        assert rate(8) == 143                           # 7 of 8 minutes, 88 %
+        assert rate(9) is None                          # 7 of 9 minutes, 78 %
+        conn.execute(text("DELETE FROM heart_rate WHERE ring_id IS NOT NULL AND timestamp >= '2026-12-08'"))
+        assert rate(7) is None
+        conn.rollback()
+
+
+@pytest.mark.parametrize("at, typed", [(1, ["7O.77"]), (3, ["17S"]), (5, ["19x90"]), (5, ["19", "77"]), (5, ["inf"]),
+                                       (7, ["mael"])])
+def test_a_mistyped_profile_is_refused_without_repeating_it(app, capsys, at, typed):
+    args = [[a] for a in ARGS]
+    args[at] = typed
+    assert cli.main(["energy", "set-profile", *(a for group in args for a in group)]) == 1
+    out = capsys.readouterr()
+    assert "The profile was not saved" in out.err and not any(t in out.out + out.err for t in typed)
+    assert energy.profile() is None
 
 
 def test_the_cli_never_repeats_the_profile(ring_days, capsys, caplog):

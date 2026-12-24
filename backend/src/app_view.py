@@ -21,7 +21,8 @@ Contract 1, for the app's decoder:
   id "own.<kind>_score", the label "Sleep (own)" or "Readiness (own)", its own usual range, and two more keys:
   "source": "own" and "note", why it is missing or that it is calibrating (else null). Oura's scores have neither key.
 - Our own calories and detected workouts (energy.py, only once the owner shows them) are two more tiles, ids
-  "own.active_calories" and "own.total_calories" with the note OWN_NOTE, and workouts items with "source": "own"
+  "own.active_calories" and "own.total_calories" with the note OWN_NOTE (active calories of a partly covered day
+  also say from how many hours, and are not compared with the usual range), and workouts items with "source": "own"
   and OWN_NOTE in their label. Workouts of Oura's on the day win: ours are then left out.
 - An answer is at most MAX_ANSWER_BYTES. Imported text (tag and workout names, and the sentences insights builds
   from them) is cut to MAX_LABEL or MAX_SENTENCE, ending in "…". If the answer is still over, a section of
@@ -479,6 +480,8 @@ def _tiles(detail: dict, base: Dict[str, dict], day: date) -> dict:
     metrics, items = detail["metrics"], []
     own = {f"own.{k}": v for k, v in (detail.get("own_energy") or {}).items() if f"own.{k}" in base}
     metrics = {**metrics, **own}
+    covered = (detail.get("own_energy") or {}).get(energy.COVERED)
+    partly = covered is not None and covered < energy.FULL_COVERED_MIN
     for tid in (*TODAY_TILES, *own):
         fallback = TILE_FALLBACK.get(tid)
         source = fallback if metrics.get(tid) is None and fallback and metrics.get(fallback) is not None else tid
@@ -488,6 +491,9 @@ def _tiles(detail: dict, base: Dict[str, dict], day: date) -> dict:
         if all(v is None for v in spark["v"]):
             continue  # no value in 30 days (e.g. stages, breath or steps on a ring-only day)
         info, value, b = _info(tid), metrics.get(source), base.get(source)
+        note = "From raw readings" if source != tid else OWN_NOTE if tid in own else None
+        if tid == "own.active_calories" and partly:  # no comparison: missing hours are not a quiet day
+            note, b = f"{OWN_NOTE}, from {covered // 60} h of data", None
         info_source = _info(source)
         low, high = (b["low"], b["high"]) if b else (None, None)
         items.append({
@@ -498,8 +504,7 @@ def _tiles(detail: dict, base: Dict[str, dict], day: date) -> dict:
             "diff": diff_from_usual(info_source, value, b and b["baseline"]),
             "baseline": b and b["baseline"], "low": low, "high": high,
             "usual": format_range(info, low, high) if low is not None and high is not None else None,
-            "good": b and b["good"], "note": "From raw readings" if source != tid else OWN_NOTE if tid in own else None,
-            "spark": spark,
+            "good": b and b["good"], "note": note, "spark": spark,
         })
     fallback = "; ".join(f"{t['label']} {t['display']}" for t in items) or "No key metrics for this day."
     return {"kind": "tiles", "fallback": fallback, "items": items}

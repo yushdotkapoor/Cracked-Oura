@@ -258,6 +258,7 @@ class ChunkRows:
     5-minute bin holding a 0x46 or 0x47 record; worn_mask bit i is minute i of the bin, known_mask and
     motion15_mask bit k are 30-s slot k.
     met: (local timestamp, MET x 10 of minutes 0 to 4 or None), one per 5-minute bin with at least one value.
+    met_error: the class name of what _met_rows raised (met is then empty), else None.
     """
 
     heart_rate: list[tuple[datetime, int, str]] = field(default_factory=list)
@@ -267,6 +268,7 @@ class ChunkRows:
     activity: list[tuple[datetime, int, int, int, int, int, int]] = field(default_factory=list)
     met: list[tuple[datetime, Optional[int], Optional[int], Optional[int], Optional[int], Optional[int]]] = field(
         default_factory=list)
+    met_error: Optional[str] = None
 
 
 def half_up(value: Union[int, Fraction]) -> int:
@@ -752,11 +754,17 @@ def derive(samples: Sequence[Sample], tz: TimezoneMap, serial: str,
                      ibi, ibi_starts)
         for start_ms, end_ms in windows
     ]
+    met, met_error = [], None
+    try:
+        met = _met_rows(ordered, tz, interval)
+    except Exception as e:  # these rows feed estimates only: their failure must not hold back the others
+        met_error = e.__class__.__name__
     return ChunkRows(
         heart_rate=_heart_rate_rows(ordered, pairs, windows, tz, interval, ibi),
         temperature=_temperature_rows(ordered, tz, interval),
         ring_battery=_battery_rows(ordered, tz, interval),
         sessions=sessions,
         activity=_activity_rows(ordered, tz, interval),
-        met=_met_rows(ordered, tz, interval),
+        met=met,
+        met_error=met_error,
     )

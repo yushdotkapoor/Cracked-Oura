@@ -40,14 +40,32 @@ profile. Each applies at once. Without a profile there are no calories; workouts
   Am J Clin Nutr 51:241-247, [doi 10.1093/ajcn/51.2.241](https://doi.org/10.1093/ajcn/51.2.241).
 - **One MET** is 1 kcal per kg and hour, so a minute at M MET costs (M - 1) x kg / 60 kcal above rest. Ainsworth et
   al. 2011, [doi 10.1249/MSS.0b013e31821ece12](https://doi.org/10.1249/MSS.0b013e31821ece12).
-- **Active calories** add that up over the minutes at 1.5 MET or more, the upper edge of sedentary behaviour (Tremblay
-  et al. 2017, [doi 10.1186/s12966-017-0525-8](https://doi.org/10.1186/s12966-017-0525-8)) and the one Oura's
-  [help page](https://support.ouraring.com/hc/en-us/articles/360025576833) names.
-- **Total calories** are a whole day's resting energy plus that cost over every minute above 1 MET. The day must be over.
+- **Active calories** add that up over the minutes at 1.5 MET or more. The level is our choice: it is the upper edge of
+  sedentary behaviour (Tremblay et al. 2017,
+  [doi 10.1186/s12966-017-0525-8](https://doi.org/10.1186/s12966-017-0525-8)) and the one Oura's
+  [help page](https://support.ouraring.com/hc/en-us/articles/360025576833) names. On a day with less than 22 hours of
+  data, the tile says how many hours the number comes from.
+- **Total calories** are a whole day's resting energy plus that cost over every minute above 1 MET. A minute without a
+  value counts as rest, so a total is shown only when the day is over and has 1320 minutes (22 hours) with a value.
 - **A workout** is 10 minutes or more at 3 MET or more, interrupted by at most 2 minutes at a time (Troiano et al. 2008,
-  [doi 10.1249/mss.0b013e31815a51b3](https://doi.org/10.1249/mss.0b013e31815a51b3)), with a mean of 3 MET or more. Its
-  heart rate is the mean of the ring's own 5-minute values. The type of activity is not guessed.
-- A day needs 600 minutes with a value.
+  [doi 10.1249/mss.0b013e31815a51b3](https://doi.org/10.1249/mss.0b013e31815a51b3)). Two rules are ours: at least
+  80 % of its minutes have a value of 3 MET or more, so a missing minute counts against it, and the mean of its values
+  is 3 MET or more. When a longer stretch breaks these rules, its best part that keeps them counts. Its heart rate is the
+  mean of the ring's own 5-minute values, shown only when they cover at least 80 % of it. The type of activity is not
+  guessed.
+- Active calories need 600 minutes with a value.
+
+## Before the first run
+
+The update that brings this check decodes all of the ring's data again once. Wait for that before you run this check or
+`score_agreement`. This command shows it:
+
+```
+backend/venv/bin/python -m backend.src.cli ring status
+```
+
+It is finished when the ring's `decode` line says `version 5, idle` and `last error none`, and the line below it
+`failed chunks none`. If it says another version or `pending`, wait a minute and look again.
 
 ## The limits, fixed before any result was seen (energy-check-1)
 
@@ -55,7 +73,9 @@ If a limit or a formula is changed after a run, that run no longer counts: the c
 changed is judged on days that were not looked at.
 
 **Oura-era days.** Our formulas run on Oura's own minute values and are compared with Oura's results, so only the
-formulas are tested, not the ring's records.
+formulas are tested, not the ring's records. These days include the ones the evaluation of our activity score holds
+back. That is allowed: the formulas are published and fixed, nothing is tuned on these days, and only the agreement of
+calories and workouts is printed, nothing about a score. A total is compared only on days with 1320 minutes.
 
 | Limit | Value | Why |
 |---|---|---|
@@ -71,7 +91,8 @@ formulas are tested, not the ring's records.
 | `MIN_FOUND_PCT` | 70 | Yoga or weights stay below 3 MET and cannot be found this way; most walks, runs and rides must be. |
 | `MIN_CONFIRMED_PCT` | 50 | At least half of what we would show is a workout to Oura too. Brisk walks Oura leaves out are the rest. |
 
-**Ring days.** The ring's own records. All four gates count for each verdict.
+**Ring days.** The ring's own records. The gates count for each verdict, but `covered_for_total` only for the total
+calories'.
 
 | Limit | Value | Why |
 |---|---|---|
@@ -79,13 +100,14 @@ formulas are tested, not the ring's records.
 | `REST_MET` | 0.9 to 1.1 | Rest is 1 MET by definition. The byte's scale is known from an older ring only; this is its test on this one. |
 | `MIN_RING_DAYS` | 5 | Whole days. The first and the last day are cut off and left out. |
 | `MIN_COVERED` | 600 | The minutes a day needs. If the median day has fewer, most days would show nothing. |
+| `MIN_FULL_COVERED` | 1320 | The same for total calories: 22 hours. Two hours a day are left to charge the ring and to wash. Two missing hours spent at 2 MET take 140 kcal off a total of about 2,100 (70 kg), 7 %, under the 10 % the total is allowed; at rest they take off nothing. |
 | `MAX_REPEATED_PCT` | 10 | Values for a minute that has one. Rounding gives a few; more means that a byte is not one minute. |
 | `TIMING_DAYS` | 28 | The newest days, enough minutes and quick to compute. |
 | `MAX_SHIFT` | 15 | A record holds at most 13 minutes on a Ring 4; a time taken at the wrong end shows within 15. |
 | `MIN_TIMING_MINUTES` | 2000 | Under two days of minutes the correlations below are too loose to compare. |
 | `MIN_TIMING_R` | 0.3 | Two measures of one movement must agree at least moderately, else the best shift means nothing. |
 | `MAX_BEST_SHIFT` | 1 | Record times are interpolated, and the 30 s a motion record covers may lie before or after its time. |
-| `MIN_ORDER_MARGIN` | 0.02 | About twice the error of a correlation over 10,000 minutes. Not used when each record holds one value. |
+| `MIN_ORDER_MARGIN` | 0.02 | About twice the error of a correlation over 10,000 minutes. Closer than this, either way, the result is `insufficient`; the reverse order better by this much is a `fail`. Not used when each record holds one value. |
 
 ## Reading the timing lines
 

@@ -961,7 +961,7 @@ def test_end_ownership_validation(env):
     end_refused("already_ended", NOW - HOUR, force=True)
 
 
-@pytest.mark.parametrize("table", ["heart_rate", "temperature", "ring_battery", "sleep_session"])
+@pytest.mark.parametrize("table", ["heart_rate", "temperature", "ring_battery", "ring_met_5min", "sleep_session"])
 def test_end_ownership_needs_force_when_decoded_rows_lie_after_the_end(env, table):
     cutover = CREATED + 5 * DAY
     ring_id = prepared_ring(cutover)
@@ -976,6 +976,8 @@ def test_end_ownership_needs_force_when_decoded_rows_lie_after_the_end(env, tabl
         elif table == "ring_battery":
             conn.execute("INSERT INTO ring_battery (timestamp, level, charging, in_charger, ring_id) "
                          "VALUES (?, 50, 0, 0, ?)", (at, ring_id))
+        elif table == "ring_met_5min":
+            conn.execute("INSERT INTO ring_met_5min (timestamp, met0_x10, ring_id) VALUES (?, 10, ?)", (at, ring_id))
         else:
             conn.execute("INSERT INTO sleep_session (id, day, bedtime_start) VALUES (?, '2027-01-10', ?)",
                          (f"ring-{SERIAL}-1799582400", at))

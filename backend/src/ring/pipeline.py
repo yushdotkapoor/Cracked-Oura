@@ -747,6 +747,13 @@ class _Run:
             activity=[r for r in rows.activity if lo <= r[0] < hi],
             met=[r for r in rows.met if lo <= r[0] < hi],
         )
+        # A failure in _met_rows is an error row of each 0x50 record of this chunk; a neighbouring chunk, which loads
+        # some of them too, neither writes nor clears it.
+        met_records = {s.record_id: lo <= self.local(s.unix_ms) < hi for s in samples
+                       if isinstance(s.decoded, layouts.ActivityMet)}
+        if rows.met_error is not None:
+            errors.update({i: rows.met_error for i, own in met_records.items() if own})
+        decoded_ok = [i for i in decoded_ok if i not in errors and met_records.get(i, True)]
         return kept, errors, decoded_ok
 
     def write_chunk(self, k: int, rows: derive.ChunkRows, errors: Dict[int, str], decoded_ok: List[int]) -> None:

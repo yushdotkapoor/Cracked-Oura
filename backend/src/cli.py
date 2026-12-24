@@ -1923,18 +1923,20 @@ def _add_own_scores_command(commands) -> None:
 
 
 def _cmd_energy(args: argparse.Namespace) -> int:
+    from dataclasses import asdict
     from datetime import date
 
     from backend.src import energy
     from backend.src.config import config_manager
 
     if args.action == "set-profile":
-        given = {k: getattr(args, k) for k in ("weight_kg", "height_cm", "birth_year", "sex")}
-        if energy.make_profile(given, date.today()) is None:  # the values are never repeated
-            return _error("The profile was not saved: weight must be {}-{} kg, height {}-{} cm, and the age {}-{} (the "
-                          "resting-energy formula is for adults).".format(*energy.WEIGHT_KG, *energy.HEIGHT_CM,
-                                                                          *energy.AGE))
-        config_manager.set_fields(**{energy.PROFILE_KEY: given})
+        given = {k: " ".join(getattr(args, k)) for k in ("weight_kg", "height_cm", "birth_year", "sex")}
+        profile = energy.make_profile(given, date.today())
+        if profile is None:  # the values are never repeated
+            return _error("The profile was not saved: weight must be {}-{} kg, height {}-{} cm, the age {}-{} (the "
+                          "resting-energy formula is for adults), and sex male or female.".format(
+                              *energy.WEIGHT_KG, *energy.HEIGHT_CM, *energy.AGE))
+        config_manager.set_fields(**{energy.PROFILE_KEY: asdict(profile)})
     elif args.action == "clear-profile":
         config_manager.set_fields(**{energy.PROFILE_KEY: None})
     elif args.action != "status":
@@ -1955,10 +1957,10 @@ def _add_energy_command(commands) -> None:
     actions = energy.add_subparsers(dest="action", required=True, metavar="action")
     actions.add_parser("status", help="whether a profile is set, and what is shown")
     save = actions.add_parser("set-profile", help="store the profile the calories need, in this data directory only")
-    save.add_argument("--weight-kg", type=float, required=True)
-    save.add_argument("--height-cm", type=float, required=True)
-    save.add_argument("--birth-year", type=int, required=True)
-    save.add_argument("--sex", choices=("male", "female"), required=True, help="which constant the formula takes")
+    # Plain words, checked by make_profile: argparse's own errors would repeat a mistyped value.
+    for option, text in (("--weight-kg", "kilograms"), ("--height-cm", "centimetres"), ("--birth-year", "four digits"),
+                         ("--sex", "male or female: which constant the formula takes")):
+        save.add_argument(option, nargs="+", required=True, metavar="VALUE", help=text)
     actions.add_parser("clear-profile", help="forget the profile")
     for action in ("show", "hide"):
         change = actions.add_parser(action, help=f"{action} components in the day view")

@@ -130,6 +130,39 @@ def test_decoding_0x50_changes_no_other_row_and_no_score(env, monkeypatch):  # n
     ring.check()                                                      # incremental equals a decode from scratch
 
 
+def test_a_failure_in_the_met_rows_holds_back_nothing_else(env, monkeypatch):  # noqa: F811
+    """_met_rows raises in every chunk of 16 nights: every other row is as without the failure, no chunk fails, and
+    each 0x50 record has an error row, also one that a neighbouring chunk loads as well. The next decode clears them."""
+    from backend.src.ring import derive
+
+    syn = synthetic("plain", 10, nights=16)
+    ring = synthetic_ring("plain")
+    replay(syn, ring, planned(syn, "plan", 10), group=1000, check=False)
+    stamps = [r[0] for r in rows("SELECT ring_ms FROM ring_record WHERE ring_id = ? AND tag = ? ORDER BY ring_ms",
+                                 (ring.id, layouts.TAG_MOTION))][::26]
+    ring.upload([wrec(at, layouts.TAG_ACTIVITY_MET, layouts.encode_activity_met([12] * 13)) for at in stamps])
+    ring.run()
+    good, met_rows = _everything_else(ring), rows("SELECT * FROM ring_met_5min ORDER BY timestamp")
+    errors = "SELECT DISTINCT r.tag, e.error FROM ring_decode_error e JOIN ring_record r ON r.id = e.record_id"
+    before = rows(errors)
+    assert met_rows and layouts.TAG_ACTIVITY_MET not in dict(before)
+
+    def broken(*args):
+        raise ZeroDivisionError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(derive, "_met_rows", broken)
+        report = ring.reference()
+        assert report.chunks_written > 2 and not report.chunks_failed
+        assert _everything_else(ring) == good
+        assert rows("SELECT COUNT(*) FROM ring_met_5min") == [(0,)]
+        assert (layouts.TAG_ACTIVITY_MET, "ZeroDivisionError") in rows(errors)
+        assert rows("SELECT COUNT(*) FROM ring_decode_error WHERE error = 'ZeroDivisionError'") == rows(
+            "SELECT COUNT(*) FROM ring_record WHERE tag = ?", (layouts.TAG_ACTIVITY_MET,))   # the generator sends a few
+    ring.reference()
+    assert rows(errors) == before and rows("SELECT * FROM ring_met_5min ORDER BY timestamp") == met_rows
+
+
 def test_a_later_0x50_upload_is_decoded_incrementally(env):  # noqa: F811
     syn = synthetic("plain", 2)
     ring = synthetic_ring("plain")
