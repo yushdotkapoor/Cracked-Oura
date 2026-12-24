@@ -961,7 +961,7 @@ def test_end_ownership_validation(env):
     end_refused("already_ended", NOW - HOUR, force=True)
 
 
-@pytest.mark.parametrize("table", ["heart_rate", "temperature", "ring_battery", "sleep_session"])
+@pytest.mark.parametrize("table", ["heart_rate", "temperature", "ring_battery", "ring_met_5min", "sleep_session"])
 def test_end_ownership_needs_force_when_decoded_rows_lie_after_the_end(env, table):
     cutover = CREATED + 5 * DAY
     ring_id = prepared_ring(cutover)
@@ -976,6 +976,8 @@ def test_end_ownership_needs_force_when_decoded_rows_lie_after_the_end(env, tabl
         elif table == "ring_battery":
             conn.execute("INSERT INTO ring_battery (timestamp, level, charging, in_charger, ring_id) "
                          "VALUES (?, 50, 0, 0, ?)", (at, ring_id))
+        elif table == "ring_met_5min":
+            conn.execute("INSERT INTO ring_met_5min (timestamp, met0_x10, ring_id) VALUES (?, 10, ?)", (at, ring_id))
         else:
             conn.execute("INSERT INTO sleep_session (id, day, bedtime_start) VALUES (?, '2027-01-10', ?)",
                          (f"ring-{SERIAL}-1799582400", at))
@@ -1090,8 +1092,8 @@ RING_OBJECT_KEYS = {
 }
 DECODE_KEYS = {
     "version", "pending", "last_ok_at_ms", "last_error", "undated_records", "outside_interval_records",
-    "approx_dated_records", "ambiguous_records", "collided_rows", "failed_records", "failed_chunks",
-    "undated_windows", "far_windows", "dropped_anchors",
+    "approx_dated_records", "ambiguous_records", "collided_rows", "failed_records", "failed_met_records",
+    "failed_chunks", "undated_windows", "far_windows", "dropped_anchors",
 }
 
 
@@ -1109,8 +1111,8 @@ def test_ring_object_of_an_authorised_ring(env):
         "export_rows_after_cutover": 0,
         "decode": {"version": 0, "pending": False, "last_ok_at_ms": None, "last_error": None, "undated_records": 0,
                    "outside_interval_records": 0, "approx_dated_records": 0, "ambiguous_records": 0,
-                   "collided_rows": 0, "failed_records": 0, "failed_chunks": [], "undated_windows": 0,
-                   "far_windows": 0, "dropped_anchors": 0},
+                   "collided_rows": 0, "failed_records": 0, "failed_met_records": 0, "failed_chunks": [],
+                   "undated_windows": 0, "far_windows": 0, "dropped_anchors": 0},
         "reset_at_ms": None, "reset_device": None, "repair_device": None, "reset_allowed_until_ms": None,
         "reset_allowed_device": None, "reset_allowed_to_device": None, "clean_before_ms": None,
         "server_now_ms": NOW,
@@ -1181,7 +1183,7 @@ def test_records_24h_uses_the_server_clock_by_default(env, monkeypatch):
 
 def test_the_decode_counters_appear_and_failed_records_counts_only_this_ring(env):
     ring_id = register()
-    ingest([rec(1), rec(2), rec(3)])
+    ingest([rec(1), rec(2, tag=0x50), rec(3, tag=0x50)])
     with tx() as conn:
         store.end_ownership(conn, SERIAL, CREATED + 2 * HOUR, NOW, force=False)
     other_id = register(OTHER, now=CREATED + 3 * HOUR)
@@ -1202,8 +1204,8 @@ def test_the_decode_counters_appear_and_failed_records_counts_only_this_ring(env
     assert ring_object()["decode"] == {
         "version": 4, "pending": False, "last_ok_at_ms": 111, "last_error": "busy", "undated_records": 1,
         "outside_interval_records": 2, "approx_dated_records": 3, "ambiguous_records": 4, "collided_rows": 5,
-        "failed_records": 2, "failed_chunks": ["2027-01-02", "2027-01-09"], "undated_windows": 6, "far_windows": 7,
-        "dropped_anchors": 9,
+        "failed_records": 2, "failed_met_records": 1, "failed_chunks": ["2027-01-02", "2027-01-09"],
+        "undated_windows": 6, "far_windows": 7, "dropped_anchors": 9,
     }
     assert ring_object(OTHER)["decode"]["failed_records"] == 2
     assert ring_object(OTHER)["decode"]["collided_rows"] == 0

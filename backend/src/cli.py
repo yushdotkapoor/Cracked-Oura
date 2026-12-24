@@ -50,6 +50,13 @@ Our own sleep and readiness scores and activity measurements in the day view (hi
     python -m backend.src.cli own-scores show sleep readiness  Show them
     python -m backend.src.cli own-scores hide sleep            Hide them again
 
+Our own calories and detected workouts (docs/dev/energy-check.md; hidden until shown, no calories without a profile):
+    python -m backend.src.cli energy status                    Whether a profile is set, and what is shown
+    python -m backend.src.cli energy set-profile --weight-kg W --height-cm H --birth-year Y --sex male|female
+    python -m backend.src.cli energy clear-profile             Forget the profile
+    python -m backend.src.cli energy show active_calories total_calories workouts   Show what the check passed
+    python -m backend.src.cli energy hide workouts             Hide it again
+
 Set CRACKED_OURA_DATA_DIR to manage a data directory other than the default one.
 """
 import argparse
@@ -1258,7 +1265,8 @@ def _ring_lines(ring: Dict[str, Any], now_ms: int) -> List[str]:
               f"                  undated {decode.get('undated_records', 0)}, approximately dated "
               f"{decode.get('approx_dated_records', 0)}, failed records {decode.get('failed_records', 0)}, "
               f"failed chunks {', '.join(failed_chunks) if failed_chunks else 'none'}, "
-              f"dropped anchors {decode.get('dropped_anchors', 0)}"]
+              f"dropped anchors {decode.get('dropped_anchors', 0)}",
+              f"                  activity records without MET values {decode.get('failed_met_records') or 'none'}"]
     if key.get("escrowed"):
         offline = "confirmed" if key.get("offline_copy_confirmed") else "not confirmed"
         proven = "proven" if key.get("verified") else "not yet proven"
@@ -1915,6 +1923,53 @@ def _add_own_scores_command(commands) -> None:
     own.set_defaults(func=_cmd_own_scores)
 
 
+def _cmd_energy(args: argparse.Namespace) -> int:
+    from dataclasses import asdict
+    from datetime import date
+
+    from backend.src import energy
+    from backend.src.config import config_manager
+
+    if args.action == "set-profile":
+        given = {k: " ".join(getattr(args, k)) for k in ("weight_kg", "height_cm", "birth_year", "sex")}
+        profile = energy.make_profile(given, date.today())
+        if profile is None:  # the values are never repeated
+            return _error("The profile was not saved: weight must be {}-{} kg, height {}-{} cm, the age {}-{} (the "
+                          "resting-energy formula is for adults), and sex male or female.".format(
+                              *energy.WEIGHT_KG, *energy.HEIGHT_CM, *energy.AGE))
+        config_manager.set_fields(**{energy.PROFILE_KEY: asdict(profile)})
+    elif args.action == "clear-profile":
+        config_manager.set_fields(**{energy.PROFILE_KEY: None})
+    elif args.action != "status":
+        current, named = energy.shown(), set(args.components)
+        wanted = current | named if args.action == "show" else current - named
+        config_manager.set_fields(**{energy.CONFIG_KEY: [k for k in energy.COMPONENTS if k in wanted]})
+    print(f"Profile:         {'set' if energy.profile() else 'not set'}")
+    shown = energy.shown()
+    for kind in energy.COMPONENTS:
+        print(f"{kind.replace('_', ' ').capitalize() + ':':<16} {'shown' if kind in shown else 'hidden'}")
+    return 0
+
+
+def _add_energy_command(commands) -> None:
+    from backend.src.energy import COMPONENTS
+
+    energy = commands.add_parser("energy", help="our own calories and detected workouts: the profile, show and hide")
+    actions = energy.add_subparsers(dest="action", required=True, metavar="action")
+    actions.add_parser("status", help="whether a profile is set, and what is shown")
+    save = actions.add_parser("set-profile", help="store the profile the calories need, in this data directory only")
+    # Plain words, checked by make_profile: argparse's own errors would repeat a mistyped value.
+    for option, text in (("--weight-kg", "kilograms"), ("--height-cm", "centimetres"), ("--birth-year", "four digits"),
+                         ("--sex", "male or female: which constant the formula takes")):
+        save.add_argument(option, nargs="+", required=True, metavar="VALUE", help=text)
+    actions.add_parser("clear-profile", help="forget the profile")
+    for action in ("show", "hide"):
+        change = actions.add_parser(action, help=f"{action} components in the day view")
+        change.add_argument("components", nargs="+", choices=COMPONENTS, metavar="component",
+                            help=f"one or more of: {', '.join(COMPONENTS)}")
+    energy.set_defaults(func=_cmd_energy)
+
+
 def _add_app_commands(commands) -> None:
     app = commands.add_parser("app", help="the phone app's screens")
     app_commands = app.add_subparsers(dest="app_command", required=True, metavar="app-command")
@@ -2108,6 +2163,7 @@ def main(argv=None) -> int:
     _add_import_retry_command(commands)
     _add_app_commands(commands)
     _add_own_scores_command(commands)
+    _add_energy_command(commands)
 
     args = parser.parse_args(argv)
     try:

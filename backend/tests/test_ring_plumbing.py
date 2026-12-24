@@ -31,7 +31,7 @@ RING_TABLES = {
     "ring_device", "ring_upload_batch", "ring_record", "ring_phone_anchor", "ring_timezone",
     "ring_decode_state", "ring_decode_error",
 }
-DECODED_TABLES = {"ring_activity_5min"}  # derived readings, created by create_all (own-scores WP-OS10)
+DECODED_TABLES = {"ring_activity_5min", "ring_met_5min"}  # derived readings, created by create_all
 PROVENANCE_COLUMNS = {"heart_rate.ring_id", "temperature.ring_id", "ring_battery.ring_id"}
 
 # The schema a database had when made by main at 3bfbbf8 (before this package): Base.metadata.create_all

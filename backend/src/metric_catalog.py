@@ -40,7 +40,8 @@ class Metric:
     decimals: int = 0
     description: str = ""
     kind: str = "number"  # number | score | duration | time_of_day | ordinal
-    # An own score (own_scores.py): looked up by id only, never in a catalogue-wide loop (those use SHARED).
+    # An own score or estimate (own_scores.py, energy.py): looked up by id only, never in a catalogue-wide loop (those
+    # use SHARED).
     own: bool = False
 
     def to_dict(self) -> dict:
@@ -59,6 +60,8 @@ def _scores(category: str, table: str, keys: Dict[str, str]) -> List[Metric]:
 RAW_TABLE = "raw"
 # ... and these by own_scores.load: our own scores, computed on read from ring nights and never stored.
 OWN_TABLE = "own"
+# ... and these by energy.load: our own calories, computed on read from the ring's MET minutes and the owner's profile.
+ENERGY_TABLE = "energy"
 
 _METRICS: List[Metric] = [
     # --- Scores ---
@@ -164,6 +167,14 @@ _METRICS: List[Metric] = [
            description="Computed by Cracked Oura from the ring's own data; not Oura's score and not on its scale"),
     Metric("own.activity_score", "Activity score (own)", "", "own", OWN_TABLE, "activity_score", kind="score",
            own=True, description="Not computed yet"),
+    # --- Own calories (energy.py): only while the owner shows them ---
+    Metric("own.active_calories", "Active calories (own estimate)", "kcal", "own", ENERGY_TABLE, "active_calories",
+           own=True, description="Estimated by Cracked Oura from the ring's activity records and your weight; not "
+                                 "Oura's number"),
+    Metric("own.total_calories", "Total calories (own estimate)", "kcal", "own", ENERGY_TABLE, "total_calories",
+           higher_is_better=None, own=True,
+           description="Estimated by Cracked Oura: resting energy from your profile (Mifflin-St Jeor) plus what the "
+                       "ring's activity records add; not Oura's number"),
 ]
 
 CATALOG: Dict[str, Metric] = {m.id: m for m in _METRICS}
@@ -280,10 +291,11 @@ def load_daily(metric_ids: Iterable[str], start: date, end: date, engine: Option
     with engine.connect() as conn:
         for table, ms in by_table.items():
             columns = {m.column for m in ms}
-            if table in (RAW_TABLE, OWN_TABLE):
-                from backend.src import own_scores, raw_metrics
+            if table in (RAW_TABLE, OWN_TABLE, ENERGY_TABLE):
+                from backend.src import energy, own_scores, raw_metrics
 
-                computed = (raw_metrics if table == RAW_TABLE else own_scores).load(conn, columns, start, end)
+                source = {RAW_TABLE: raw_metrics, OWN_TABLE: own_scores, ENERGY_TABLE: energy}[table]
+                computed = source.load(conn, columns, start, end)
                 for m in ms:
                     values = computed.get(m.column)
                     if values is not None and not values.empty:

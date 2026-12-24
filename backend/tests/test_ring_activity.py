@@ -160,7 +160,7 @@ def test_the_version_bump_re_derives_sessions_as_ring_motion_2(env, monkeypatch)
     """A ring decoded as version 2 (no 0x72 decoder, sessions ring-motion-1), then version 3: every chunk re-derives,
     so the sessions say ring-motion-2. The synthetic ring writes a 0x47 in every slot, so its random 0x72 bodies fill
     nothing: every row, activity included, is otherwise byte-identical."""
-    assert layouts.DECODER_VERSION == 4 and derive.SLEEP_ALGORITHM_VERSION == "ring-motion-2"
+    assert layouts.DECODER_VERSION == 5 and derive.SLEEP_ALGORITHM_VERSION == "ring-motion-2"
     syn = synthetic("plain", 2)
     ring = synthetic_ring("plain")
     v3 = {t: f for t, f in layouts._DECODERS.items() if t != layouts.TAG_IBI_AMPLITUDE}
@@ -252,7 +252,7 @@ def test_the_interval_end_check_sees_an_activity_row(env):
         assert not store._has_decoded_rows_from(c, ring.id, ring.serial, datetime.fromisoformat(newest))
 
 
-@pytest.mark.parametrize("table", ["ring_activity_5min"])
+@pytest.mark.parametrize("table", ["ring_activity_5min", "ring_met_5min"])
 def test_the_table_is_in_the_rehearsal_and_test_lists(table):
     from conftest import _DATA_TABLES
 

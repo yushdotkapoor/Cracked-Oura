@@ -195,6 +195,20 @@ class RingActivity5Min(Base):
     ring_id: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class RingMet5Min(Base):
+    """One UTC-aligned 5-min bin of the ring's per-minute MET (0x50, METRICS-2); written by the ring decoder only."""
+    __tablename__ = "ring_met_5min"
+
+    timestamp: Mapped[datetime] = mapped_column(DateTime, primary_key=True)  # local start of the bin
+    # MET x 10 of minutes 0 to 4 of the bin; null = the ring sent no value for that minute.
+    met0_x10: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    met1_x10: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    met2_x10: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    met3_x10: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    met4_x10: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    ring_id: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class RingBattery(Base):
     __tablename__ = "ring_battery"
 

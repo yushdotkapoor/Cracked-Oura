@@ -809,6 +809,19 @@ def test_status_shows_the_last_upload_count_only_above_zero(env, capsys, monkeyp
     assert f"  last upload     {cli._when(NOW)} by phone\n" in out and "0 records" not in out
 
 
+def test_status_counts_the_activity_records_without_met_values(env, capsys, monkeypatch):
+    ring_id = registered()
+    assert "  activity records without MET values none\n" in status_run(capsys, monkeypatch)
+    ingest([rec(1000), rec(2000)])
+    with tx() as conn:
+        conn.execute("UPDATE ring_record SET tag = 80 WHERE ring_id = ? AND ring_ms = 2000", (ring_id,))
+        conn.execute("INSERT INTO ring_decode_error (record_id, decoder_version, error) "
+                     "SELECT id, 5, 'KeyError' FROM ring_record WHERE ring_id = ?", (ring_id,))
+    out = status_run(capsys, monkeypatch)
+    assert "failed records 3," in out                       # registered() stored one too
+    assert "  activity records without MET values 1\n" in out
+
+
 def test_status_with_no_role_is_an_error(env, capsys, monkeypatch):
     env.set_role(None)
     r = run(capsys, monkeypatch, "ring", "status")

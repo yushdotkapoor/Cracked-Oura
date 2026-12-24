@@ -55,6 +55,7 @@ import pytest
 
 from backend.src.ring import layouts
 from backend.src.ring.layouts import (
+    ActivityMet,
     DECODED_TAGS,
     DECODER_VERSION,
     Battery,
@@ -96,10 +97,11 @@ RESULT_TYPES = {
     0x61: Battery,
     0x72: SleepAcm,
     0x60: IbiAmplitude,
+    0x50: ActivityMet,
 }
 TEMPERATURE_TAGS = [(0x46, Temperatures), (0x75, SleepTemperatures)]
 # Design F1, "Not decoded (stored raw)".
-NOT_DECODED_TAGS = [0x41, 0x45, 0x53, 0x69, 0x7e, 0x7f, 0x8b, 0x50]
+NOT_DECODED_TAGS = [0x41, 0x45, 0x53, 0x69, 0x7e, 0x7f, 0x8b]
 
 
 @pytest.fixture(autouse=True)
@@ -127,12 +129,13 @@ def _raises_layout(tag: int, body: bytes) -> LayoutError:
 # Module contract
 
 
-def test_decoder_version_is_4():
-    # 2: ring_activity_5min (own-scores 3.8); 3: 0x72 for ring-motion-2; 4: 0x60 for night heart rate (WP-E)
-    assert DECODER_VERSION == 4
+def test_decoder_version_is_5():
+    # 2: ring_activity_5min (own-scores 3.8); 3: 0x72 for ring-motion-2; 4: 0x60 for night heart rate (WP-E);
+    # 5: 0x50 for ring_met_5min (METRICS-2)
+    assert DECODER_VERSION == 5
 
 
-def test_decoded_tags_are_the_nine_of_f1_0x72_and_0x60():
+def test_decoded_tags_are_the_nine_of_f1_0x72_0x60_and_0x50():
     assert DECODED_TAGS == frozenset(RESULT_TYPES)
 
 
@@ -153,6 +156,7 @@ def test_layout_error_is_a_value_error():
         (Battery, {"percent": int, "voltage_mv": int}),
         (SleepAcm, {"values": tuple[float, ...]}),
         (IbiAmplitude, {"beats": tuple[tuple[int, int], ...]}),
+        (ActivityMet, {"state": int, "met_x10": tuple[Optional[int], ...]}),
     ],
 )
 def test_result_dataclasses_have_the_design_fields_and_are_frozen(cls, hints):
@@ -583,6 +587,9 @@ def _assert_well_formed(result) -> None:
     elif isinstance(result, IbiAmplitude):
         assert type(result.beats) is tuple and len(result.beats) == 6
         assert all(0 <= ibi <= 0x7ff and amplitude >= 0 for ibi, amplitude in result.beats)
+    elif isinstance(result, ActivityMet):
+        assert 0 <= result.state <= 255 and type(result.met_x10) is tuple and result.met_x10
+        assert all(v is None or (type(v) is int and 1 <= v <= 380) for v in result.met_x10)
     elif isinstance(result, Battery):
         assert 0 <= result.percent <= 255 and 0 <= result.voltage_mv <= 0xffff
     else:
@@ -630,6 +637,36 @@ def test_decode_record_is_deterministic():
         except LayoutError as exc:
             second = type(exc)
         assert first == second
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# 0x50 activity: every body here is made up
+
+
+@pytest.mark.parametrize("body, state, met_x10", [
+    ("0a0a", 0x0a, (10,)),                                     # 1.0 MET
+    ("03 01 7f 80 81 fe", 3, (1, 127, 128, 130, 380)),         # 0.1, 12.7, 12.8, 13.0 and 38.0 MET
+    ("00 00 09 ff 0f", 0, (None, 9, None, 15)),                # 0x00 and 0xff are no value, and keep their place
+])
+def test_0x50_golden_bodies(body, state, met_x10):
+    assert decode_record(0x50, H(body.replace(" ", ""))) == ActivityMet(state, met_x10)
+
+
+def test_0x50_round_trips_for_every_byte():
+    decoded = decode_record(0x50, bytes(range(256)))           # state 0, then the bytes 1-255
+    assert layouts.encode_activity_met(decoded.met_x10) == bytes(range(255)) + b"\x00"   # 0xff comes back as 0x00
+    assert list(decoded.met_x10[:-1]) == sorted(decoded.met_x10[:-1])                     # the scale rises throughout
+    assert decode_record(0x50, layouts.encode_activity_met(decoded.met_x10, state=7)) == ActivityMet(7, decoded.met_x10)
+
+
+def test_0x50_malformed_bodies_and_values():
+    for body in (b"", b"\x03"):
+        assert "0x50" in str(_raises_layout(0x50, body))
+    for bad in (0, 129, 382, -1):
+        with pytest.raises(ValueError):
+            layouts.encode_activity_met([bad])
+    with pytest.raises(TypeError):
+        layouts.encode_activity_met([1.0])
 
 
 # ---------------------------------------------------------------------------------------------------------------------

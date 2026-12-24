@@ -45,7 +45,7 @@ The steps of one run, as built here:
 Readings of the text where it leaves room, and the choice made here (each is one function or constant):
 
 - "Dated records" and the record counters cover the tags `layouts.decode_record` reads (`layouts.DECODED_TAGS`),
-  0x72 and 0x60 left out of the counters (UNCOUNTED_TAGS); other tags are stored raw and never loaded.
+  0x72, 0x60 and 0x50 left out of the counters (UNCOUNTED_TAGS); other tags are stored raw and never loaded.
   `approx_dated_records` and `ambiguous_records` count every dated record, inside the interval or not;
   `undated_windows` and `far_windows` count only 0x76 records that are dated inside the interval and decode
   (a10 F-4, X P-2).
@@ -158,7 +158,8 @@ _BATCHED = {layouts.HrvWindows: (lambda d: d.pairs, derive.HRV_SAMPLE_INTERVAL_M
 # 0x72 (WP-C) is decoded for the sleep slots but counted in none of the six record counters: about a thousand a
 # night would swell the counts `cli ring status` warns about or prints (cli.py:1202-1212, :1254). A malformed
 # 0x72 still becomes a ring_decode_error row (failed_records).
-UNCOUNTED_TAGS = frozenset({layouts.TAG_SLEEP_ACM, layouts.TAG_IBI_AMPLITUDE})  # 0x60 (WP-E): ~2000 a night
+# 0x60 (WP-E): ~2000 a night. 0x50 (METRICS-2): so that decoding it leaves the counters as they were.
+UNCOUNTED_TAGS = frozenset({layouts.TAG_SLEEP_ACM, layouts.TAG_IBI_AMPLITUDE, layouts.TAG_ACTIVITY_MET})
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _COUNTERS = ("undated_records", "outside_interval_records", "approx_dated_records", "ambiguous_records",
@@ -184,6 +185,8 @@ _INSERT_READING = {
     "ring_activity_5min": "INSERT INTO ring_activity_5min (timestamp, worn_min, moving_slots, known_slots, worn_mask, "
                           "known_mask, motion15_mask, ring_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) "
                           "ON CONFLICT(timestamp) DO NOTHING",
+    "ring_met_5min": "INSERT INTO ring_met_5min (timestamp, met0_x10, met1_x10, met2_x10, met3_x10, met4_x10, ring_id) "
+                     "VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(timestamp) DO NOTHING",
 }
 READING_TABLES = tuple(_INSERT_READING)
 
@@ -742,7 +745,15 @@ class _Run:
             ring_battery=[r for r in rows.ring_battery if lo <= r[0] < hi],
             sessions=[s for s in rows.sessions if d0 <= s["day"] < d1],
             activity=[r for r in rows.activity if lo <= r[0] < hi],
+            met=[r for r in rows.met if lo <= r[0] < hi],
         )
+        # A failure in _met_rows is an error row of each 0x50 record of this chunk; a neighbouring chunk, which loads
+        # some of them too, neither writes nor clears it.
+        met_records = {s.record_id: lo <= self.local(s.unix_ms) < hi for s in samples
+                       if isinstance(s.decoded, layouts.ActivityMet)}
+        if rows.met_error is not None:
+            errors.update({i: rows.met_error for i, own in met_records.items() if own})
+        decoded_ok = [i for i in decoded_ok if i not in errors and met_records.get(i, True)]
         return kept, errors, decoded_ok
 
     def write_chunk(self, k: int, rows: derive.ChunkRows, errors: Dict[int, str], decoded_ok: List[int]) -> None:
@@ -764,6 +775,7 @@ class _Run:
             "ring_battery": [(db.sql_datetime(t), level, int(derive.BATTERY_CHARGING), int(derive.BATTERY_IN_CHARGER),
                               self.ring_id) for t, level in rows.ring_battery],
             "ring_activity_5min": [(db.sql_datetime(t), *values, self.ring_id) for t, *values in rows.activity],
+            "ring_met_5min": [(db.sql_datetime(t), *values, self.ring_id) for t, *values in rows.met],
         }
         collided = _insert_readings(c, offered)
         for session in rows.sessions:

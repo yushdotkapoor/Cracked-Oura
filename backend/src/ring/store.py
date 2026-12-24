@@ -33,6 +33,7 @@ from ..ingestion.timezones import TimezoneMap
 from . import devices, intervals, wire
 from .db import sql_datetime
 from .errors import RingError
+from .layouts import TAG_ACTIVITY_MET
 
 DAY_MS = 86_400_000
 RESUME_MARGIN_MS = DAY_MS                 # A3: the resume cursor is one day before the newest batch's last record
@@ -56,7 +57,7 @@ ATTRIBUTES = ("hardware_id", "firmware", "bootloader", "api")
 _ATTRIBUTE_COLUMNS = {"hardware_id": "hardware_id", "firmware": "firmware_version",
                       "bootloader": "bootloader_version", "api": "api_version"}
 _EXPORT_READING_TABLES = ("heart_rate", "temperature")           # the readings the cutover bound looks at
-_RING_READING_TABLES = ("heart_rate", "temperature", "ring_battery", "ring_activity_5min")
+_RING_READING_TABLES = ("heart_rate", "temperature", "ring_battery", "ring_activity_5min", "ring_met_5min")
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _ONE_MS = timedelta(milliseconds=1)
 
@@ -712,9 +713,9 @@ def _decode_object(conn: sqlite3.Connection, ring_id: int) -> Dict[str, Any]:
         failed_chunks = sorted(json.loads(state.get("failed_chunks") or "{}"))
     except (ValueError, TypeError):
         failed_chunks = []
-    failed_records = conn.execute(
-        "SELECT COUNT(*) FROM ring_decode_error e JOIN ring_record r ON r.id = e.record_id WHERE r.ring_id = ?",
-        (ring_id,)).fetchone()[0]
+    failed_records, failed_met_records = conn.execute(
+        "SELECT COUNT(*), COALESCE(SUM(r.tag = ?), 0) FROM ring_decode_error e "
+        "JOIN ring_record r ON r.id = e.record_id WHERE r.ring_id = ?", (TAG_ACTIVITY_MET, ring_id)).fetchone()
     return {
         "version": state.get("decoder_version", 0),
         "pending": bool(state.get("pending", 0)),
@@ -726,6 +727,7 @@ def _decode_object(conn: sqlite3.Connection, ring_id: int) -> Dict[str, Any]:
         "ambiguous_records": state.get("ambiguous_records", 0),
         "collided_rows": state.get("collided_rows", 0),
         "failed_records": failed_records,
+        "failed_met_records": failed_met_records,
         "failed_chunks": [str(day) for day in failed_chunks],
         "undated_windows": state.get("undated_windows", 0),
         "far_windows": state.get("far_windows", 0),

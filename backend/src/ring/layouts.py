@@ -33,6 +33,11 @@ functions, which devtools/own_scores_count.py also calls. Both raise LayoutError
   bits 2-1. amplitude_k = (body[6+k] >> 1) << shift, shift = (body[13] & 0x0f) + 1, or 0 when that nibble is 7.
   No captured body pins this layout; open_oura reports 7-13 % of night beats above 100 bpm with it.
 
+- 0x50 -> ActivityMet (since version 5): state = body[0], then one MET byte b per one-minute bin; len >= 2.
+  MET x 10 = b below 128, else 128 + 2 * (b - 128); 0 and 255 are no value (None). The scale is open_oura's
+  (events.rs decode_activity_info at ef5d6c3), which calls it unconfirmed on a Ring 5: devtools/energy_check.py
+  checks it before a number is shown. Which minute each byte is, is derive.met_minutes' business.
+
 The layout facts were checked against open_oura (MIT) at e57c43c, crates/oura-protocol/src/events.rs.
 
 The encoders (`encode_*`) are the inverse of each row, for tests and the synthetic generator. They
@@ -61,6 +66,7 @@ __all__ = [
     "Battery",
     "SleepAcm",
     "IbiAmplitude",
+    "ActivityMet",
     "Decoded",
     "decode_record",
     "decode_sleep_acm",
@@ -74,13 +80,15 @@ __all__ = [
     "encode_battery",
     "encode_sleep_acm",
     "encode_ibi_amplitude",
+    "encode_activity_met",
 ]
 
 # Any change to this file that can change decoded output bumps this (design F1, "Versioning").
 # 2: ring_activity_5min is derived, so every chunk since the cutover re-derives.
 # 3: 0x72 decodes and derive's sleep sessions read it (ring-motion-2); the algorithm version has no trigger of its own.
 # 4: 0x60 decodes and derive's 5-minute heart rate and session hr_data/hrv_data read it where 0x5d has no pair.
-DECODER_VERSION = 4
+# 5: 0x50 decodes and derive writes ring_met_5min; no other derived row reads it.
+DECODER_VERSION = 5
 
 TAG_TIME_SYNC = 0x42
 TAG_RTC_BEACON = 0x85
@@ -93,6 +101,7 @@ TAG_BEDTIME = 0x76
 TAG_DEBUG_DATA = 0x61
 TAG_SLEEP_ACM = 0x72
 TAG_IBI_AMPLITUDE = 0x60
+TAG_ACTIVITY_MET = 0x50
 
 TIME_SYNC_MIN_LEN = 4
 TIME_SYNC_TZ_OFFSET = 8
@@ -128,6 +137,10 @@ IBI_AMPLITUDE_BEATS = 6
 IBI_AMPLITUDE_NO_SHIFT = 7  # this shift nibble means amplitude is not shifted
 # (byte, right shift) holding bits 2-1 of ibi_k, k = 0..5
 _IBI_HIGH_BITS = ((12, 5), (12, 3), (12, 1), (12, -1), (13, 5), (13, 3))
+
+ACTIVITY_MET_MIN_LEN = 2
+MET_COARSE_FROM = 0x80                    # from this byte on, steps of 0.2 MET instead of 0.1
+MET_NO_VALUE = (0x00, 0xff)
 
 BATTERY_SUBTYPE = 0x24
 BATTERY_MIN_LEN = 4
@@ -218,8 +231,16 @@ class IbiAmplitude:
     beats: tuple[tuple[int, int], ...]
 
 
+@dataclass(frozen=True)
+class ActivityMet:
+    """0x50: a state byte (meaning unknown) and MET x 10 per one-minute bin, in body order; None = no value."""
+
+    state: int
+    met_x10: tuple[Optional[int], ...]
+
+
 Decoded = Union[TimeAnchor, Temperatures, SleepTemperatures, HrvWindows, Beats, Motion, BedtimeWindow, Battery,
-                SleepAcm, IbiAmplitude]
+                SleepAcm, IbiAmplitude, ActivityMet]
 
 
 def _u16(body: bytes, offset: int) -> int:
@@ -342,6 +363,12 @@ def decode_ibi_amplitude(body: bytes) -> IbiAmplitude:
     return IbiAmplitude(beats=tuple(beats))
 
 
+def _decode_activity_met(body: bytes) -> ActivityMet:
+    _need(TAG_ACTIVITY_MET, body, ACTIVITY_MET_MIN_LEN)
+    return ActivityMet(state=body[0], met_x10=tuple(
+        None if b in MET_NO_VALUE else b if b < MET_COARSE_FROM else 2 * b - MET_COARSE_FROM for b in body[1:]))
+
+
 _DECODERS: dict[int, Callable[[bytes], Optional[Decoded]]] = {
     TAG_TIME_SYNC: _decode_time_sync,
     TAG_RTC_BEACON: _decode_rtc_beacon,
@@ -354,9 +381,10 @@ _DECODERS: dict[int, Callable[[bytes], Optional[Decoded]]] = {
     TAG_DEBUG_DATA: _decode_debug_data,
     TAG_SLEEP_ACM: decode_sleep_acm,
     TAG_IBI_AMPLITUDE: decode_ibi_amplitude,
+    TAG_ACTIVITY_MET: _decode_activity_met,
 }
 
-# The tags decode_record reads. Every other tag (0x41, 0x45, 0x53, 0x50, 0x69, 0x7e, 0x7f, 0x8b, ...)
+# The tags decode_record reads. Every other tag (0x41, 0x45, 0x53, 0x69, 0x7e, 0x7f, 0x8b, ...)
 # is stored raw and decodes to None.
 DECODED_TAGS: frozenset[int] = frozenset(_DECODERS)
 
@@ -519,4 +547,21 @@ def encode_ibi_amplitude(beats: Iterable[tuple[int, int]], shift_nibble: int = I
         out[k] = ibi >> 3
         out[6 + k] = (amplitude >> shift) << 1 | (ibi & 1)
         out[at] |= _shifted(ibi & 6, -right)
+    return bytes(out)
+
+
+def encode_activity_met(met_x10: Iterable[Optional[int]], state: int = 0) -> bytes:
+    """
+    The body of a 0x50 record: the state byte, then one byte per MET x 10 value: 1-127, an even 128-380, or None
+    (written as 0). An odd value from 129 on has no byte.
+    """
+    out = bytearray([_check_int("state", state, 0, _U8_MAX)])
+    for value in met_x10:
+        if value is None:
+            out.append(0)
+            continue
+        _check_int("met_x10", value, 1, 2 * (_U8_MAX - 1) - MET_COARSE_FROM)
+        if value >= MET_COARSE_FROM and value % 2:
+            raise ValueError("met_x10 must be even from 128 on")
+        out.append(value if value < MET_COARSE_FROM else (value + MET_COARSE_FROM) // 2)
     return bytes(out)

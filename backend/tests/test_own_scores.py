@@ -266,7 +266,7 @@ def test_no_night_a_nap_and_too_few_heart_rate_values(ring_days, switch):
 # --- The loops and checks of 6.1 -------------------------------------------------------------------------------
 
 def test_shared_is_the_catalogue_without_the_own_ids():
-    assert [m for m in CATALOG if m not in SHARED] == list(OWN_IDS)
+    assert [m for m in CATALOG if m not in SHARED] == [*OWN_IDS, "own.active_calories", "own.total_calories"]
     assert all(CATALOG[m].own and CATALOG[m].category == "own" and CATALOG[m].json_key is None for m in OWN_IDS)
     with pytest.raises(TypeError):
         SHARED["x"] = CATALOG["sleep.score"]
