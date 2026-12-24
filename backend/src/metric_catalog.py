@@ -40,8 +40,8 @@ class Metric:
     decimals: int = 0
     description: str = ""
     kind: str = "number"  # number | score | duration | time_of_day | ordinal
-    # An own score or estimate (own_scores.py, energy.py): looked up by id only, never in a catalogue-wide loop (those
-    # use SHARED).
+    # An own score or estimate (own_scores.py, energy.py), or Apple Health's steps: looked up by id only, never in a
+    # catalogue-wide loop (those use SHARED).
     own: bool = False
 
     def to_dict(self) -> dict:
@@ -62,6 +62,8 @@ RAW_TABLE = "raw"
 OWN_TABLE = "own"
 # ... and these by energy.load: our own calories, computed on read from the ring's MET minutes and the owner's profile.
 ENERGY_TABLE = "energy"
+# The steps the phone sent from Apple Health: a series of its own, never mixed into Oura's activity.steps.
+HEALTH_STEPS = "health.steps"
 
 _METRICS: List[Metric] = [
     # --- Scores ---
@@ -175,10 +177,13 @@ _METRICS: List[Metric] = [
            higher_is_better=None, own=True,
            description="Estimated by Cracked Oura: resting energy from your profile (Mifflin-St Jeor) plus what the "
                        "ring's activity records add; not Oura's number"),
+    # --- Apple Health (health.py): `own` keeps it out of every catalogue-wide loop, so no insight or score reads it ---
+    Metric(HEALTH_STEPS, "Steps (Apple Health)", "", "activity", "health_steps", "steps", own=True,
+           description="Counted by your iPhone, and your watch if you wear one; read from Apple Health"),
 ]
 
 CATALOG: Dict[str, Metric] = {m.id: m for m in _METRICS}
-# Every metric but the own scores, in catalogue order: what every catalogue-wide loop iterates (pickers,
+# Every metric but those, in catalogue order: what every catalogue-wide loop iterates (pickers,
 # get_day's metrics, the insights engine). tests/test_catalog_loops.py refuses any other.
 SHARED: Mapping[str, Metric] = MappingProxyType({mid: m for mid, m in CATALOG.items() if not m.own})
 

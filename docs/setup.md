@@ -1495,6 +1495,32 @@ rm ~/gesture-recordings.json
 
 Backups never contain the recordings ([backup.md](backup.md)), so nothing is left after that.
 
+### 7.9 iPhone, then Server: steps and workouts from Apple Health
+
+Optional. The server must run a version that has `cli health` first; an older one makes the phone say that your server
+needs an update, and nothing is stored.
+
+The first build with this feature signs the app with one more capability, HealthKit. Xcode (and `update-phone.sh`)
+registers it for your bundle id by itself; the team, the bundle id and the Keychain stay the same, so the ring stays
+paired. If the build fails with a provisioning or entitlement error, install nothing by another way: send the output and ask.
+
+On the iPhone, in Cracked Oura: **Ring**, then **Connect** on the **Apple Health** card. Apple's sheet lists **Steps** and
+**Workouts**, both to read; turn on what the app may read, then **Allow**. The app then sends the last 90 days, and later
+the last 14 each time you open it, at most every 15 minutes. It reads nothing in the background. iOS never tells an app that
+reading was refused: Health then returns nothing, and the card says so. To look, open the Health app, tap your picture, then
+**Apps**, then **Cracked Oura**.
+
+**Stop sending** on the same card stops it on the phone. What was sent stays on the server until you delete it there (it
+says how much there is and asks first):
+
+```sh
+cd ~/Oura
+backend/venv/bin/python -m backend.src.cli health delete
+```
+
+Tap **Stop sending** first, or the next send brings the last days back. Backups contain these steps and workouts; the ones
+made before the deletion keep them until they are deleted as old ([backup.md](backup.md)).
+
 ## 8. Recurring chores
 
 ### 8.1 Server: add a browser device (no longer used)

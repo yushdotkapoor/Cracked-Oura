@@ -39,7 +39,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
 from backend.src import app_detail, app_view, data_api, energy, own_scores
-from backend.src.metric_catalog import SHARED
+from backend.src.metric_catalog import HEALTH_STEPS, SHARED
 from backend.src.ring import service
 from backend.src.ring.errors import RingError
 
@@ -140,7 +140,7 @@ def get_metric(request: Request) -> JSONResponse:
     # Activity is measured, not scored yet: no screen even when shown.
     scored = own_scores.shown() & set(own_scores.SCORED)
     own = {f"own.{k}_score" for k in scored} | set(energy.shown_metrics())
-    if metric_id not in SHARED and metric_id not in own:
+    if metric_id not in SHARED and metric_id not in own and metric_id != HEALTH_STEPS:
         return app_error("not_found")
     end, days = _day(request, "end"), _one(request, "days", "30")
     if end is None:

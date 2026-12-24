@@ -24,6 +24,10 @@ Contract 1, for the app's decoder:
   "own.active_calories" and "own.total_calories" with the note OWN_NOTE (active calories of a partly covered day
   also say from how many hours, and are not compared with the usual range), and workouts items with "source": "own"
   and OWN_NOTE in their label. Workouts of Oura's on the day win: ours are then left out.
+- Apple Health (health.py): on a day without Oura steps the steps tile has the id "health.steps", its own usual range
+  and the note HEALTH_NOTE; a day that was not over when the phone sent it says so and is not compared. Its workouts
+  are items with "source": "health" and "(Apple Health)" in their label; one workout that several sources hold is one
+  item, Oura's before Health's before ours.
 - An answer is at most MAX_ANSWER_BYTES. Imported text (tag and workout names, and the sentences insights builds
   from them) is cut to MAX_LABEL or MAX_SENTENCE, ending in "…". If the answer is still over, a section of
   TEXT_SECTIONS is sent as {"kind", "fallback"} only, which the app shows as that one line of text.
@@ -39,7 +43,7 @@ from typing import Any, Dict, List, Optional
 
 from backend.src import data_api, energy, insights
 from backend.src.insights import text
-from backend.src.metric_catalog import CATALOG
+from backend.src.metric_catalog import CATALOG, HEALTH_STEPS
 
 CONTRACT = 1
 SPARK_DAYS = 30
@@ -80,8 +84,11 @@ TILE_LABELS = {
     "night.average_breath": "Breathing rate",
     "activity.steps": "Steps",
 }
-ENERGY_LABELS = {"own.active_calories": "Active calories", "own.total_calories": "Total calories"}
+OTHER_LABELS = {HEALTH_STEPS: "Steps", "own.active_calories": "Active calories", "own.total_calories": "Total calories"}
 OWN_NOTE = "Our own estimate"
+HEALTH_NOTE = "From Apple Health"
+SO_FAR_NOTE = f"{HEALTH_NOTE}, so far"
+SO_FAR_SENTENCE = "The day was not over when your phone sent this, so it is not compared with your usual range."
 SCORES = (("sleep", "sleep.score", "Sleep"), ("readiness", "readiness.score", "Readiness"),
           ("activity", "activity.score", "Activity"))
 # What the verdict uses when Oura's scores are missing (ScoreHero.tsx MEASURED).
@@ -490,13 +497,19 @@ def _tiles(detail: dict, base: Dict[str, dict], day: date) -> dict:
     own = {f"own.{k}": v for k, v in (detail.get("own_energy") or {}).items() if f"own.{k}" in base}
     metrics = {**metrics, **own}
     partly_note, partly_sentence = partly_covered(detail)
+    counted = detail.get("health") or {}
+    if metrics.get(HEALTH_STEPS) is None:
+        metrics[HEALTH_STEPS] = counted.get("steps")
     for tid in (*TODAY_TILES, *own):
+        if tid == "activity.steps" and metrics.get(tid) is None and (
+                metrics[HEALTH_STEPS] is not None or all(v is None for v in _spark(tid, day)["v"])):
+            tid = HEALTH_STEPS  # never one series: Health's steps have an id, a history and a usual range of their own
         fallback = TILE_FALLBACK.get(tid)
         source = fallback if metrics.get(tid) is None and fallback and metrics.get(fallback) is not None else tid
         spark = _spark(source, day)
         if source == tid and fallback and metrics.get(tid) is None and all(v is None for v in spark["v"]):
             source, spark = fallback, _spark(fallback, day)  # no value of its own in 30 days: the stand-in's
-        if all(v is None for v in spark["v"]):
+        if all(v is None for v in spark["v"]) and metrics.get(source) is None:
             continue  # no value in 30 days (e.g. stages, breath or steps on a ring-only day)
         info, value, b = _info(tid), metrics.get(source), base.get(source)
         note = "From raw readings" if source != tid else OWN_NOTE if tid in own else None
@@ -504,9 +517,13 @@ def _tiles(detail: dict, base: Dict[str, dict], day: date) -> dict:
         sentence = describe_vs_usual(info_source, b)
         if tid == "own.active_calories" and partly_note:  # the snapshot leaves such a day without a usual range
             note, sentence = partly_note, partly_sentence
+        if tid == HEALTH_STEPS:
+            note = HEALTH_NOTE
+            if counted.get("so_far"):
+                b, note, sentence = None, SO_FAR_NOTE, SO_FAR_SENTENCE
         low, high = (b["low"], b["high"]) if b else (None, None)
         items.append({
-            "id": tid, "source": source, "label": ENERGY_LABELS.get(tid) or TILE_LABELS[tid],
+            "id": tid, "source": source, "label": OTHER_LABELS.get(tid) or TILE_LABELS[tid],
             "display": format_metric_text(info, value), "value": value, "unit": info["unit"],
             "value_kind": value_kind(tid),
             "vs_usual": vs_usual(b), "sentence": sentence,
@@ -586,23 +603,26 @@ def _minutes(a: Optional[str], b: Optional[str]) -> Optional[float]:
 
 def _workouts(detail: dict) -> Optional[dict]:
     items = []
-    for w in detail["workouts"][:MAX_ITEMS]:
+    # health.block and get_day have already left out what a source before it in this order holds too.
+    from_health = [{**w, "intensity": None, "source": "health"} for w in (detail.get("health") or {}).get("workouts", [])]
+    for w in detail["workouts"] + from_health:
         minutes = _minutes(w["start_time"], w["end_time"])
         activity, intensity = _clip(w["activity"], MAX_LABEL), _clip(w["intensity"], MAX_LABEL)
+        source = {"source": w["source"]} if "source" in w else {}
         details = [
             _title(intensity) if intensity else None,
             format_hm(minutes) if minutes else None,
             f"{format_number(w['calories'])} kcal" if w["calories"] is not None else None,
             f"{format_number(w['distance'] / 1000, 1)} km" if w["distance"] else None,
         ]
-        items.append({"label": _title(activity or "Workout"), "intensity": intensity,
+        items.append({"label": _title(activity or "Workout") + (" (Apple Health)" if source else ""), "intensity": intensity,
                       "start_time": w["start_time"], "end_time": w["end_time"],
                       "time": clock_from_local(w["start_time"]),
                       "minutes": round(minutes, 1) if minutes else None, "calories": w["calories"],
                       "distance_m": w["distance"], "display": " · ".join(x for x in details if x),
-                      "value_kind": "duration"})
-    if not items:
-        for w in ((detail.get("own_energy") or {}).get("workouts") or [])[:MAX_ITEMS]:
+                      "value_kind": "duration", **source})
+    if not detail["workouts"]:
+        for w in (detail.get("own_energy") or {}).get("workouts") or []:
             bpm = w["average_heart_rate"]
             items.append({"label": f"Active bout ({OWN_NOTE.lower()})", "intensity": None,
                           "start_time": w["start_time"], "end_time": w["end_time"],
@@ -612,6 +632,9 @@ def _workouts(detail: dict) -> Optional[dict]:
                                                  *([f"{bpm} bpm"] if bpm is not None else [])])})
     if not items:
         return None
+    if from_health:  # several sources: in the day's order
+        items.sort(key=lambda i: (i["start_time"] is None, i["start_time"]))
+    items = items[:MAX_ITEMS]
     return {"kind": "workouts", "fallback": "Workouts: " + ", ".join(i["label"] for i in items), "items": items}
 
 
@@ -644,6 +667,8 @@ def today(day: str, ring: Optional[dict]) -> dict:
     own_ids = sorted(o["id"] for o in _own(detail).values())
     if detail["own_energy"]:
         own_ids += energy.shown_metrics()
+    if detail["metrics"]["activity.steps"] is None:
+        own_ids.append(HEALTH_STEPS)
     if own_ids:  # the own scores' (and calories') usual range is their own history, never Oura's (design 6.1)
         base.update({b["id"]: b for b in insights.baselines(d.isoformat(), own_ids, allow_own=True)["metrics"]})
     rng = data_api.metrics_overview()["data_range"]  # None when the only rows are workouts, resilience or sessions

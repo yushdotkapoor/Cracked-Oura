@@ -1970,6 +1970,37 @@ def _add_energy_command(commands) -> None:
     energy.set_defaults(func=_cmd_energy)
 
 
+def _cmd_health(args: argparse.Namespace) -> int:
+    from backend.src import health
+    from backend.src.ring.db import is_lock_error
+
+    if _refuse_root("health"):
+        return 1
+    try:
+        stored = health.counts()
+        print(f"Days of steps: {stored['days']}\nWorkouts:      {stored['workouts']}")
+        if args.action == "status":
+            return 0
+        if not any(stored.values()):
+            print("Nothing from Apple Health is stored.")
+            return 0
+        if _ask("Type delete to delete them all: ").strip() != "delete":
+            return _error("Not confirmed; nothing was deleted.")
+        health.delete()
+    except sqlite3.OperationalError as e:
+        return _error("The database is busy; try again." if is_lock_error(e) else
+                      "The database has no Apple Health tables yet; start the service once.")
+    print("Deleted. Backups made before now still hold them. A phone that is still connected sends them again: tap Stop "
+          "sending there first.")
+    return 0
+
+
+def _add_health_command(commands) -> None:
+    command = commands.add_parser("health", help="the steps and workouts the phone sent from Apple Health")
+    command.add_argument("action", choices=("status", "delete"), help="how many are stored, or delete them all")
+    command.set_defaults(func=_cmd_health)
+
+
 def _add_app_commands(commands) -> None:
     app = commands.add_parser("app", help="the phone app's screens")
     app_commands = app.add_subparsers(dest="app_command", required=True, metavar="app-command")
@@ -2164,6 +2195,7 @@ def main(argv=None) -> int:
     _add_app_commands(commands)
     _add_own_scores_command(commands)
     _add_energy_command(commands)
+    _add_health_command(commands)
 
     args = parser.parse_args(argv)
     try:

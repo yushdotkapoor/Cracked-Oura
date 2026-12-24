@@ -27,7 +27,7 @@ import pandas as pd
 from sqlalchemy import text
 from sqlalchemy.engine import Connection, Engine
 
-from . import energy, metric_catalog, own_scores
+from . import energy, health, metric_catalog, own_scores
 from .metric_catalog import RESILIENCE_LEVELS, SHARED, data_range, load_daily, load_tag_events
 from .ring.db import sql_datetime
 from .ring.intervals import first_cutover_local
@@ -327,6 +327,9 @@ def get_day(day: DateLike) -> dict:
 
         own_scores_block = own_scores.block(conn, d)
         own_energy_block = energy.block(conn, d)
+        if own_energy_block and own_energy_block["workouts"]:  # one of Apple Health's is shown as that one
+            own_energy_block["workouts"] = health.without_same(conn, d, own_energy_block["workouts"])
+        health_block = health.block(conn, d)
 
     row = load_daily(list(SHARED), d, d, engine=engine).iloc[0]
     metrics = {metric_id: _float(row[metric_id]) for metric_id in SHARED}
@@ -366,6 +369,7 @@ def get_day(day: DateLike) -> dict:
         },
         "own_scores": own_scores_block,
         "own_energy": own_energy_block,
+        "health": health_block,
         "metrics": metrics,
         "night": night,
         "tags": [_tag_dict(t) for t in tags.itertuples() if t.day == d],
