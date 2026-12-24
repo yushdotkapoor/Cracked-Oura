@@ -300,11 +300,16 @@ def metric(mid: str, end: str, days: int) -> dict:
     start = end_d - timedelta(days=days - 1)
     m = CATALOG[mid]
     points = insights.baseline_series(mid, start.isoformat(), end_d.isoformat(), allow_own=own)["points"]
+    current = usual_item(mid, m.label, b["value"], b)
+    if mid == "own.active_calories" and b["value"] is not None:
+        note, sentence = app_view.partly_covered(data_api.get_day(end_d.isoformat()))
+        if note:
+            current.update(note=note, sentence=sentence)
     return {
         "contract": CONTRACT,
         "id": mid, "label": m.label, "category": m.category, "description": m.description,
         "higher_is_better": m.higher_is_better, "end": end_d.isoformat(), "days": days,
-        "current": usual_item(mid, m.label, b["value"], b),
+        "current": current,
         "series": daily_series(mid, start, end_d, points),
         "stats": _stats(mid, start, [p["v"] for p in points]),
         "contributors": _contributors(mid, end_d.isoformat()),

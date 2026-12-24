@@ -50,7 +50,7 @@ TOTAL_MAX_MEDIAN_ERROR_PCT = 10
 MIN_WORKOUTS = 20              # of Oura's, and of our bouts
 WORKOUT_OVERLAP = 0.5          # a workout of Oura's is found when our bouts cover this share of it
 MIN_FOUND_PCT = 70
-MIN_CONFIRMED_PCT = 50         # our bouts that touch a workout of Oura's
+MIN_CONFIRMED_PCT = 50         # our workouts that touch one of Oura's
 MIN_REST_MINUTES = 300
 REST_MET = (0.9, 1.1)          # the median MET of resting minutes, inclusive
 MIN_RING_DAYS = 5              # whole days: the first and the last are left out
@@ -173,20 +173,22 @@ def _overlap(a: tuple, b: tuple) -> float:
 
 
 def workouts(conn, days: dict) -> str:
-    """Our bouts in Oura's met minutes against Oura's workouts of 10 minutes or more in the same minutes."""
+    """Our workouts in Oura's met minutes against Oura's of 10 minutes or more in the same minutes. One of ours counts
+    once, and is confirmed once, however many bouts it has."""
     from backend.src import energy
     from backend.src.scores.night import to_datetime
 
     minutes: dict = {}
     for found, _, _ in days.values():
         minutes.update(found)
-    ours = [(start, end) for start, end, _ in energy.bouts(minutes)]
+    ours = energy.workout_bouts(minutes)
     listed = [(to_datetime(a), to_datetime(b)) for a, b in conn.execute(
         "SELECT start_time, end_time FROM workout WHERE start_time IS NOT NULL AND end_time IS NOT NULL")]
     covered = [w for w in listed if w[0].replace(second=0, microsecond=0) in minutes]
     theirs = [w for w in covered if w[1] - w[0] >= energy.WORKOUT_MIN * energy.MINUTE]
-    found = sum(sum(_overlap(w, b) for b in ours) >= WORKOUT_OVERLAP * (w[1] - w[0]).total_seconds() for w in theirs)
-    confirmed = sum(any(_overlap(w, b) for w in covered) for b in ours)
+    found = sum(sum(_overlap(w, b) for bouts in ours for b in bouts) >= WORKOUT_OVERLAP * (w[1] - w[0]).total_seconds()
+                for w in theirs)
+    confirmed = sum(any(_overlap(w, b) for w in covered for b in bouts) for bouts in ours)
     if theirs:
         _number("workouts", "workouts", "found_pct", 100 * found / len(theirs), len(theirs))
     if ours:
@@ -320,12 +322,16 @@ def timing(rings: list) -> str:
                 if known:
                     _number("timing", name, "best_r", best[name], n)
                     _number("timing", name, "best_shift", values.index(best[name]) - MAX_SHIFT, n)
-            used = found["last_is_newest"][0]
             top = best["last_is_newest"]
             margin = top - best["first_is_newest"]
-            told = not several or abs(margin) >= MIN_ORDER_MARGIN  # one-value records have no order
-            ok = ((not several or margin > 0) and top >= MIN_TIMING_R
-                  and abs(used.index(top) - MAX_SHIFT) <= MAX_BEST_SHIFT)
+            # Per order: a correlation that says something, and whether its best shift is no shift.
+            strong = {name: r >= MIN_TIMING_R for name, r in best.items()}
+            near = {name: strong[name] and abs(found[name][0].index(r) - MAX_SHIFT) <= MAX_BEST_SHIFT
+                    for name, r in best.items()}
+            # Too close to tell the orders apart, unless both say that the time is wrong. One-value records
+            # have no order.
+            told = not several or abs(margin) >= MIN_ORDER_MARGIN or (all(strong.values()) and not any(near.values()))
+            ok = (not several or margin > 0) and near["last_is_newest"]
             return _gate("timing", "order_and_shift", told, ok, fewest)
     return _gate("timing", "order_and_shift", False, False, 0)
 

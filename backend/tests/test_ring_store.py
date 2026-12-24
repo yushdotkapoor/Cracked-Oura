@@ -1092,8 +1092,8 @@ RING_OBJECT_KEYS = {
 }
 DECODE_KEYS = {
     "version", "pending", "last_ok_at_ms", "last_error", "undated_records", "outside_interval_records",
-    "approx_dated_records", "ambiguous_records", "collided_rows", "failed_records", "failed_chunks",
-    "undated_windows", "far_windows", "dropped_anchors",
+    "approx_dated_records", "ambiguous_records", "collided_rows", "failed_records", "failed_met_records",
+    "failed_chunks", "undated_windows", "far_windows", "dropped_anchors",
 }
 
 
@@ -1111,8 +1111,8 @@ def test_ring_object_of_an_authorised_ring(env):
         "export_rows_after_cutover": 0,
         "decode": {"version": 0, "pending": False, "last_ok_at_ms": None, "last_error": None, "undated_records": 0,
                    "outside_interval_records": 0, "approx_dated_records": 0, "ambiguous_records": 0,
-                   "collided_rows": 0, "failed_records": 0, "failed_chunks": [], "undated_windows": 0,
-                   "far_windows": 0, "dropped_anchors": 0},
+                   "collided_rows": 0, "failed_records": 0, "failed_met_records": 0, "failed_chunks": [],
+                   "undated_windows": 0, "far_windows": 0, "dropped_anchors": 0},
         "reset_at_ms": None, "reset_device": None, "repair_device": None, "reset_allowed_until_ms": None,
         "reset_allowed_device": None, "reset_allowed_to_device": None, "clean_before_ms": None,
         "server_now_ms": NOW,
@@ -1183,7 +1183,7 @@ def test_records_24h_uses_the_server_clock_by_default(env, monkeypatch):
 
 def test_the_decode_counters_appear_and_failed_records_counts_only_this_ring(env):
     ring_id = register()
-    ingest([rec(1), rec(2), rec(3)])
+    ingest([rec(1), rec(2, tag=0x50), rec(3, tag=0x50)])
     with tx() as conn:
         store.end_ownership(conn, SERIAL, CREATED + 2 * HOUR, NOW, force=False)
     other_id = register(OTHER, now=CREATED + 3 * HOUR)
@@ -1204,8 +1204,8 @@ def test_the_decode_counters_appear_and_failed_records_counts_only_this_ring(env
     assert ring_object()["decode"] == {
         "version": 4, "pending": False, "last_ok_at_ms": 111, "last_error": "busy", "undated_records": 1,
         "outside_interval_records": 2, "approx_dated_records": 3, "ambiguous_records": 4, "collided_rows": 5,
-        "failed_records": 2, "failed_chunks": ["2027-01-02", "2027-01-09"], "undated_windows": 6, "far_windows": 7,
-        "dropped_anchors": 9,
+        "failed_records": 2, "failed_met_records": 1, "failed_chunks": ["2027-01-02", "2027-01-09"],
+        "undated_windows": 6, "far_windows": 7, "dropped_anchors": 9,
     }
     assert ring_object(OTHER)["decode"]["failed_records"] == 2
     assert ring_object(OTHER)["decode"]["collided_rows"] == 0

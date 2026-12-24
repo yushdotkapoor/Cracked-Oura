@@ -476,12 +476,20 @@ def _spark(mid: str, day: date) -> Dict[str, Any]:
             "low": [p["low"] for p in points], "high": [p["high"] for p in points]}
 
 
+def partly_covered(detail: dict) -> tuple:
+    """(note, sentence) for the active calories of a day with less than a full day's minutes; (None, None) otherwise."""
+    covered = (detail.get("own_energy") or {}).get(energy.COVERED)
+    if covered is None or covered >= energy.FULL_COVERED_MIN:
+        return None, None
+    hours = f"{covered // 60} h of data"
+    return f"{OWN_NOTE}, from {hours}", f"From {hours}, so it is not compared with your usual range."
+
+
 def _tiles(detail: dict, base: Dict[str, dict], day: date) -> dict:
     metrics, items = detail["metrics"], []
     own = {f"own.{k}": v for k, v in (detail.get("own_energy") or {}).items() if f"own.{k}" in base}
     metrics = {**metrics, **own}
-    covered = (detail.get("own_energy") or {}).get(energy.COVERED)
-    partly = covered is not None and covered < energy.FULL_COVERED_MIN
+    partly_note, partly_sentence = partly_covered(detail)
     for tid in (*TODAY_TILES, *own):
         fallback = TILE_FALLBACK.get(tid)
         source = fallback if metrics.get(tid) is None and fallback and metrics.get(fallback) is not None else tid
@@ -492,15 +500,16 @@ def _tiles(detail: dict, base: Dict[str, dict], day: date) -> dict:
             continue  # no value in 30 days (e.g. stages, breath or steps on a ring-only day)
         info, value, b = _info(tid), metrics.get(source), base.get(source)
         note = "From raw readings" if source != tid else OWN_NOTE if tid in own else None
-        if tid == "own.active_calories" and partly:  # no comparison: missing hours are not a quiet day
-            note, b = f"{OWN_NOTE}, from {covered // 60} h of data", None
         info_source = _info(source)
+        sentence = describe_vs_usual(info_source, b)
+        if tid == "own.active_calories" and partly_note:  # the snapshot leaves such a day without a usual range
+            note, sentence = partly_note, partly_sentence
         low, high = (b["low"], b["high"]) if b else (None, None)
         items.append({
             "id": tid, "source": source, "label": ENERGY_LABELS.get(tid) or TILE_LABELS[tid],
             "display": format_metric_text(info, value), "value": value, "unit": info["unit"],
             "value_kind": value_kind(tid),
-            "vs_usual": vs_usual(b), "sentence": describe_vs_usual(info_source, b),
+            "vs_usual": vs_usual(b), "sentence": sentence,
             "diff": diff_from_usual(info_source, value, b and b["baseline"]),
             "baseline": b and b["baseline"], "low": low, "high": high,
             "usual": format_range(info, low, high) if low is not None and high is not None else None,

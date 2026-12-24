@@ -32,6 +32,7 @@ profile. Each applies at once. Without a profile there are no calories; workouts
 
 - `fail`: do not show that part. Send the output.
 - `insufficient`: too little data, or no profile. For the ring's part, run it again after more days.
+  On the line `order_and_shift`, send the output as well, do not only run it again: more days may not settle it.
 - An `error` line with `DatabaseChanged`: an upload came in during the run. Run it again.
 
 ## The formulas
@@ -44,15 +45,17 @@ profile. Each applies at once. Without a profile there are no calories; workouts
   sedentary behaviour (Tremblay et al. 2017,
   [doi 10.1186/s12966-017-0525-8](https://doi.org/10.1186/s12966-017-0525-8)) and the one Oura's
   [help page](https://support.ouraring.com/hc/en-us/articles/360025576833) names. On a day with less than 22 hours of
-  data, the tile says how many hours the number comes from.
+  data, the tile and the metric's screen say how many hours the number comes from. Such a day is not compared with the
+  usual range and is not part of it.
 - **Total calories** are a whole day's resting energy plus that cost over every minute above 1 MET. A minute without a
   value counts as rest, so a total is shown only when the day is over and has 1320 minutes (22 hours) with a value.
 - **A workout** is 10 minutes or more at 3 MET or more, interrupted by at most 2 minutes at a time (Troiano et al. 2008,
   [doi 10.1249/mss.0b013e31815a51b3](https://doi.org/10.1249/mss.0b013e31815a51b3)). Two rules are ours: at least
   80 % of its minutes have a value of 3 MET or more, so a missing minute counts against it, and the mean of its values
-  is 3 MET or more. When a longer stretch breaks these rules, its best part that keeps them counts. Its heart rate is the
-  mean of the ring's own 5-minute values, shown only when they cover at least 80 % of it. The type of activity is not
-  guessed.
+  is 3 MET or more. When a longer stretch breaks these rules, its parts that keep them count, together as one workout:
+  from the first part's start to the last one's end, with the parts' own minutes as its length. Its MET and heart rate
+  come from those parts only. The heart rate is the mean of the ring's own 5-minute values, shown only when they cover
+  at least 80 % of the parts. The type of activity is not guessed.
 - Active calories need 600 minutes with a value.
 
 ## Before the first run
@@ -64,8 +67,9 @@ The update that brings this check decodes all of the ring's data again once. Wai
 backend/venv/bin/python -m backend.src.cli ring status
 ```
 
-It is finished when the ring's `decode` line says `version 5, idle` and `last error none`, and the line below it
-`failed chunks none`. If it says another version or `pending`, wait a minute and look again.
+It is finished when the ring's `decode` line says `version 5, idle` and `last error none`, and the lines below it
+`failed chunks none` and `activity records without MET values none`. If that last line shows a number, send the output:
+waiting does not change it. If the `decode` line says another version or `pending`, wait a minute and look again.
 
 ## The limits, fixed before any result was seen (energy-check-1)
 
@@ -89,7 +93,7 @@ calories and workouts is printed, nothing about a score. A total is compared onl
 | `MIN_WORKOUTS` | 20 | Of Oura's and of ours. Below 20, one workout moves a share by more than 5 points. |
 | `WORKOUT_OVERLAP` | 0.5 | Half of Oura's workout inside our bouts counts as found: the two may start at different minutes. |
 | `MIN_FOUND_PCT` | 70 | Yoga or weights stay below 3 MET and cannot be found this way; most walks, runs and rides must be. |
-| `MIN_CONFIRMED_PCT` | 50 | At least half of what we would show is a workout to Oura too. Brisk walks Oura leaves out are the rest. |
+| `MIN_CONFIRMED_PCT` | 50 | At least half of what we would show is a workout to Oura too. A workout in several parts counts once. Brisk walks Oura leaves out are the rest. |
 
 **Ring days.** The ring's own records. The gates count for each verdict, but `covered_for_total` only for the total
 calories'.
@@ -107,7 +111,7 @@ calories'.
 | `MIN_TIMING_MINUTES` | 2000 | Under two days of minutes the correlations below are too loose to compare. |
 | `MIN_TIMING_R` | 0.3 | Two measures of one movement must agree at least moderately, else the best shift means nothing. |
 | `MAX_BEST_SHIFT` | 1 | Record times are interpolated, and the 30 s a motion record covers may lie before or after its time. |
-| `MIN_ORDER_MARGIN` | 0.02 | About twice the error of a correlation over 10,000 minutes. Closer than this, either way, the result is `insufficient`; the reverse order better by this much is a `fail`. Not used when each record holds one value. |
+| `MIN_ORDER_MARGIN` | 0.02 | About twice the error of a correlation over 10,000 minutes. Closer than this, either way, the result is `insufficient`, or `fail` when both orders reach `MIN_TIMING_R` at a shift beyond `MAX_BEST_SHIFT`; the reverse order better by this much is a `fail`. Not used when each record holds one value. |
 
 ## Reading the timing lines
 

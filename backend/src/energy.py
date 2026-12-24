@@ -14,7 +14,8 @@ Formulas:
   counts as rest, so a total needs FULL_COVERED_MIN.
 - A workout is a bout of 10 minutes or more at 3 MET or more (moderate intensity), interrupted by at most 2 minutes
   at a time (Troiano et al. 2008, doi 10.1249/mss.0b013e31815a51b3). Two rules are ours: BOUT_SHARE_PCT of its minutes
-  have a value of 3 MET or more, and the mean of its values is 3 MET or more. No activity type is guessed.
+  have a value of 3 MET or more, and the mean of its values is 3 MET or more. Several bouts of one stretch are one
+  workout, whose length, MET and heart rate are those of its bouts. No activity type is guessed.
 
 A day (local midnight to midnight, after the first cutover's date) needs MIN_COVERED_MIN minutes with a value for its
 active calories. Its total needs FULL_COVERED_MIN of them and the day to be over. Without a profile there are no
@@ -119,15 +120,16 @@ def total_kcal(mets: Iterable[float], p: Profile, day: date) -> float:
     return resting_kcal(p, day) + sum(m - 1 for m in mets if m > 1) * p.weight_kg / 60
 
 
-def bouts(minutes: Dict[datetime, float]) -> List[tuple]:
-    """[(start, end, mean MET)] of {minute start: MET}, by start; end is exclusive."""
+def workout_bouts(minutes: Dict[datetime, float]) -> List[List[tuple]]:
+    """The workouts in {minute start: MET}, by start, each as its bouts [(start, end, MET values)]; end is exclusive.
+    The bouts cut from one stretch (minutes at WORKOUT_MET with no longer gap than WORKOUT_GAP_MIN) are one workout."""
     runs: List[List[datetime]] = []
     for t in sorted(t for t, m in minutes.items() if m >= WORKOUT_MET):
         if runs and t - runs[-1][-1] <= (WORKOUT_GAP_MIN + 1) * MINUTE:
             runs[-1].append(t)
         else:
             runs.append([t])
-    return [bout for run in runs for bout in _bouts_in(run, minutes)]
+    return [found for found in (_bouts_in(run, minutes) for run in runs) if found]
 
 
 def _bouts_in(hits: List[datetime], minutes: Dict[datetime, float]) -> List[tuple]:
@@ -140,9 +142,8 @@ def _bouts_in(hits: List[datetime], minutes: Dict[datetime, float]) -> List[tupl
             if length < WORKOUT_MIN or 100 * n < BOUT_SHARE_PCT * length:
                 continue
             known = [minutes[t] for t in (start + k * MINUTE for k in range(length)) if t in minutes]
-            mean = sum(known) / len(known)
-            if mean >= WORKOUT_MET:
-                return [*_bouts_in(hits[:i], minutes), (start, end, mean), *_bouts_in(hits[i + n:], minutes)]
+            if sum(known) / len(known) >= WORKOUT_MET:
+                return [*_bouts_in(hits[:i], minutes), (start, end, known), *_bouts_in(hits[i + n:], minutes)]
     return []
 
 
@@ -188,25 +189,34 @@ def load(conn: Connection, columns: Iterable[str], start: date, end: date) -> Di
     return {k: pd.Series(v, dtype=float) for k, v in out.items() if k in set(columns)}
 
 
-def _heart_rate(conn: Connection, start: datetime, end: datetime) -> Optional[int]:
-    """The mean of the ring's 5-minute heart rates over [start, end), each weighted by its overlap; None when they cover
-    less than BOUT_SHARE_PCT of it."""
-    total = weight = 0.0
-    for stamp, bpm in conn.execute(text(
-            "SELECT timestamp, bpm FROM heart_rate WHERE ring_id IS NOT NULL AND timestamp > :a AND timestamp < :b"),
-            {"a": sql_datetime(start - HR_BIN), "b": sql_datetime(end)}):
-        t = datetime.fromisoformat(stamp)
-        overlap = (min(t + HR_BIN, end) - max(t, start)).total_seconds()
-        total, weight = total + bpm * overlap, weight + overlap
-    return round(total / weight) if 100 * weight >= BOUT_SHARE_PCT * (end - start).total_seconds() else None
+def _heart_rate(conn: Connection, spans: List[tuple]) -> Optional[int]:
+    """The mean of the ring's 5-minute heart rates over the spans [start, end), each weighted by its overlap; None when
+    they cover less than BOUT_SHARE_PCT of them."""
+    total = weight = length = 0.0
+    for start, end in spans:
+        length += (end - start).total_seconds()
+        for stamp, bpm in conn.execute(text(
+                "SELECT timestamp, bpm FROM heart_rate "
+                "WHERE ring_id IS NOT NULL AND timestamp > :a AND timestamp < :b"),
+                {"a": sql_datetime(start - HR_BIN), "b": sql_datetime(end)}):
+            t = datetime.fromisoformat(stamp)
+            overlap = (min(t + HR_BIN, end) - max(t, start)).total_seconds()
+            total, weight = total + bpm * overlap, weight + overlap
+    return round(total / weight) if 100 * weight >= BOUT_SHARE_PCT * length else None
 
 
 def workouts(conn: Connection, day: date) -> List[dict]:
-    """The bouts that start on `day` (read a day either side, so one across midnight is whole and counted once)."""
-    lo = _midnight(day)
-    return [{"start_time": start.isoformat(), "end_time": end.isoformat(), "minutes": (end - start) // MINUTE,
-             "average_met": round(met, 1), "average_heart_rate": _heart_rate(conn, start, end)}
-            for start, end, met in bouts(ring_minutes(conn, lo - DAY, lo + 2 * DAY)) if start.date() == day]
+    """The workouts that start on `day` (read a day either side, so one across midnight is whole and counted once), from
+    the first bout's start to the last one's end; minutes is the bouts' own, without the time between them."""
+    lo, out = _midnight(day), []
+    for found in workout_bouts(ring_minutes(conn, lo - DAY, lo + 2 * DAY)):
+        spans, values = [(start, end) for start, end, _ in found], [m for *_, known in found for m in known]
+        if spans[0][0].date() == day:
+            out.append({"start_time": spans[0][0].isoformat(), "end_time": spans[-1][1].isoformat(),
+                        "minutes": sum((end - start) // MINUTE for start, end in spans),
+                        "average_met": round(sum(values) / len(values), 1),
+                        "average_heart_rate": _heart_rate(conn, spans)})
+    return out
 
 
 def block(conn: Connection, day: date) -> Optional[dict]:

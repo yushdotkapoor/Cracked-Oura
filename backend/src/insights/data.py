@@ -148,10 +148,27 @@ class Snapshot:
             cell_eras = eras[(positions[:, None] + np.arange(-width, 0)[None, :]) - lo]
             row_eras = eras[positions - lo]
             windows = np.where(cell_eras != row_eras[:, None], np.nan, windows)
+        if metric_id == "own.active_calories" and positions.size:
+            # A partly covered day is neither part of a usual range nor compared with one: missing hours aren't quiet.
+            partly = self._partly_covered()
+            near = positions[:, None] + np.arange(-windows.shape[1], 1)[None, :]  # the window, then the day
+            hidden = np.isin(near, partly)
+            windows = np.where(hidden[:, :-1] | hidden[:, -1:], np.nan, windows)
         st = stats.window_stats(windows, C.MIN_SCALE.get(metric_id, 0.0))
         st["value"] = self.series(metric_id, start, end)
         st["z"] = stats.robust_z(st["value"], st)
         return st
+
+    def _partly_covered(self) -> np.ndarray:
+        """The positions of the days whose active calories come from less than energy.FULL_COVERED_MIN minutes."""
+        from backend.src import energy
+
+        def compute():
+            with mc._engine().connect() as conn:
+                covered = energy.load(conn, [energy.COVERED], self.first, self.last).get(energy.COVERED, {})
+            return np.array([self.pos(d) for d, n in covered.items() if n < energy.FULL_COVERED_MIN], dtype=int)
+
+        return self.memo(("partly covered",), compute)
 
     def tags(self) -> pd.DataFrame:
         """All tag events (columns of metric_catalog.load_tag_events)."""

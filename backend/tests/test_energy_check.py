@@ -221,6 +221,26 @@ def test_half_of_our_bouts_must_be_workouts_of_oura_s(clean_out, listed, expecte
     assert '"found_pct", "value": 100' in "".join(sa._OUT)
 
 
+@pytest.mark.parametrize("pattern", [[4.0] * 4, [4.0, 4.0, 4.0, 1.0]], ids=["solid", "3 on, 1 off"])
+def test_a_broken_up_workout_is_confirmed_once(clean_out, pattern):
+    """20 workouts of Oura's, 112 minutes each, and 60 times 16 minutes that Oura does not list: 20 of 80, in both
+    patterns. Counted by bouts, 3 on and 1 off would make 7 confirmed ones of each workout: 140 of 200, 70 %."""
+    import sqlite3
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE workout (start_time, end_time)")
+    days = {}
+    for i in range(80):
+        start = datetime(2026, 1, 5) + timedelta(days=i)
+        length = 112 if i < 20 else 16
+        days[start.date()] = ({start + m * energy.MINUTE: pattern[m % 4] for m in range(length)}, None, None)
+        if i < 20:
+            conn.execute("INSERT INTO workout VALUES (?, ?)", (str(start), str(start + timedelta(minutes=length))))
+    assert ec.workouts(conn, days) == "fail"
+    found = {x["statistic"]: x["value"] for x in map(json.loads, sa._OUT)}
+    assert (found["found_pct"], found["confirmed_pct"]) == (100, 25)
+
+
 @pytest.mark.parametrize("minutes, expected", [
     (590, ("fail", "fail")), (600, ("pass", "fail")), (1319, ("pass", "fail")), (1320, ("pass", "pass"))])
 def test_the_coverage_gates(clean_out, minutes, expected):
@@ -258,6 +278,26 @@ def test_the_order_gate_when_the_orders_are_close(clean_out, monkeypatch, ours, 
 
     monkeypatch.setattr(ec, "shifts", lambda met, motion: (
         [0.0] * ec.MAX_SHIFT + [reverse if met else ours] + [0.0] * ec.MAX_SHIFT, 5000))
+    assert ec.timing([Fake()]) == expected
+
+
+@pytest.mark.parametrize("ours, reverse, expected", [
+    ((0.50, 5), (0.49, -5), "fail"), ((0.49, 2), (0.50, 2), "fail"),       # whichever it is, the time is wrong
+    ((0.50, 5), (0.49, 0), "insufficient"), ((0.50, 1), (0.49, 5), "insufficient"),
+    ((0.30, 5), (0.29, 5), "insufficient"),                                # one of them says nothing
+    ((0.50, 5), (0.40, 0), "fail"), ((0.50, 1), (0.40, 5), "pass")])
+def test_the_order_gate_when_the_best_shifts_are_off(clean_out, monkeypatch, ours, reverse, expected):
+    class Fake:
+        records, motion = [(0, (10, 20))], {}
+
+        def met(self, backwards):
+            return backwards
+
+    def shifts(met, motion):
+        r, shift = reverse if met else ours
+        return [r if i == ec.MAX_SHIFT + shift else 0.0 for i in range(2 * ec.MAX_SHIFT + 1)], 5000
+
+    monkeypatch.setattr(ec, "shifts", shifts)
     assert ec.timing([Fake()]) == expected
 
 

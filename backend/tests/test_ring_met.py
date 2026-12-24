@@ -159,6 +159,20 @@ def test_a_failure_in_the_met_rows_holds_back_nothing_else(env, monkeypatch):  #
         assert (layouts.TAG_ACTIVITY_MET, "ZeroDivisionError") in rows(errors)
         assert rows("SELECT COUNT(*) FROM ring_decode_error WHERE error = 'ZeroDivisionError'") == rows(
             "SELECT COUNT(*) FROM ring_record WHERE tag = ?", (layouts.TAG_ACTIVITY_MET,))   # the generator sends a few
+    # One chunk fails at a time: the error rows are its own records' only, though it loads its neighbours' nearest days
+    # as well, and the chunk after it leaves them.
+    real = derive._met_rows
+
+    def failed_with(chunk):
+        calls = []
+        with monkeypatch.context() as patch:
+            patch.setattr(derive, "_met_rows",
+                          lambda *args: broken() if calls.append(1) or len(calls) == chunk else real(*args))
+            ring.reference()
+        return {r[0] for r in rows("SELECT record_id FROM ring_decode_error WHERE error = 'ZeroDivisionError'")}
+
+    second, third = failed_with(2), failed_with(3)
+    assert second and third and not second & third
     ring.reference()
     assert rows(errors) == before and rows("SELECT * FROM ring_met_5min ORDER BY timestamp") == met_rows
 

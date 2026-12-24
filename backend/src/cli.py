@@ -1265,7 +1265,8 @@ def _ring_lines(ring: Dict[str, Any], now_ms: int) -> List[str]:
               f"                  undated {decode.get('undated_records', 0)}, approximately dated "
               f"{decode.get('approx_dated_records', 0)}, failed records {decode.get('failed_records', 0)}, "
               f"failed chunks {', '.join(failed_chunks) if failed_chunks else 'none'}, "
-              f"dropped anchors {decode.get('dropped_anchors', 0)}"]
+              f"dropped anchors {decode.get('dropped_anchors', 0)}",
+              f"                  activity records without MET values {decode.get('failed_met_records') or 'none'}"]
     if key.get("escrowed"):
         offline = "confirmed" if key.get("offline_copy_confirmed") else "not confirmed"
         proven = "proven" if key.get("verified") else "not yet proven"

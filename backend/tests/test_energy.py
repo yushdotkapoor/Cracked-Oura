@@ -69,8 +69,25 @@ def _minutes(*mets, start=T):
     ([4.0] * 20 + [None, None, 4.0] * 10, [(0, 26, 4.0)]),
 ])
 def test_bouts_by_hand(mets, expected):
-    assert energy.bouts(_minutes(*mets)) == [
+    assert [(start, end, sum(known) / len(known)) for found in energy.workout_bouts(_minutes(*mets))
+            for start, end, known in found] == [
         (T + a * MINUTE, T + b * MINUTE, pytest.approx(m)) for a, b, m in expected]
+
+
+def _spans(*mets):
+    return [[((start - T) // MINUTE, (end - T) // MINUTE) for start, end, _ in found]
+            for found in energy.workout_bouts(_minutes(*mets))]
+
+
+def test_the_bouts_of_one_stretch_are_one_workout():
+    # 3 minutes on, 1 off, for 48 minutes: 12 of 15 minutes are 80 %, 15 of 19 are not.
+    assert _spans(*[4.0, 4.0, 4.0, 1.0] * 12) == [[(0, 15), (16, 31), (32, 47)]]
+    # 12 solid minutes, every third minute until 38, 40 solid ones, every third again, 12 solid ones. The best part has
+    # 45 values in 55 minutes; 13 values in 15 minutes are left before it, and as many after it.
+    sparse = [None, None, 4.0] * 8 + [None, None]
+    assert _spans(*[4.0] * 12, *sparse, *[4.0] * 40, *sparse, *[4.0] * 12) == [[(0, 15), (23, 78), (101, 116)]]
+    # Three easy minutes end the stretch: two workouts.
+    assert _spans(*[4.0] * 10, 1.0, 1.0, 1.0, *[4.0] * 10) == [[(0, 10)], [(13, 23)]]
 
 
 @pytest.mark.parametrize("change", [{"weight_kg": 29}, {"weight_kg": float("nan")}, {"height_cm": 1.75}, {"sex": "x"},
@@ -213,6 +230,7 @@ def test_today_and_the_metric_screen_mark_them_as_ours(ring_days):
     tiles = {t["id"]: t for s in page["sections"] if s["kind"] == "tiles" for t in s["items"]}
     active = tiles["own.active_calories"]
     assert (active["display"], active["note"]) == ("23 kcal", "Our own estimate, from 11 h of data")
+    assert active["sentence"] == "From 11 h of data, so it is not compared with your usual range."
     assert active["usual"] is active["baseline"] is active["diff"] is active["good"] is None
     assert tiles["own.total_calories"]["value"] is None and tiles["own.total_calories"]["note"] == "Our own estimate"
     # A workout of Oura's on the day wins.
@@ -220,6 +238,63 @@ def test_today_and_the_metric_screen_mark_them_as_ours(ring_days):
     detail["workouts"] = [{"id": "w", "activity": "running", "intensity": None, "start_time": "2026-12-03T18:00:00",
                            "end_time": "2026-12-03T18:30:00", "calories": None, "distance": None}]
     assert [w["label"] for w in app_view._workouts(detail)["items"]] == ["Running"]
+
+
+def test_a_broken_up_workout_is_one_line_with_its_active_minutes(ring_days):
+    from backend.src.database import engine
+
+    day = date(2026, 12, 8)
+    with engine.connect() as conn:
+        # 3 minutes on, 1 off, from 10:00 to 10:47: the bouts are 10:00-10:15, 10:16-10:31 and 10:32-10:47.
+        _plant(conn, day, [1.0] * 600 + [5.0, 5.0, 5.0, 1.0] * 12 + [1.0] * 2)
+        for i in range(10):
+            conn.execute(text("INSERT INTO heart_rate VALUES (:t, 120, 'awake', 1)"),
+                         {"t": sql_datetime(datetime(2026, 12, 8, 10) + 5 * i * MINUTE)})
+        found = energy.workouts(conn, day)
+        conn.rollback()
+    # 45 of the 47 minutes; in each bout 12 minutes at 5 and 3 at 1: 63 / 15 = 4.2 MET.
+    assert found == [{"start_time": "2026-12-08T10:00:00", "end_time": "2026-12-08T10:47:00", "minutes": 45,
+                      "average_met": 4.2, "average_heart_rate": 120}]
+
+
+def test_a_partly_covered_day_is_neither_compared_nor_part_of_the_usual_range(ring_days):
+    """12-10 to 12-17 are whole days with 40 to 47 minutes at 4 MET (140 to 165 kcal), 12-18 and 12-19 end at 11:00 with
+    70 kcal, 12-20 is whole."""
+    from backend.src.database import engine
+
+    cli.main(["energy", "set-profile", *ARGS])
+    cli.main(["energy", "show", *energy.COMPONENTS])
+    with engine.begin() as conn:
+        for i in range(11):
+            day = date(2026, 12, 10) + timedelta(days=i)
+            whole = i not in (8, 9)
+            active = 40 + i % 8 if whole else 20
+            _plant(conn, day, [1.0] * 640 + [4.0] * active + [1.0] * ((1440 if whole else 660) - 640 - active))
+            conn.execute(text("INSERT INTO heart_rate VALUES (:t, 60, 'awake', 1)"),
+                         {"t": sql_datetime(datetime(day.year, day.month, day.day))})
+    try:
+        ids = ["own.active_calories"]
+        whole, = insights.baselines("2026-12-20", ids, allow_own=True)["metrics"]
+        assert whole["n"] == 9 and whole["low"] >= 140 and whole["status"] != "unknown"    # 12-03 is the ninth
+        partly, = insights.baselines("2026-12-19", ids, allow_own=True)["metrics"]
+        assert (partly["value"], partly["low"], partly["high"], partly["status"]) == (70, None, None, "unknown")
+
+        page = ring_days.get("/api/app/v1/today?day=2026-12-19").json()
+        tile, = [t for s in page["sections"] if s["kind"] == "tiles" for t in s["items"] if t["id"] == ids[0]]
+        body = ring_days.get("/api/app/v1/metric/own.active_calories?end=2026-12-19").json()
+        for shown in (tile, body["current"]):
+            assert (shown["display"], shown["vs_usual"], shown["usual"], shown["diff"]) == (
+                "70 kcal", "unknown", None, None)
+            assert shown["note"] == "Our own estimate, from 11 h of data"
+            assert shown["sentence"] == "From 11 h of data, so it is not compared with your usual range."
+        body = ring_days.get("/api/app/v1/metric/own.active_calories?end=2026-12-20").json()
+        assert body["current"]["usual"] and body["current"]["note"] is None
+        assert "usual range (" in body["current"]["sentence"]
+        assert body["series"]["low"][-2] is None and body["series"]["low"][-1] is not None
+    finally:
+        with engine.begin() as conn:
+            for table in ("ring_met_5min", "heart_rate"):
+                conn.execute(text(f"DELETE FROM {table} WHERE timestamp >= '2026-12-10'"))
 
 
 def test_the_own_scores_answer_is_the_same_with_everything_shown(ring_days):
@@ -262,7 +337,7 @@ def test_a_bout_s_heart_rate_is_weighted_ours_and_needs_80_percent_of_it(ring_da
     start = datetime(2026, 12, 8, 10, 3)
     with engine.connect() as conn:
         def rate(minutes):
-            return energy._heart_rate(conn, start, start + minutes * MINUTE)
+            return energy._heart_rate(conn, [(start, start + minutes * MINUTE)])
 
         def plant(minute, bpm, ring):
             conn.execute(text("INSERT INTO heart_rate VALUES (:t, :b, 'awake', :r)"),
@@ -274,6 +349,8 @@ def test_a_bout_s_heart_rate_is_weighted_ours_and_needs_80_percent_of_it(ring_da
         assert rate(7) == 143                           # 10:03 to 10:10: (2 x 100 + 5 x 160) / 7 = 142.9
         assert rate(8) == 143                           # 7 of 8 minutes, 88 %
         assert rate(9) is None                          # 7 of 9 minutes, 78 %
+        # Of two bouts, 10:03 to 10:05 and 10:06 to 10:10: (2 x 100 + 4 x 160) / 6.
+        assert energy._heart_rate(conn, [(start, start + 2 * MINUTE), (start + 3 * MINUTE, start + 7 * MINUTE)]) == 140
         conn.execute(text("DELETE FROM heart_rate WHERE ring_id IS NOT NULL AND timestamp >= '2026-12-08'"))
         assert rate(7) is None
         conn.rollback()
