@@ -546,15 +546,19 @@ public final class DrainEngine: @unchecked Sendable {
     /// END: the disconnect happened in withConnection; now Schedule.afterSession, once, and the END line.
     private func end(serial: String, _ outcome: SessionOutcome, battery: BatchHeader.Battery?, okEnd: SessionEnd) -> SessionOutcome {
         let now = deps.clock.nowMs()
+        var tellLow = false
         do {
             try deps.state.update { state in
                 guard var ring = state.rings[serial] else { return }
                 Schedule.afterSession(&ring, outcome: outcome, nowMs: now)
                 if let battery {   // for the status screen (v3:1338)
-                    ring.batteryPercent = battery.percent
-                    ring.batteryAtMs = battery.atMs
+                    tellLow = ring.takeBattery(percent: battery.percent, atMs: battery.atMs)
                 }
                 state.rings[serial] = ring
+            }
+            // Only once saved, so that a commit that fails cannot make it repeat. The level goes to the owner, never to the log.
+            if tellLow, let battery {
+                deps.notifier.notify(kind: "battery_low", text: "Your ring's battery is low: \(battery.percent)%. Charge it soon.")
             }
         } catch {
             deps.log.note("drain", "schedule not persisted")
@@ -739,6 +743,7 @@ public final class DrainEngine: @unchecked Sendable {
             case .fresh: next = fresh(s)
             case .final(let entered): next = final(s, entered: entered)
             case .end(let outcome):
+                await readSensors(s, link, after: outcome)
                 if s.ignored > 0 { deps.log.note("drain", "\(s.ignored) frames ignored") }
                 if let status = s.restoreStatus { deps.log.note("drain", "daytime heart rate automatic: status \(status)") }
                 // [M 9] and WP-D2 ruling 3: counts only, no record bytes; whether the flush hands over the tail.
@@ -747,6 +752,16 @@ public final class DrainEngine: @unchecked Sendable {
                 }
                 return outcome
             }
+        }
+    }
+
+    /// METRICS-1: the sensors' modes, read in an ordinary sync once FINAL has saved everything: the outcome is decided, so
+    /// no reply, refusal or silence can fail or latch the session. Not for the wizard's drain, CR4's re-read, or a session
+    /// that yields; a wizard that comes, or the background time running out, ends the reads.
+    private func readSensors(_ s: Session, _ link: RingLink, after outcome: SessionOutcome) async {
+        guard outcome == .ok, !s.fromPairing, s.resetReadAsked == nil, s.end != .yield, s.end != .expiry else { return }
+        await SensorIO.readAll(serial: s.serial, sender: sender, deps: deps) {
+            !link.isLost && !s.finishSoon() && !deps.gate.pairingWaits
         }
     }
 

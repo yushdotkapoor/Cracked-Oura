@@ -138,7 +138,7 @@ extension AppDelegate: UNUserNotificationCenterDelegate {
     }
 }
 
-/// RingCore's local notifications (the kinds `upload_pause`, `drain_pause`, `sync_latch`).
+/// RingCore's local notifications (the kinds `upload_pause`, `drain_pause`, `sync_latch`, `battery_low`).
 struct LocalNotifier: Notifier {
     func notify(kind: String, text: String) {
         let content = UNMutableNotificationContent()

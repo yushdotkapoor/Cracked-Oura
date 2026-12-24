@@ -936,6 +936,10 @@ extension AppServices {
 
     /// LIVE-1: a live session of the paired ring (the first by serial), on its one transport; nil while none is paired.
     public func liveStream() -> LiveStreaming? {
+        liveSession().map { RingLive(session: $0.session, serial: $0.serial, services: self) }
+    }
+
+    private func liveSession() -> (session: LiveSession, serial: String)? {
         guard let serial = (try? state.read())?.rings.keys.sorted().first,
               let peripheralId = (try? state.read())?.rings[serial]?.peripheralId else { return nil }
         let p = parts
@@ -943,6 +947,27 @@ extension AppServices {
             transport: links.transport(serial: serial, peripheralId: peripheralId), cipher: p.cipher, digest: p.digest,
             clock: p.clock, zone: p.zone, ids: p.ids, state: state, keys: p.keychain, sink: uploader, notifier: p.notifier,
             log: p.log, appInfo: p.appInfo, gate: gate)
-        return RingLive(session: LiveSession(serial: serial, deps: deps), serial: serial, services: self)
+        return (LiveSession(serial: serial, deps: deps), serial)
+    }
+
+    /// METRICS-1: the owner's tap on one of the paired ring's sensors (SensorsModel.tap), as `RingLive.run` runs a live
+    /// session: inside a background task, the ring's pending connect cancelled, a sync that is due going first. Then the
+    /// arming is re-checked, and live, which gave way, starts again.
+    public func switchSensor(_ sensor: RingSensor, on: Bool) async -> SensorSwitch {
+        guard let (session, serial) = liveSession() else {
+            var none = SensorSwitch(sensor, on: on)
+            none.end = .noRing
+            return none
+        }
+        let links = links, coordinator = coordinator!
+        let endRunTime = await parts.runTime { session.stop() }
+        let did = await session.switchSensor(sensor, on: on, prepare: {
+            links.cancel(serial: serial)
+            coordinator.liveTookRing(serial: serial)
+        })
+        coordinator.recheckArming()
+        drainEnded(serial)
+        await endRunTime()
+        return did
     }
 }

@@ -58,7 +58,28 @@ public enum Allowlist {
         [0x2f, 0x03, 0x26, 0x02, 0x00],                           // LIVE-2: and back to 0; no other `2f 03 26`
     ]
 
+    /// METRICS-1: the three sensors' frames: read the mode, on, off. Allowed only in a context that names them
+    /// (`SendContext.sensors`), which only the drain's reads after FINAL and the owner's switch have. No other id or mode.
+    static let sensorFrames: [RingSensor: (read: [UInt8], on: [UInt8], off: [UInt8])] = [
+        .steps: ([0x2f, 0x02, 0x20, 0x0b], [0x2f, 0x03, 0x22, 0x0b, 0x01], [0x2f, 0x03, 0x22, 0x0b, 0x00]),
+        .bloodOxygen: ([0x2f, 0x02, 0x20, 0x04], [0x2f, 0x03, 0x22, 0x04, 0x01], [0x2f, 0x03, 0x22, 0x04, 0x00]),
+        .workoutHeartRate: ([0x2f, 0x02, 0x20, 0x03], [0x2f, 0x03, 0x22, 0x03, 0x01], [0x2f, 0x03, 0x22, 0x03, 0x00]),
+    ]
+
+    private static func allows(_ bytes: [UInt8], sensors: SensorAccess) -> Bool {
+        switch sensors {
+        case .read:
+            return sensorFrames.values.contains { $0.read == bytes }
+        case .set(let sensor, let on):
+            guard let frames = sensorFrames[sensor] else { return false }
+            return bytes == frames.read || bytes == (on ? frames.on : frames.off)
+        }
+    }
+
     private static func allows(_ bytes: [UInt8], context: SendContext, digest: RingDigest) -> Bool {
+        if let sensors = context.sensors {
+            return !context.inPairing && context.wizard == nil && !context.live && allows(bytes, sensors: sensors)
+        }
         if unconditional.contains(bytes) { return true }
         let inWizard = context.inPairing || context.wizard != nil
         if liveOnly.contains(bytes) { return context.live && !inWizard }

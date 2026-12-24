@@ -131,11 +131,12 @@ final class CodecAllowlistTests: XCTestCase {
             case .installKey: return [.installKey(Self.key), .installKey(Array(Self.key.dropLast())), .installKey(block)]
             case .setClock: return [.setClock(unixSeconds: 1798761600, tzByte: 0), .setClock(unixSeconds: .max, tzByte: 0xff)]
             case .fetch: return [.fetch(startMs: 0), .fetch(startMs: .max)]
+            case .setSensor: return RingSensor.allCases.flatMap { [.setSensor($0, on: true), .setSensor($0, on: false)] }
             }
         }
         let one: [Command] = [.firmware, .serial, .hardwareId, .battery, .nonce, .flush, .daytimeHeartRateAuto, .setBundlingOn,
                               .liveMotionStart, .liveOff, .liveHeartRateStart, .liveHeartRateSubscribe, .liveHeartRateUnsubscribe, .featureStatus(feature: 0), .capabilities(page: 0), .authenticate(block: []), .installKey([]),
-                              .setClock(unixSeconds: 0, tzByte: 0), .fetch(startMs: 0)]
+                              .setClock(unixSeconds: 0, tzByte: 0), .fetch(startMs: 0), .setSensor(.steps, on: true)]
         let every = one.flatMap(values(like:))
         let always = ["0803000000", "1803080010", "1803180010", "0c00", "2f012b", "2f03220201", "280100", "2f022005",
                       "2f022002", "2f020100", "2f020101", "120980ec366b0000000000", "1209ffffffffffffffffff",
@@ -147,6 +148,8 @@ final class CodecAllowlistTests: XCTestCase {
             (Self.pairing(), Set(always + [install, "2f020301"])),
             (Self.pairing(acked), Set(always + [authenticate, install, "2f020301"])),
             (Self.live, Set(always + [authenticate] + Self.liveFrames)),
+            (Self.sensors(.read), ["2f02200b", "2f022004", "2f022003"]),
+            (Self.sensors(.set(.steps, on: true)), ["2f02200b", "2f03220b01"]),
         ]
         for (context, frames) in expected {
             XCTAssertEqual(Set(every.map { $0.encoded() }.filter { allowed($0, context) }.map(hexString)), frames)
@@ -201,6 +204,55 @@ final class CodecAllowlistTests: XCTestCase {
             assertRefused(hex(near))
             assertRefused(hex(near), Self.pairing())
             assertRefused(hex(near), Self.live)
+        }
+    }
+
+    static func sensors(_ access: SensorAccess, inPairing: Bool = false, wizard: WizardState? = nil, live: Bool = false) -> SendContext {
+        SendContext(inPairing: inPairing, wizard: wizard, live: live, sensors: access)
+    }
+
+    /// METRICS-1: the nine frames, literally, each only in the context that names its sensor (and value); every other
+    /// `2f 03 22 xx yy` and `2f 02 20 xx` is refused in every context but where it was allowed before.
+    func testTheSensorsAddedExactlyNineFrames() {
+        let frames: [(RingSensor, read: String, on: String, off: String)] = [
+            (.steps, "2f02200b", "2f03220b01", "2f03220b00"),
+            (.bloodOxygen, "2f022004", "2f03220401", "2f03220400"),
+            (.workoutHeartRate, "2f022003", "2f03220301", "2f03220300"),
+        ]
+        XCTAssertEqual(frames.map(\.0), RingSensor.allCases)
+        var expected: [(name: String, context: SendContext, frames: Set<String>)] = [
+            ("read", Self.sensors(.read), Set(frames.map(\.read))),
+        ]
+        for (sensor, read, on, off) in frames {
+            XCTAssertEqual(hexString(Command.featureStatus(feature: sensor.id).encoded()), read)
+            XCTAssertEqual(hexString(Command.setSensor(sensor, on: true).encoded()), on)
+            XCTAssertEqual(hexString(Command.setSensor(sensor, on: false).encoded()), off)
+            expected.append(("\(sensor) on", Self.sensors(.set(sensor, on: true)), [read, on]))
+            expected.append(("\(sensor) off", Self.sensors(.set(sensor, on: false)), [read, off]))
+        }
+        var acked = Self.readyWizard()
+        acked.installState = .acked
+        let before: Set<String> = ["2f022005", "2f022002", "2f03220201"]
+        expected += [("sync", Self.sync, before), ("live", Self.live, before.union(["2f03220203"])),
+                     ("wizard", Self.pairing(), before), ("wizard, acked", Self.pairing(acked), before)]
+        // A sensor access joined to the wizard or a live session allows nothing.
+        for access in [SensorAccess.read, .set(.steps, on: true)] {
+            expected += [("in pairing", Self.sensors(access, inPairing: true), []),
+                         ("with a wizard", Self.sensors(access, wizard: acked), []), ("live", Self.sensors(access, live: true), [])]
+        }
+        var every: [[UInt8]] = Self.rows().map(\.bytes) + Self.liveFrames.map(hex)
+        for id in UInt8.min ... .max {
+            every.append([0x2f, 0x02, 0x20, id])
+            for value in UInt8.min ... .max { every.append([0x2f, 0x03, 0x22, id, value]) }
+        }
+        for (name, context, frames) in expected {
+            let passed = Set(every.filter { allowed($0, context) }.map(hexString))
+            let ours = context.sensors == nil ? passed.filter { $0.hasPrefix("2f0220") || $0.hasPrefix("2f0322") } : passed
+            XCTAssertEqual(ours, frames, name)
+            for frame in frames {   // another length
+                assertRefused(hex(frame) + [0x00], context)
+                assertRefused(Array(hex(frame).dropLast()), context)
+            }
         }
     }
 

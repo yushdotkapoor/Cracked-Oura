@@ -121,7 +121,7 @@ private struct RootView: View {
             .tabItem { Label("Trends", systemImage: "chart.line.uptrend.xyaxis") }
             .tag(AppNavigation.Pane.trends)
             NavigationStack(path: $navigation.ringPath) {
-                StatusView(model: screens.status, open: { navigation.ringPath = [$0] })
+                StatusView(model: screens.status, sensors: screens.sensors, open: { navigation.ringPath = [$0] })
                     .navigationTitle("Ring")
                     .navigationBarTitleDisplayMode(.inline)
                     .modifier(RingMenu(sender: screens.syncLog, open: { navigation.ringPath = [$0] }))
@@ -317,6 +317,7 @@ struct WizardView: View {
 /// under a collapsed "Details" (StatusGroups).
 struct StatusView: View {
     let model: StatusModel
+    let sensors: SensorsModel
     /// Pushes a page over this one: the Server screen (a line's "Open Server") or the wizard ("Set up ring").
     let open: (AppNavigation.RingPage) -> Void
     @State private var tick = 0
@@ -339,6 +340,7 @@ struct StatusView: View {
                                 .buttonStyle(.borderedProminent)
                         }
                     }
+                    if !groups.showsSetup { SensorsCard(model: sensors) }
                     if !groups.server.isEmpty {
                         GlowCard {
                             Label { Text(verbatim: "Server").font(Theme.Typeface.label) } icon: { Image(systemName: "server.rack") }
@@ -405,6 +407,52 @@ struct StatusView: View {
                             tick += 1
                         }
                         .buttonStyle(.bordered)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// METRICS-1: the ring's three sensors, each with what the ring last reported and a button to switch it. A button, not a
+/// Toggle: only a tap can act, and nothing shows a state the ring did not report.
+struct SensorsCard: View {
+    let model: SensorsModel
+    @StateObject private var redraw: Redraw
+
+    init(model: SensorsModel) {
+        self.model = model
+        _redraw = StateObject(wrappedValue: Redraw(model.onChange))
+    }
+
+    var body: some View {
+        // Every 30 s as the page: a sync in the background reads the sensors too.
+        TimelineView(.periodic(from: .now, by: 30)) { _ in
+            let rows = model.rows
+            if !rows.isEmpty {
+                GlowCard {
+                    Label { Text(verbatim: "Sensors").font(Theme.Typeface.label) } icon: { Image(systemName: "waveform.path.ecg") }
+                        .foregroundStyle(Theme.Palette.text)
+                    Text(verbatim: SensorsModel.costText).font(.subheadline).foregroundStyle(Theme.Palette.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    ForEach(rows, id: \.sensor) { row in
+                        VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                            Text(verbatim: row.title).font(Theme.Typeface.label).foregroundStyle(Theme.Palette.text)
+                            Text(verbatim: row.state).font(.subheadline).foregroundStyle(Theme.Palette.textMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                            if let note = row.note {
+                                Text(verbatim: note).font(.subheadline).foregroundStyle(Theme.Palette.text)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            HStack(spacing: Theme.Space.s) {
+                                ForEach(row.offers, id: \.self) { on in
+                                    Button(on ? "Turn on" : "Turn off") { Task { await model.tap(row.sensor, on: on) } }
+                                        .buttonStyle(.bordered)
+                                        .accessibilityLabel(Text(verbatim: "\(on ? "Turn on" : "Turn off") \(row.title)"))
+                                }
+                            }
+                            .disabled(model.isAsking)
+                        }
                     }
                 }
             }

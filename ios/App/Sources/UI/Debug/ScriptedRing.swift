@@ -201,6 +201,8 @@ final class UIRing: RingTransport, @unchecked Sendable {
     private var ms: UInt64 = 5_000
     private var authenticated = false
     private var nonce: [UInt8] = []
+    /// METRICS-1: the sensors' modes by id.
+    private var sensorModes: [UInt8: UInt8] = [0x0b: 0, 0x04: 0, 0x03: 0]
     private var nonceCounter: UInt8 = 0
     private var continuation: AsyncStream<[UInt8]>.Continuation?
     private var stream: AsyncStream<[UInt8]>?
@@ -280,9 +282,9 @@ final class UIRing: RingTransport, @unchecked Sendable {
     var lastAttErrorWasInsufficientSecurity: Bool { true }
 
     /// Under the lock.
-    private func deliver(_ notifications: [[UInt8]]) {
+    private func deliver(_ notifications: [[UInt8]], afterMs: UInt64? = nil) {
         let gen = generation
-        clock.schedule(afterMs: latencyMs) { [self] in
+        clock.schedule(afterMs: afterMs ?? latencyMs) { [self] in
             lock.withLock {
                 guard gen == generation else { return }
                 for n in notifications { continuation?.yield(n) }
@@ -347,6 +349,11 @@ final class UIRing: RingTransport, @unchecked Sendable {
             deliver([bundlingOff ? [0x2f, 0x06, 0x21, 0x05, 0, 0, 0, 0] : [0x2f, 0x06, 0x21, 0x05, 1, 0, 1, 0]])
         } else if b == [0x2f, 0x02, 0x20, 0x02] {
             deliver([[0x2f, 0x06, 0x21, 0x02, 1, 0, 1, 0]])
+        } else if b.count == 4, b.starts(with: [0x2f, 0x02, 0x20]), let mode = sensorModes[b[3]] {   // METRICS-1: at once, as DrainSim's
+            deliver([[0x2f, 0x06, 0x21, b[3], mode, 0, 0, 0]], afterMs: 0)
+        } else if b.count == 5, b.starts(with: [0x2f, 0x03, 0x22]), sensorModes[b[3]] != nil {
+            sensorModes[b[3]] = b[4]
+            deliver([[0x2f, 0x03, 0x23, b[3], 0x00]])
         } else if b == [0x2f, 0x02, 0x01, 0x00] || b == [0x2f, 0x02, 0x01, 0x01] {
             deliver([[0x2f, 0x04, 0x02, b[3], 0x01, 0x01]])
         } else if b == [0x2f, 0x02, 0x03, 0x01] {
