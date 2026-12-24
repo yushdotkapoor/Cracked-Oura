@@ -20,7 +20,8 @@ public final class SensorsModel: @unchecked Sendable {
         public let note: String?
     }
 
-    static let costText = "Turning one on may use more ring battery. For blood oxygen, Oura gives up to two days less per charge on a Ring 4."
+    static let costText = "Turning one on may use more ring battery. Oura says blood oxygen can cost up to two days per charge on a Ring 4. "
+        + "Nobody has published a figure for your Ring 5."
     static let askingText = "Asking the ring…"
 
     private let state: StateStore

@@ -131,6 +131,41 @@ final class SensorReadTests: XCTestCase {
         }
     }
 
+    /// CR4's re-read reads no sensors; the ordinary sync after it does.
+    func testTheResetReReadReadsNothing() {
+        let w = DrainWorld()
+        w.ring.add(5)
+        XCTAssertEqual(w.session(), .ok)
+        w.setRing { $0.sensors = nil }
+        var read = DrainEngine.ResetRead(fromMs: 0, id: "")
+        w.setRing { read = DrainEngine.beginResetRead(&$0) }
+        let before = w.ring.writes.count
+        XCTAssertEqual(w.session(resetRead: read), .ok)
+        XCTAssertEqual(w.lastEnd, .caughtUp, "nothing but the re-read keeps the sensors from being read")
+        XCTAssertFalse(w.ring.writes.dropFirst(before).contains { reads.contains($0) })
+        XCTAssertNil(w.ringState.sensors)
+        XCTAssertEqual(w.session(), .ok)
+        XCTAssertEqual(w.ringState.sensors?.count, 3)
+    }
+
+    /// The background time running out, or a wizard that comes, during the first read: only that one is sent.
+    func testAnExpiryOrAWizardDuringTheReadsEndsThem() {
+        for wizard in [false, true] {
+            let w = DrainWorld(), asked = ResultBox<Bool>(), entered = ResultBox<SessionGate.Entry>()
+            let gate = w.gate, executor = w.sim.executor
+            w.ring.sensorRead = { _ in
+                guard asked.value == nil else { return .silence }
+                asked.set(true)
+                if wizard { _ = executor.start { entered.set(await gate.enterPairing()) } }
+                return .silence   // its second lets the wizard wait before the next read
+            }
+            XCTAssertEqual(w.session(finishSoon: { !wizard && asked.value == true }), .ok)
+            XCTAssertEqual(w.lastEnd, .caughtUp, "it came after FINAL")
+            XCTAssertEqual(w.ring.writes.filter { reads.contains($0) }, [reads[0]], wizard ? "a wizard" : "an expiry")
+            XCTAssertEqual(entered.value, wizard ? .entered : nil)
+        }
+    }
+
     /// A state that cannot be saved then: the older values stay, and the sync still ended ok.
     func testModesThatCannotBeSaved() {
         let w = DrainWorld()

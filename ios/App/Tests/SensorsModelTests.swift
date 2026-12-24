@@ -101,11 +101,8 @@ final class SensorsModelTests: XCTestCase {
         XCTAssertEqual(asked.items, ["steps true"], "nothing asks again")
     }
 
-    /// The app's own: the tap connects, authenticates, sends one switch and reads it back; the arming is checked again.
-    func testTheAppsSwitch() async throws {
-        let w = try world()
-        let model = w.screens.sensors
-        let tap = Task { await model.tap(.bloodOxygen, on: true) }
+    /// The ring's side of one accepted "blood oxygen on": its connect, authentication, the ack and the read-back.
+    private func answerTheSwitch(_ w: UIAppScreensTests.World) async {
         await waitUntil("connects") { w.driver.starts.contains { $0.afterMs == 0 } }
         w.driver.emit(.ready(peripheralId: BackgroundLinksTests.ringB))
         for (n, value) in [[0x2f, 0x10, 0x2c] + [UInt8](repeating: 7, count: 15), [0x2f, 0x02, 0x2e, 0x00], [0x2f, 0x03, 0x23, 0x04, 0x00],
@@ -114,6 +111,38 @@ final class SensorsModelTests: XCTestCase {
             w.driver.emit(.wrote(nil))
             w.driver.emit(.value(value))
         }
+    }
+
+    /// Live, kept off the ring by a switch, starts as soon as the switch ends: its back-off's wait is never woken here.
+    func testLiveComesBackAtOnceAfterASwitch() async throws {
+        let w = try world(), sleeper = TestSleeper(), services = w.services
+        let live = LiveModel(make: { services.liveStream() }, store: GestureStore(files: LiveMemoryFiles()), sleep: { await sleeper.sleep($0) })
+        services.setDrainEnded { _ in live.ringFreed() }   // as AppScreens, whose own live model really sleeps
+        let tap = Task { await services.switchSensor(.bloodOxygen, on: true) }
+        await waitUntil("the switch connects") { w.driver.starts.contains { $0.afterMs == 0 } }
+        live.phaseChanged(active: true, background: false)
+        await waitUntil("live waits for its back-off") { sleeper.waiting == 1 }
+        await answerTheSwitch(w)
+        await waitUntil("live connects") { w.driver.starts.filter { $0.afterMs == 0 }.count == 2 }
+        XCTAssertEqual(sleeper.asked, [2_000], "by the switch's end, not by its back-off")
+        live.phaseChanged(active: false, background: true)
+        await waitUntil("live ended") {
+            w.driver.emit(.failed(.connectFailed))
+            return !live.isRunning
+        }
+        sleeper.wake()
+        let did = await tap.value
+        XCTAssertEqual(did.readBack?.mode, 1)
+    }
+
+    /// The app's own: the tap connects, authenticates, sends one switch and reads it back; the arming is checked again.
+    func testTheAppsSwitch() async throws {
+        let w = try world()
+        let model = w.screens.sensors
+        w.services.coordinator.recheckArming()   // the launch's arming: a delayed connect for the next sync
+        XCTAssertEqual(w.services.links.delayed, ["RINGB"])
+        let tap = Task { await model.tap(.bloodOxygen, on: true) }
+        await answerTheSwitch(w)
         await waitUntil("done") { !model.isAsking }
         if model.isAsking { return w.driver.emit(.failed(.connectFailed)) }
         await tap.value
@@ -123,6 +152,7 @@ final class SensorsModelTests: XCTestCase {
         XCTAssertEqual(model.rows[1].offers, [false])
         XCTAssertEqual(try w.services.state.read().rings["RINGB"]?.sensors?["blood_oxygen"]?.mode, 1)
         XCTAssertFalse(w.services.gate.sessionRunning(serial: "RINGB"))
+        XCTAssertEqual(w.services.links.delayed, ["RINGB"], "the next sync is armed again")
         XCTAssertTrue(w.log.lines.contains { $0.contains("sensor blood oxygen: switch on sent, ack 0") }, "\(w.log.lines)")
     }
 
