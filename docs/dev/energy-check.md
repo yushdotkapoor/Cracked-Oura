@@ -91,9 +91,9 @@ calories and workouts is printed, nothing about a score. A total is compared onl
 | `TOTAL_MAX_BIAS_PCT` | 10 | Resting energy is most of the total, and the Mifflin formula is within 10 % of a measurement for [most adults](https://pubmed.ncbi.nlm.nih.gov/23631843/). |
 | `TOTAL_MAX_MEDIAN_ERROR_PCT` | 10 | The same. There is no limit on r: the total hardly varies, and what varies is the active part. |
 | `MIN_WORKOUTS` | 20 | Of Oura's, and of ours counted as for `MIN_CONFIRMED_PCT`. Below 20, one workout moves a share by more than 5 points. |
-| `WORKOUT_OVERLAP` | 0.5 | Half of Oura's workout inside our bouts counts as found: the two may start at different minutes. |
+| `WORKOUT_OVERLAP` | 0.5 | Half of Oura's workout inside our bouts counts as found, and half of our workout's own minutes inside Oura's workouts counts as confirmed: the two may start at different minutes. Less than half is another workout: 15 minutes of Oura's do not confirm 5 hours of ours. A minute that two of Oura's workouts hold counts once. |
 | `MIN_FOUND_PCT` | 70 | Yoga or weights stay below 3 MET and cannot be found this way; most walks, runs and rides must be. |
-| `MIN_CONFIRMED_PCT` | 50 | At least half of what we would show is a workout to Oura too. All of ours that touch the same workout of Oura's count as one, so breaks do not raise the share; each of ours that touches none counts once. Brisk walks Oura leaves out are the rest. |
+| `MIN_CONFIRMED_PCT` | 50 | At least half of what we would show is a workout to Oura too. Each of ours is judged alone. All confirmed ones that touch the same workout of Oura's then count as one, so breaks do not raise the share; each one that is not confirmed counts once. Brisk walks Oura leaves out are the rest. |
 
 **Ring days.** The ring's own records. The gates count for each verdict, but `covered_for_total` only for the total
 calories'.

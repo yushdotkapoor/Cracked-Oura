@@ -271,6 +271,29 @@ def test_ours_in_one_workout_of_oura_s_count_as_one(clean_out):
     assert _ours_and_theirs(split[:45], theirs)["gate"] == ("insufficient", "5-19")
 
 
+@pytest.mark.parametrize("length, listed, expected", [
+    (300, [(100, 115)], (0, "fail")), (60, [(10, 35)], (0, "fail")), (60, [(10, 50)], (100, "pass")),
+    (60, [(10, 39)], (0, "fail")), (60, [(10, 40)], (100, "pass")),                # exactly half is enough
+    (60, [(10, 25), (35, 50)], (100, "pass")),                                     # two of Oura's together
+    (60, [(10, 35), (15, 35)], (0, "fail")),                                       # 25 minutes, listed twice
+    (60, [(-3, 58)], (100, "pass"))])                                              # an honest good case
+def test_ours_is_confirmed_when_oura_s_cover_half_of_it(clean_out, length, listed, expected):
+    """20 of ours of `length` minutes, and Oura's at `listed` minutes from the start of each."""
+    starts = [10 + i * 400 for i in range(20)]
+    found = _ours_and_theirs([(a, a + length) for a in starts], [(a + x, a + y) for a in starts for x, y in listed])
+    assert (found["found_pct"][0], found["confirmed_pct"][0], found["gate"][0]) == (100, *expected)
+
+
+def test_half_is_of_the_bouts_minutes_and_each_of_ours_is_judged_alone(clean_out):
+    # Of two of ours in one workout of Oura's, the second has 15 of 40 minutes in it: 1 of 2, not joined to the first.
+    assert _ours_and_theirs([(0, 30), (35, 75)], [(0, 50)])["confirmed_pct"] == (50, "1-4")
+    # 3 minutes on, 1 off: bouts 0-15, 16-31 and 32-47, 45 minutes of a span of 47. Until 24, 23 of them are covered,
+    # more than half of 45 but not of 47; until 23 it is 22.
+    broken = [(k * 4, k * 4 + 3) for k in range(12)]
+    assert _ours_and_theirs(broken, [(0, 24)])["confirmed_pct"] == (100, "1-4")
+    assert _ours_and_theirs(broken, [(0, 23)])["confirmed_pct"] == (0, "1-4")
+
+
 def test_ours_that_share_oura_s_workouts_in_a_chain_count_as_one(clean_out):
     # Ours 0-15 touches A only and 40-55 B only; 20-35 touches both, so the three are one. Of 4 of ours, 1 of 2.
     found = _ours_and_theirs([(0, 15), (20, 35), (40, 55), (100, 115)], [(0, 28), (28, 55)])

@@ -48,9 +48,9 @@ ACTIVE_MAX_MEDIAN_ERROR_PCT = 20
 TOTAL_MAX_BIAS_PCT = 10
 TOTAL_MAX_MEDIAN_ERROR_PCT = 10
 MIN_WORKOUTS = 20              # of Oura's, and of ours as the confirmed share counts them
-WORKOUT_OVERLAP = 0.5          # a workout of Oura's is found when our bouts cover this share of it
+WORKOUT_OVERLAP = 0.5          # found: our bouts cover this share of Oura's workout; confirmed: the reverse
 MIN_FOUND_PCT = 70
-MIN_CONFIRMED_PCT = 50         # our workouts that touch one of Oura's
+MIN_CONFIRMED_PCT = 50         # our workouts that Oura's cover by WORKOUT_OVERLAP
 MIN_REST_MINUTES = 300
 REST_MET = (0.9, 1.1)          # the median MET of resting minutes, inclusive
 MIN_RING_DAYS = 5              # whole days: the first and the last are left out
@@ -174,7 +174,8 @@ def _overlap(a: tuple, b: tuple) -> float:
 
 def workouts(conn, days: dict) -> str:
     """Our workouts in Oura's met minutes against Oura's of 10 minutes or more in the same minutes. One of ours counts
-    once, however many bouts it has, and all of ours that touch the same workout of Oura's count as one."""
+    once, however many bouts it has. It is confirmed when Oura's cover WORKOUT_OVERLAP of its bouts' minutes, and all
+    confirmed ones that touch the same workout of Oura's count as one."""
     from backend.src import energy
     from backend.src.scores.night import to_datetime
 
@@ -188,10 +189,17 @@ def workouts(conn, days: dict) -> str:
     theirs = [w for w in covered if w[1] - w[0] >= energy.WORKOUT_MIN * energy.MINUTE]
     found = sum(sum(_overlap(w, b) for bouts in ours for b in bouts) >= WORKOUT_OVERLAP * (w[1] - w[0]).total_seconds()
                 for w in theirs)
+    listed_time: list = []  # Oura's workouts joined where they overlap, so that no minute counts twice
+    for start, end in sorted(covered):
+        if listed_time and start <= listed_time[-1][1]:
+            listed_time[-1] = (listed_time[-1][0], max(listed_time[-1][1], end))
+        else:
+            listed_time.append((start, end))
     unmatched, confirmed = 0, []  # confirmed: sets of Oura's workouts, no two of which share one
     for bouts in ours:
-        touched = {i for i, w in enumerate(covered) if any(_overlap(w, b) for b in bouts)}
-        if touched:
+        active = sum((end - start).total_seconds() for start, end, _ in bouts)
+        if sum(_overlap(w, b) for w in listed_time for b in bouts) >= WORKOUT_OVERLAP * active:
+            touched = {i for i, w in enumerate(covered) if any(_overlap(w, b) for b in bouts)}
             joined = [g for g in confirmed if g & touched]
             confirmed = [g for g in confirmed if not g & touched] + [touched.union(*joined)]
         else:
