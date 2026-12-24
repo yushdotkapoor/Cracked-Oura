@@ -235,6 +235,8 @@ public struct LiveSummary: Equatable, Sendable {
     /// Audit 0e01d08d, major 1: a motion session found a heart rate cleanup pending, kept that flag, and undoes the
     /// subscription in its stop.
     public var heartRatePending = false
+    /// METRICS-1: a session that only switches a sensor (`switchSensor`): no stream, no cleanup.
+    public var sensor: SensorSwitch?
     private var lastSeq: UInt8?
     private var lastValidMs: Int?
 
@@ -285,6 +287,7 @@ public struct LiveSummary: Equatable, Sendable {
         // LIVE-5: a connect that ran out of time (30 s) is told apart from one that failed at once; both end as
         // `connectFailed`.
         let ended = end == .connectFailed && failure == .error(reason: "connect timed out") ? "connect timed out" : end.rawValue
+        if let sensor { return sensor.line(ended: ended) }
         if cleanup { return "live \(kind.rawValue) cleanup: ended: \(ended)\(stopped)" }
         var parts: [String] = []
         if kind == .both {
@@ -401,6 +404,63 @@ public final class LiveSession: @unchecked Sendable {
             await self.stopStreams(&s)
             self.settle(s)
         }
+    }
+
+    /// METRICS-1: the owner's tap on a sensor's switch, in a connection of its own: a live session gives way as to a drain,
+    /// then authentication, the switch once, its ack, and the mode read back, which is what the app shows. Nothing is ever
+    /// sent again. A stop (a sync that is due, ring setup, the background time) before the switch sends nothing; after it
+    /// the few seconds left run out. When the mode could not be read back the ring is due now, so the next drain reads it.
+    public func switchSensor(_ sensor: RingSensor, on: Bool, prepare: @Sendable () -> Void = {}) async -> SensorSwitch {
+        await deps.gate.stopLive(serial: serial)
+        var start = LiveSummary(kind: .motion, end: .busy)
+        start.sensor = SensorSwitch(sensor, on: on)
+        let summary = await session(start, prepare: prepare) { _, s in
+            var did = SensorSwitch(sensor, on: on)
+            s.end = await self.exchange(&did)
+            s.sensor = did
+        }
+        var did = summary.sensor ?? SensorSwitch(sensor, on: on)
+        did.end = summary.end
+        return did
+    }
+
+    private func exchange(_ did: inout SensorSwitch) async -> LiveEnd {
+        if let asked { return asked }
+        let sensor = did.sensor, access = SensorAccess.set(did.sensor, on: did.on)
+        var attempts = 0
+        guard setRing({ ring in
+            ring.change(sensor) {
+                $0.attempts += 1
+                $0.ack = SensorAck.none.text
+                attempts = $0.attempts
+            }
+        }) else { return .stateFailed }
+        did.attempts = attempts
+        did.sent = true
+        do {
+            let reply = try await sender.request(.setSensor(sensor, on: did.on), context: SensorIO.context(access), timeoutMs: Self.replyMs) {
+                SensorIO.answers($0, 0x23, sensor) && ($0.payload[0] == 0x2f || $0.payload.count >= 3)
+            }
+            did.ack = reply.payload[0] == 0x2f ? .refused(reply.payload[1]) : .status(reply.payload[2])
+        } catch LinkError.timeout {
+            did.ack = SensorAck.none
+        } catch is GuardError {
+            did.sent = false
+            return .guardRefused
+        } catch {
+            did.ack = SensorAck.none
+            did.readBack = .lost
+        }
+        if did.readBack == nil {
+            did.readBack = await SensorIO.read(sensor, sender: sender, access: access, timeoutMs: Self.replyMs)
+        }
+        let ack = did.ack ?? .none, answer = did.readBack ?? .silent, now = deps.clock.nowMs()
+        setRing { ring in
+            ring.change(sensor) { $0.ack = ack.text }
+            ring.keep(answer, of: sensor, atMs: now)
+            if answer.mode == nil, ring.nextAttemptMs > now { ring.nextAttemptMs = now }
+        }
+        return answer == .lost ? .linkLost : .stopped
     }
 
     /// The gate's slot, the ring's key, the connect and the authentication; then `body` on the authenticated link.

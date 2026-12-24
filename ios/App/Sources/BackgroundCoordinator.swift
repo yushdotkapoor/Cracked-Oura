@@ -1015,7 +1015,7 @@ public final class AppServices: @unchecked Sendable {
         lock.withLock { drainEndedHook = ended }
     }
 
-    private func drainEnded(_ serial: String) {
+    func drainEnded(_ serial: String) {
         lock.withLock { drainEndedHook }?(serial)
     }
 

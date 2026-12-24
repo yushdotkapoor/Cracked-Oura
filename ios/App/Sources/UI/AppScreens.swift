@@ -27,6 +27,8 @@ public final class AppScreens: @unchecked Sendable {
     public let prompt: OwnerPromptAdapter
     public let wizard: WizardModel
     public let status: StatusModel
+    /// METRICS-1: the Ring tab's sensors, over the same state.
+    public let sensors: SensorsModel
     public let server: ServerModel
     /// The Ring tab's "Send sync log" (its ⋯ menu).
     public let syncLog: SyncLogSender
@@ -84,6 +86,7 @@ public final class AppScreens: @unchecked Sendable {
                                               counters: services.coordinator.debugCounters)
                              },
                              wake: { _ = services.wake() }, clearHolds: { uploader.clearHolds() })
+        sensors = SensorsModel(state: services.state, change: { sensor, on in await services.switchSensor(sensor, on: on) })
         let deleteOldToken: @Sendable () -> Void = {
             do { try dashboard.bundleChanged() } catch {
                 parts.log.note("dashboard", "access: an old token could not be looked for or deleted")

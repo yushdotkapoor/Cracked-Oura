@@ -119,7 +119,8 @@ public protocol Log: Sendable {
     func note(_ category: String, _ message: String)
 }
 
-/// A local notification. The kinds are `upload_pause`, `drain_pause` and `sync_latch` (amendment 14 G-4).
+/// A local notification. The kinds are `upload_pause`, `drain_pause` and `sync_latch` (amendment 14 G-4), and
+/// `battery_low` (METRICS-1).
 public protocol Notifier: Sendable {
     func notify(kind: String, text: String)
 }

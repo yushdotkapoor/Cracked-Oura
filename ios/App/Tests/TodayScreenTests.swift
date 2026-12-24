@@ -703,7 +703,7 @@ final class TodayViewSourceTests: XCTestCase {
             "DashboardModel(services: services, tokens: KeychainDashboardTokens())",
             "@State private var navigation = AppNavigation()",
             "TabView(selection: $navigation.pane)",
-            "NavigationStack(path: $navigation.ringPath) { StatusView(model: screens.status, open: { navigation.ringPath = [$0] })",
+            "NavigationStack(path: $navigation.ringPath) { StatusView(model: screens.status, sensors: screens.sensors, open: { navigation.ringPath = [$0] })",
             ".navigationDestination(for: AppNavigation.RingPage.self) { page in switch page {",
             "case .setup: WizardView(model: screens.wizard).navigationTitle(\"Ring setup\")",
             ".tag(AppNavigation.Pane.ring)",

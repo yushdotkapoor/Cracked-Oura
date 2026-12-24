@@ -112,7 +112,9 @@ final class WizardEngineTests: XCTestCase {
                 cursors.append(try XCTUnwrap(w.state.rings[w.serial]).cursorMs)
             }
             let stored = w.ring.stored.map { Record(ringMs: $0.ringMs, tag: $0.tag, body: $0.body) }
-            return (try Self.batchRecords(w), try XCTUnwrap(w.state.rings[w.serial]), stored, cursors)
+            var ring = try XCTUnwrap(w.state.rings[w.serial])
+            ring.sensors = nil   // METRICS-1: the wizard's session reads no sensor, so the last read is an older one
+            return (try Self.batchRecords(w), ring, stored, cursors)
         }
         let two = try sessions(alternating: true)
         let one = try sessions(alternating: false)

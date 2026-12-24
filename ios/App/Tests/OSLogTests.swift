@@ -1518,10 +1518,15 @@ final class OSLogTests: XCTestCase {
             "DashboardClient.swift: response.status": statuses + ["307", "404"],
             "DashboardClient.swift: response.body.count": ["0", "59", "24047", "524289"],
             "DashboardClient.swift: endpoint": ["today", "night", "metric", "week", "metrics"],
-            "ScriptedParts.swift: kind": ["sync_latch", "upload_pause", "drain_pause"],
+            "ScriptedParts.swift: kind": ["sync_latch", "upload_pause", "drain_pause", "battery_low"],
             // LIVE-1: the restore's reply status after each drain's authentication, and a live session's line.
             "DrainEngine.swift: status": bytes + ["none"],
-            "LiveSession.swift: line": Self.liveLines(),
+            "LiveSession.swift: line": Self.liveLines() + Self.sensorSwitchLines(),
+            // METRICS-1: a sensor's mode and the last switch's ack after each sync (SensorIO.readAll).
+            "Sensors.swift: sensor.name": ["steps", "blood oxygen", "workout heart rate"],
+            "Sensors.swift: answer.text": ["mode 1, status 0, state 2, sub 0", "mode 255, status 255, state 255, sub 255", "mode 1, status 0, state 2",
+                                           "odd reply, 3 bytes", "refused 255", "no reply", "link lost", "guard refused the frame"],
+            "Sensors.swift: ack": ["none", "0", "255", "refused 1", "no reply"], "Sensors.swift: attempts": counts,
             // GEST-0: the Motion session's gesture line (MotionRecognizer.Stats.line).
             "LiveModel.swift: gestures": GestureSegmentationTests.lines(),
             // GEST-1: a recorded step's counts and the recording's size.
@@ -1767,6 +1772,24 @@ final class OSLogTests: XCTestCase {
                 (timedOut.failure, timedOutCleanup.failure) = (.error(reason: "connect timed out"), .error(reason: "connect timed out"))
                 return [LiveSummary(kind: kind, end: end).line(), full.line(), unanswered.line(), cleanup.line(), cleanupUnanswered.line(),
                         timedOut.line(), timedOutCleanup.line()]
+            }
+        }
+    }
+
+    /// METRICS-1: a switch's line (SensorSwitch.line, by LiveSummary.line).
+    static func sensorSwitchLines() -> [String] {
+        RingSensor.allCases.flatMap { sensor in
+            LiveEnd.allCases.flatMap { end -> [String] in
+                var summary = LiveSummary(kind: .motion, end: end), did = SensorSwitch(sensor, on: false)
+                summary.sensor = did
+                var lines = [summary.line()]
+                for (ack, answer) in [(SensorAck.status(255), SensorAnswer.mode(255, rest: [255, 255, 255])), (.refused(255), .odd(count: 4)),
+                                      (.none, .lost), (.status(0), .refused(255))] {
+                    (did.sent, did.ack, did.readBack, did.attempts) = (true, ack, answer, 146_435)
+                    summary.sensor = did
+                    lines.append(summary.line())
+                }
+                return lines
             }
         }
     }

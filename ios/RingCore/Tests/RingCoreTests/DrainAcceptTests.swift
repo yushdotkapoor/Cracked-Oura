@@ -228,7 +228,7 @@ final class DrainAcceptTests: XCTestCase {
         XCTAssertEqual(w.ring.fetchStarts[before + 1], 0)
         XCTAssertTrue(w.ringState.ownClockMissed)
         XCTAssertTrue(w.ringState.unreachableSuspected)
-        XCTAssertGreaterThanOrEqual(w.ringState.lastEvidenceMs, w.ring.writeTimes[w.ring.writeTimes.count - 3])
+        XCTAssertGreaterThanOrEqual(w.ringState.lastEvidenceMs, w.ring.writeTimes[w.ring.writeTimes.count - 6])   // the last three are METRICS-1's reads
     }
 
     func testFreshRow2NeedsNoAcceptedRecords() {
@@ -336,7 +336,9 @@ final class DrainAcceptTests: XCTestCase {
 
     func testLinkLossInEveryState() {
         let times = referenceTimes()
-        XCTAssertEqual(times.count, 9)   // LIVE-1: the restore after the authentication is the third
+        // LIVE-1: the restore after the authentication is the third. METRICS-1: the last three, after FINAL, read the
+        // sensors; a link lost there does not fail the session (SensorReadTests).
+        XCTAssertEqual(times.count, 12)
         var cuts: [(String, (DrainWorld) -> Void)] = []
         for k in 1 ... 9 { cuts.append(("after write \(k)", { $0.ring.dropAfterWrite = k })) }
         for k in 0 ..< 9 {
@@ -370,10 +372,10 @@ final class DrainAcceptTests: XCTestCase {
 
         let w = DrainWorld()
         w.ring.add(5)
-        w.ring.stray = [0x0e, 0x02, 0xaa, 0xbb]   // after each of the 9 writes, before its answer
+        w.ring.stray = [0x0e, 0x02, 0xaa, 0xbb]   // after each write, before its answer; METRICS-1's three reads count none
         XCTAssertEqual(w.session(), .ok)
         XCTAssertEqual(w.ring.writes, clean.ring.writes, "the same session")
-        XCTAssertEqual(w.ring.writes.count, 9)
+        XCTAssertEqual(w.ring.writes.count, 12)
         XCTAssertEqual(w.sealedRecords(), clean.sealedRecords())
         XCTAssertEqual(w.ringState, clean.ringState)
         XCTAssertEqual(w.log.count(containing: "drain: 9 frames ignored"), 1)

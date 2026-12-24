@@ -301,6 +301,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
     var nonceMode = NonceMode.ok
     var authMode = AuthMode.ok
     var batteryMode = BatteryMode.reply
+    var batteryPercent: UInt8 = 0x50
     var flushMode = FlushMode.reply(live: 2)
     /// The mode of the ring's nth fetch (from 1, over its life) at `start`.
     var fetchMode: (Int, UInt64) -> FetchMode = { _, _ in .normal }
@@ -397,6 +398,15 @@ final class SimRing: RingTransport, @unchecked Sendable {
     var ring5Also28: (ibiMs: UInt16, everyMs: UInt64)?
     /// LIVE-2: the daytime heart rate subscription is LATEST.
     private(set) var subscribed = false
+    /// METRICS-1: the sensors' modes by id (all off, as from the factory), and how the ring answers a read, and a switch:
+    /// with `ack` as its status, 0 also taking the mode.
+    enum SensorMode { case ok, silence, drop, refuse(UInt8), raw([UInt8]) }
+    var sensorModes: [UInt8: UInt8] = [0x0b: 0, 0x04: 0, 0x03: 0]
+    var sensorRead: (UInt8) -> SensorMode = { _ in .ok }
+    var sensorSwitch = SensorMode.ok
+    var sensorAck: UInt8 = 0x00
+    /// The ring takes the mode whatever it answers, or never.
+    var sensorTakes: Bool?
     var liveHeartRateMode = LiveHeartRateMode.beats(ibiMs: 857, validity: 1, everyMs: 857)
     var acmEveryMs: UInt64 = 40
     /// GEST-6: what the ring answers to the accelerometer's start (nil: nothing); another status or a refusal streams nothing.
@@ -519,7 +529,10 @@ final class SimRing: RingTransport, @unchecked Sendable {
         events.append("write " + hexString(Array(bytes.prefix(3))))
         // A sync's table, or a live session's (LIVE-1); the drain's own sends never reach the live frames past its guard.
         if (try? Allowlist.check(bytes, context: SendContext(inPairing: false, wizard: nil), digest: digest)) == nil,
-           (try? Allowlist.check(bytes, context: SendContext(inPairing: false, wizard: nil, live: true), digest: digest)) == nil {
+           (try? Allowlist.check(bytes, context: SendContext(inPairing: false, wizard: nil, live: true), digest: digest)) == nil,
+           !RingSensor.allCases.contains(where: { sensor in [true, false].contains { on in
+               (try? Allowlist.check(bytes, context: SendContext(inPairing: false, wizard: nil, sensors: .set(sensor, on: on)), digest: digest)) != nil
+           } }) {
             refusedWrites.append(bytes)
         }
         if failWrite == writeCalls {
@@ -643,7 +656,7 @@ final class SimRing: RingTransport, @unchecked Sendable {
             if refuseClock { deliver([[0x2f, 0x02, 0x2f, 0x01]]) }
         } else if bytes == [0x0c, 0x00] {
             switch batteryMode {
-            case .reply: deliver([[0x0d, 0x06, 0x50, 0x00, 0x00, 0x01, 0xf0, 0x0f]])
+            case .reply: deliver([[0x0d, 0x06, batteryPercent, 0x00, 0x00, 0x01, 0xf0, 0x0f]])
             case .silence: break
             case .refuse(let x): deliver([[0x2f, 0x02, 0x2f, x]])
             }
@@ -693,6 +706,11 @@ final class SimRing: RingTransport, @unchecked Sendable {
             case .status(let x): deliver([[0x2f, 0x03, 0x23, 0x02, x]])
             case .refuse(let x): deliver([[0x2f, 0x02, 0x2f, x]])
             }
+        } else if bytes.count == 4, bytes.starts(with: [0x2f, 0x02, 0x20]), let mode = sensorModes[bytes[3]] {
+            answerSensor(sensorRead(bytes[3]), [0x2f, 0x06, 0x21, bytes[3], mode, 0, 2, 0])
+        } else if bytes.count == 5, bytes.starts(with: [0x2f, 0x03, 0x22]), sensorModes[bytes[3]] != nil {
+            if sensorTakes ?? (sensorAck == 0) { sensorModes[bytes[3]] = bytes[4] }
+            answerSensor(sensorSwitch, [0x2f, 0x03, 0x23, bytes[3], sensorAck])
         } else if bytes == [0x2f, 0x03, 0x26, 0x02, 0x02] || bytes == [0x2f, 0x03, 0x26, 0x02, 0x00] {
             subscribed = bytes[4] == 0x02
             if let x = subscriptionReply { deliver([(subscribed ? [] : behind) + [0x2f, 0x03, 0x27, subscriptionReplyId, x]]) }
@@ -711,6 +729,20 @@ final class SimRing: RingTransport, @unchecked Sendable {
             let start = bytes[4 ..< 12].reversed().reduce(UInt64(0)) { $0 << 8 | UInt64($1) }
             fetchStarts.append(start)
             fetch(start: start, mode: fetchMode(fetchStarts.count, start))
+        }
+    }
+
+    /// At once, not after `latencyMs`: the drain's reads then take no time, and the older tests' clocks stay as they were.
+    private func answerSensor(_ mode: SensorMode, _ ok: [UInt8]) {
+        let latency = latencyMs
+        latencyMs = 0
+        defer { latencyMs = latency }
+        switch mode {
+        case .ok: deliver([ok])
+        case .silence: break
+        case .drop: deliver([], then: { [self] in dropLink() })
+        case .refuse(let x): deliver([[0x2f, 0x02, 0x2f, x]])
+        case .raw(let bytes): deliver([bytes])
         }
     }
 

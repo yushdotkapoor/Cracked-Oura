@@ -17,6 +17,8 @@ public enum Command: Equatable, Sendable {
     case liveMotionStart, liveOff, liveHeartRateStart
     /// LIVE-2: SetFeatureSubscription(DAYTIME_HR, LATEST), and back to 0. Ring 5 sends dense beats only with it.
     case liveHeartRateSubscribe, liveHeartRateUnsubscribe
+    /// METRICS-1: one of the three sensors on or off, for the owner's tap only (Sensors.swift).
+    case setSensor(RingSensor, on: Bool)
     #endif
 
     /// The frame bytes. Encoding never traps: a block or key of the wrong length gives a frame that no row
@@ -49,6 +51,7 @@ public enum Command: Equatable, Sendable {
         case .liveHeartRateStart: return [0x2f, 0x03, 0x22, 0x02, 0x03]
         case .liveHeartRateSubscribe: return [0x2f, 0x03, 0x26, 0x02, 0x02]
         case .liveHeartRateUnsubscribe: return [0x2f, 0x03, 0x26, 0x02, 0x00]
+        case .setSensor(let sensor, let on): return [0x2f, 0x03, 0x22, sensor.id, on ? 0x01 : 0x00]
         #endif
         }
     }
@@ -68,10 +71,13 @@ public struct SendContext: Sendable {
     public var wizard: WizardState?
     /// LIVE-1: a live session's sends (LiveSession.swift). Only this context allows the three live frames.
     public var live: Bool
+    /// METRICS-1: a sensor read or switch (Sensors.swift). Such a context allows its own sensor frames and no other frame.
+    public var sensors: SensorAccess?
 
-    public init(inPairing: Bool, wizard: WizardState?, live: Bool = false) {
+    public init(inPairing: Bool, wizard: WizardState?, live: Bool = false, sensors: SensorAccess? = nil) {
         self.inPairing = inPairing
         self.wizard = wizard
         self.live = live
+        self.sensors = sensors
     }
 }
