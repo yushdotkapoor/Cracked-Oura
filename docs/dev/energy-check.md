@@ -93,7 +93,7 @@ calories and workouts is printed, nothing about a score. A total is compared onl
 | `MIN_WORKOUTS` | 20 | Of Oura's, and of ours counted as for `MIN_CONFIRMED_PCT`. Below 20, one workout moves a share by more than 5 points. |
 | `WORKOUT_OVERLAP` | 0.5 | Half of Oura's workout inside our bouts counts as found, and half of our workout's own minutes inside Oura's workouts counts as confirmed: the two may start at different minutes. Less than half is another workout: 15 minutes of Oura's do not confirm 5 hours of ours. A minute that two of Oura's workouts hold counts once. |
 | `MIN_FOUND_PCT` | 70 | Yoga or weights stay below 3 MET and cannot be found this way; most walks, runs and rides must be. |
-| `MIN_CONFIRMED_PCT` | 50 | At least half of what we would show is a workout to Oura too. Each of ours is judged alone. All confirmed ones that touch the same workout of Oura's then count as one, so breaks do not raise the share; each one that is not confirmed counts once. Brisk walks Oura leaves out are the rest. |
+| `MIN_CONFIRMED_PCT` | 50 | At least half of what we would show is a workout to Oura too. One of ours is confirmed when Oura's workouts cover at least half of its active minutes (the sum of its parts, not first start to last end). Each is judged alone. All confirmed ones that share a workout of Oura's then count as one, so breaks do not raise the share; each one that is not confirmed counts once. Brisk walks Oura leaves out are the rest. |
 
 **Ring days.** The ring's own records. The gates count for each verdict, but `covered_for_total` only for the total
 calories'.

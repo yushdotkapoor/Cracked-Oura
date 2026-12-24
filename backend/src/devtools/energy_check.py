@@ -50,7 +50,7 @@ TOTAL_MAX_MEDIAN_ERROR_PCT = 10
 MIN_WORKOUTS = 20              # of Oura's, and of ours as the confirmed share counts them
 WORKOUT_OVERLAP = 0.5          # found: our bouts cover this share of Oura's workout; confirmed: the reverse
 MIN_FOUND_PCT = 70
-MIN_CONFIRMED_PCT = 50         # our workouts that Oura's cover by WORKOUT_OVERLAP
+MIN_CONFIRMED_PCT = 50         # our workouts with at least half of their active minutes in Oura's
 MIN_REST_MINUTES = 300
 REST_MET = (0.9, 1.1)          # the median MET of resting minutes, inclusive
 MIN_RING_DAYS = 5              # whole days: the first and the last are left out
@@ -175,7 +175,7 @@ def _overlap(a: tuple, b: tuple) -> float:
 def workouts(conn, days: dict) -> str:
     """Our workouts in Oura's met minutes against Oura's of 10 minutes or more in the same minutes. One of ours counts
     once, however many bouts it has. It is confirmed when Oura's cover WORKOUT_OVERLAP of its bouts' minutes, and all
-    confirmed ones that touch the same workout of Oura's count as one."""
+    confirmed ones that share a workout of Oura's count as one."""
     from backend.src import energy
     from backend.src.scores.night import to_datetime
 
