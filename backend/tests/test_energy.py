@@ -290,9 +290,24 @@ def test_a_partly_covered_day_is_neither_compared_nor_part_of_the_usual_range(ri
         body = ring_days.get("/api/app/v1/metric/own.active_calories?end=2026-12-20").json()
         assert body["current"]["usual"] and body["current"]["note"] is None
         assert "usual range (" in body["current"]["sentence"]
+        # Best, worst and average are the ten whole days' (12-03: 210; 140 to 164; 12-20: 147), not the 70 and 23.
+        stats = body["stats"]
+        assert (stats["count"], stats["best"]["value"], stats["worst"]["value"]) == (10, 210, 140)
+        assert stats["worst"]["day"] == "2026-12-10" and 140 < stats["average"]["value"] < 165
+        assert body["series"]["v"][-2] == 70                                                # the chart keeps the day
         assert body["series"]["low"][-2] is None and body["series"]["low"][-1] is not None
+        # No whole day in the period: none of the three.
+        with engine.begin() as conn:
+            conn.execute(text("DELETE FROM ring_met_5min WHERE timestamp < '2026-12-04'"))
+            conn.execute(text("DELETE FROM ring_met_5min WHERE timestamp >= '2026-12-10' AND timestamp < '2026-12-18'"))
+        body = ring_days.get("/api/app/v1/metric/own.active_calories?end=2026-12-19").json()
+        assert body["stats"] == {"best": None, "worst": None, "average": None, "count": 0}
+        assert body["current"]["value"] == 70
     finally:
         with engine.begin() as conn:
+            conn.execute(text("DELETE FROM ring_met_5min WHERE timestamp < '2026-12-04'"))
+            _plant(conn, date(2026, 12, 1), [1.0] * 1440)
+            _plant(conn, DAY, [1.0] * 1080 + [5.0] * 45 + [1.0] * 315)
             for table in ("ring_met_5min", "heart_rate"):
                 conn.execute(text(f"DELETE FROM {table} WHERE timestamp >= '2026-12-10'"))
 

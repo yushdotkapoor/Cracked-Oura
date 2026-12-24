@@ -241,6 +241,42 @@ def test_a_broken_up_workout_is_confirmed_once(clean_out, pattern):
     assert (found["found_pct"], found["confirmed_pct"]) == (100, 25)
 
 
+def _ours_and_theirs(ours, theirs) -> dict:
+    """The check's workout lines for our (start, end) at 4 MET against Oura's, in minutes from one midnight."""
+    import sqlite3
+
+    base = datetime(2026, 1, 5)
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE workout (start_time, end_time)")
+    conn.executemany("INSERT INTO workout VALUES (?, ?)",
+                     [[str(base + t * energy.MINUTE) for t in span] for span in theirs])
+    mets = {base + m * energy.MINUTE: 1.0 for m in range(max(end for _, end in [*ours, *theirs]))}
+    mets.update({base + m * energy.MINUTE: 4.0 for a, b in ours for m in range(a, b)})
+    sa._OUT.clear()
+    ec.workouts(conn, {base.date(): (mets, None, None)})
+    return {x["statistic"]: (x["value"], x["n"]) for x in map(json.loads, sa._OUT)}
+
+
+def test_ours_in_one_workout_of_oura_s_count_as_one(clean_out):
+    """20 workouts of Oura's, each three of ours with 3 minutes between, and 60 of ours that Oura lacks: 20 of 80.
+    Counted one by one it was 60 of 120, 50 %, a pass."""
+    theirs = [(i * 100, i * 100 + 51) for i in range(20)]
+    split = [(a + k * 18, a + k * 18 + 15) for a, _ in theirs for k in range(3)]
+    lone = [(i * 100, i * 100 + 15) for i in range(20, 80)]
+    found = _ours_and_theirs(split + lone, theirs)
+    assert (found["found_pct"][0], found["confirmed_pct"][0], found["gate"][0]) == (100, 25, "fail")
+    # The least number counts them the same way: 19 of Oura's and 57 of ours are 19.
+    assert _ours_and_theirs(split[:57], theirs[:19])["gate"] == ("insufficient", "5-19")
+    # Also with enough of Oura's: 15 split ones and 5 that we miss leave 15 of ours.
+    assert _ours_and_theirs(split[:45], theirs)["gate"] == ("insufficient", "5-19")
+
+
+def test_ours_that_share_oura_s_workouts_in_a_chain_count_as_one(clean_out):
+    # Ours 0-15 touches A only and 40-55 B only; 20-35 touches both, so the three are one. Of 4 of ours, 1 of 2.
+    found = _ours_and_theirs([(0, 15), (20, 35), (40, 55), (100, 115)], [(0, 28), (28, 55)])
+    assert found["confirmed_pct"] == (50, "1-4")
+
+
 @pytest.mark.parametrize("minutes, expected", [
     (590, ("fail", "fail")), (600, ("pass", "fail")), (1319, ("pass", "fail")), (1320, ("pass", "pass"))])
 def test_the_coverage_gates(clean_out, minutes, expected):

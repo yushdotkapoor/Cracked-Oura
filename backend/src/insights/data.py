@@ -150,7 +150,7 @@ class Snapshot:
             windows = np.where(cell_eras != row_eras[:, None], np.nan, windows)
         if metric_id == "own.active_calories" and positions.size:
             # A partly covered day is neither part of a usual range nor compared with one: missing hours aren't quiet.
-            partly = self._partly_covered()
+            partly = self.partly_covered()
             near = positions[:, None] + np.arange(-windows.shape[1], 1)[None, :]  # the window, then the day
             hidden = np.isin(near, partly)
             windows = np.where(hidden[:, :-1] | hidden[:, -1:], np.nan, windows)
@@ -159,7 +159,7 @@ class Snapshot:
         st["z"] = stats.robust_z(st["value"], st)
         return st
 
-    def _partly_covered(self) -> np.ndarray:
+    def partly_covered(self) -> np.ndarray:
         """The positions of the days whose active calories come from less than energy.FULL_COVERED_MIN minutes."""
         from backend.src import energy
 

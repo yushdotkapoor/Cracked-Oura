@@ -47,7 +47,7 @@ ACTIVE_MAX_BIAS_PCT = 15       # |mean(ours) - mean(Oura's)| / mean(Oura's)
 ACTIVE_MAX_MEDIAN_ERROR_PCT = 20
 TOTAL_MAX_BIAS_PCT = 10
 TOTAL_MAX_MEDIAN_ERROR_PCT = 10
-MIN_WORKOUTS = 20              # of Oura's, and of our bouts
+MIN_WORKOUTS = 20              # of Oura's, and of ours as the confirmed share counts them
 WORKOUT_OVERLAP = 0.5          # a workout of Oura's is found when our bouts cover this share of it
 MIN_FOUND_PCT = 70
 MIN_CONFIRMED_PCT = 50         # our workouts that touch one of Oura's
@@ -174,7 +174,7 @@ def _overlap(a: tuple, b: tuple) -> float:
 
 def workouts(conn, days: dict) -> str:
     """Our workouts in Oura's met minutes against Oura's of 10 minutes or more in the same minutes. One of ours counts
-    once, and is confirmed once, however many bouts it has."""
+    once, however many bouts it has, and all of ours that touch the same workout of Oura's count as one."""
     from backend.src import energy
     from backend.src.scores.night import to_datetime
 
@@ -188,14 +188,22 @@ def workouts(conn, days: dict) -> str:
     theirs = [w for w in covered if w[1] - w[0] >= energy.WORKOUT_MIN * energy.MINUTE]
     found = sum(sum(_overlap(w, b) for bouts in ours for b in bouts) >= WORKOUT_OVERLAP * (w[1] - w[0]).total_seconds()
                 for w in theirs)
-    confirmed = sum(any(_overlap(w, b) for w in covered for b in bouts) for bouts in ours)
+    unmatched, confirmed = 0, []  # confirmed: sets of Oura's workouts, no two of which share one
+    for bouts in ours:
+        touched = {i for i, w in enumerate(covered) if any(_overlap(w, b) for b in bouts)}
+        if touched:
+            joined = [g for g in confirmed if g & touched]
+            confirmed = [g for g in confirmed if not g & touched] + [touched.union(*joined)]
+        else:
+            unmatched += 1
+    counted = len(confirmed) + unmatched
     if theirs:
         _number("workouts", "workouts", "found_pct", 100 * found / len(theirs), len(theirs))
-    if ours:
-        _number("workouts", "workouts", "confirmed_pct", 100 * confirmed / len(ours), len(ours))
-    enough = min(len(theirs), len(ours)) >= MIN_WORKOUTS
+    if counted:
+        _number("workouts", "workouts", "confirmed_pct", 100 * len(confirmed) / counted, counted)
+    enough = min(len(theirs), counted) >= MIN_WORKOUTS
     return _gate("workouts", "workouts", enough, enough and 100 * found / len(theirs) >= MIN_FOUND_PCT
-                 and 100 * confirmed / len(ours) >= MIN_CONFIRMED_PCT, min(len(theirs), len(ours)))
+                 and 100 * len(confirmed) / counted >= MIN_CONFIRMED_PCT, min(len(theirs), counted))
 
 
 # --- Ring days ---

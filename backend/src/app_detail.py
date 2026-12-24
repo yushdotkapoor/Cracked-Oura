@@ -39,6 +39,7 @@ from backend.src.app_view import (CONTRACT, EVENT_NOTES, EVENT_TITLES, MAX_ITEMS
                                   MAX_SENTENCE, _clip, _finite, _info, _item, clock_from_local,
                                   describe_vs_usual, diff_from_usual, format_metric_text, format_range,
                                   value_kind, vs_usual)
+from backend.src.insights.data import snapshot
 from backend.src.metric_catalog import CATALOG, SHARED
 
 METRIC_DAYS = (30, 90, 365)
@@ -305,13 +306,18 @@ def metric(mid: str, end: str, days: int) -> dict:
         note, sentence = app_view.partly_covered(data_api.get_day(end_d.isoformat()))
         if note:
             current.update(note=note, sentence=sentence)
+    values = [p["v"] for p in points]
+    if mid == "own.active_calories":  # a day with few hours of data is no worst day (the usual range's own mask)
+        snap = snapshot()
+        partly = set(snap.partly_covered().tolist())
+        values = [None if snap.pos(start) + i in partly else v for i, v in enumerate(values)]
     return {
         "contract": CONTRACT,
         "id": mid, "label": m.label, "category": m.category, "description": m.description,
         "higher_is_better": m.higher_is_better, "end": end_d.isoformat(), "days": days,
         "current": current,
         "series": daily_series(mid, start, end_d, points),
-        "stats": _stats(mid, start, [p["v"] for p in points]),
+        "stats": _stats(mid, start, values),
         "contributors": _contributors(mid, end_d.isoformat()),
     }
 
