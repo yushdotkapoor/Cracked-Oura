@@ -12,7 +12,7 @@ page is the reference: what an archive holds, the same steps by hand, and what t
 
 | File | What it is |
 |---|---|
-| `oura_database.db` | the database, copied with SQLite's `VACUUM INTO` (a consistent snapshot taken in one read while the server runs, never a raw copy of the live file) |
+| `oura_database.db` | the database, copied with SQLite's `VACUUM INTO` (a consistent snapshot taken in one read while the server runs, never a raw copy of the live file). It holds the steps and workouts from Apple Health too (setup.md 7.9) |
 | `ring_keys.json` | the ring key(s), when present |
 | `ring_devices.json` | the phone device tokens, when present |
 | `auth.json` | the owner password hash and sessions |

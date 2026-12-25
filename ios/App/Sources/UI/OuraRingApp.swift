@@ -41,7 +41,8 @@ struct OuraRingApp: App {
                                              guard UIApplication.shared.applicationState == .active else { return }
                                              UIApplication.shared.open(url)
                                          } }
-                                     })
+                                     },
+                                     health: HealthKitReader())
             } else {
                 screens = nil
             }
@@ -121,7 +122,7 @@ private struct RootView: View {
             .tabItem { Label("Trends", systemImage: "chart.line.uptrend.xyaxis") }
             .tag(AppNavigation.Pane.trends)
             NavigationStack(path: $navigation.ringPath) {
-                StatusView(model: screens.status, sensors: screens.sensors, open: { navigation.ringPath = [$0] })
+                StatusView(model: screens.status, sensors: screens.sensors, health: screens.health, open: { navigation.ringPath = [$0] })
                     .navigationTitle("Ring")
                     .navigationBarTitleDisplayMode(.inline)
                     .modifier(RingMenu(sender: screens.syncLog, open: { navigation.ringPath = [$0] }))
@@ -155,6 +156,8 @@ private struct RootView: View {
             // LIVE-1: live is foreground only. LIVE-5: and on whenever the app is in front. GEST-2: motion runs on for a
             // few seconds behind a Shortcut it opened.
             screens.live.phaseChanged(active: phase == .active, background: phase == .background)
+            // HEALTH-1: a task of its own, which no sync waits for. It does nothing until the owner has connected.
+            if phase == .active { Task(priority: .utility) { [health = screens.health] in await health.cameToFront() } }
         }
         #if DEBUG
         .task { await fakes?.play(on: screens) { navigation = $0 } }
@@ -318,6 +321,7 @@ struct WizardView: View {
 struct StatusView: View {
     let model: StatusModel
     let sensors: SensorsModel
+    let health: HealthModel
     /// Pushes a page over this one: the Server screen (a line's "Open Server") or the wizard ("Set up ring").
     let open: (AppNavigation.RingPage) -> Void
     @State private var tick = 0
@@ -341,6 +345,7 @@ struct StatusView: View {
                         }
                     }
                     if !groups.showsSetup { SensorsCard(model: sensors) }
+                    HealthCard(model: health)
                     if !groups.server.isEmpty {
                         GlowCard {
                             Label { Text(verbatim: "Server").font(Theme.Typeface.label) } icon: { Image(systemName: "server.rack") }
@@ -454,6 +459,40 @@ struct SensorsCard: View {
                             .disabled(model.isAsking)
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// HEALTH-1: what is read from Apple Health and where it goes, with Connect or Stop sending. It shows no Health value.
+struct HealthCard: View {
+    let model: HealthModel
+    @StateObject private var redraw: Redraw
+
+    init(model: HealthModel) {
+        self.model = model
+        _redraw = StateObject(wrappedValue: Redraw(model.onChange))
+    }
+
+    var body: some View {
+        if let card = model.card {
+            GlowCard {
+                Label { Text(verbatim: "Apple Health").font(Theme.Typeface.label) } icon: { Image(systemName: "heart.text.square") }
+                    .foregroundStyle(Theme.Palette.text)
+                ForEach([card.what, card.lastSent].compactMap { $0 }, id: \.self) { line in
+                    Text(verbatim: line).font(.subheadline).foregroundStyle(Theme.Palette.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if let note = card.note {
+                    Text(verbatim: note).font(.subheadline).foregroundStyle(Theme.Palette.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if card.isBusy { ProgressView() }
+                if card.isConnected {
+                    Button("Stop sending") { model.stop() }.buttonStyle(.bordered)
+                } else {
+                    Button("Connect") { Task { await model.connect() } }.buttonStyle(.borderedProminent).disabled(card.isBusy)
                 }
             }
         }

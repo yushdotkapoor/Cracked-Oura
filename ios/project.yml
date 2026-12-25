@@ -10,7 +10,7 @@
 # (a test build for the phone: $(CRACKED_OURA_BUNDLE_ID).jtest). Not set here, or it would override that file.
 # The identifiers inside the app (the background task, Bluetooth restoration, Keychain labels, the
 # .ouraring type) are fixed names that do not follow the bundle id. The generated project and
-# App/Info.plist are not committed (ios/.gitignore).
+# App/Info.plist and App/OuraRing.entitlements are not committed (ios/.gitignore).
 #
 # A third scheme, "OuraRing (J test)", builds the probe-only J test build (target OuraRingJTest, below).
 #
@@ -80,7 +80,12 @@ targets:
         # the guard above lets the live id through, and they would install the app on that device.
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
         SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
-        # No entitlements: the default Keychain group, and per-file protection needs none.
+    # Written by XcodeGen at generate time, as Info.plist is. HealthKit only (HEALTH-1): with a Keychain group here, the
+    # app's default group could change and it would no longer find the ring's key. Per-file protection needs none.
+    entitlements:
+      path: App/OuraRing.entitlements
+      properties:
+        com.apple.developer.healthkit: true
     info:
       # Written by XcodeGen at generate time.
       path: App/Info.plist
@@ -96,6 +101,8 @@ targets:
         NSBluetoothAlwaysUsageDescription: Reads your ring's recorded data.
         NSLocalNetworkUsageDescription: Connects to your own server on your home network.
         NSFaceIDUsageDescription: Checks that it is you before your dashboard is shown.
+        # Apple's permission sheet shows it. No text for writing: the app asks for none.
+        NSHealthShareUsageDescription: Reads your daily steps and your workouts, and sends them to your own server.
         # ATS checks server trust again against the system's roots after the pinned delegate accepted it, and
         # refuses the server's private CA (-9802, then -1200); the host comes from the bundle at run time, so no
         # NSExceptionDomains entry can name it. The app holds the line itself: https only (ServerAddress.parse,

@@ -593,8 +593,11 @@ def test_rehearsal_reimport_and_kills_match_an_uninterrupted_run(tmp_path, serve
             assert changes(f"UPDATE {table} SET {column} = {column} + 1") == (False, False), (table, column)
 
         # Each column of each table: one value of one row changed changes that table's rows, which the digest
-        # hashes (all_rows has every table but SKIPPED_TABLES; ring_decode_error gets a row first, a run has none).
+        # hashes (all_rows has every table but SKIPPED_TABLES; the three that a run leaves empty get a row first).
         conn.execute("INSERT INTO ring_decode_error VALUES ((SELECT MIN(id) FROM ring_record), 1, 'probe')")
+        conn.execute("INSERT INTO health_steps VALUES ('2026-01-01', 1, 1)")
+        conn.execute("INSERT INTO health_workout VALUES ('w', '2026-01-01', '2026-01-01 08:00:00.000000', "
+                     "'2026-01-01 09:00:00.000000', 'running', 1, 1)")
         conn.commit()
         tables = [t for (t,) in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
         parts = [(t, c) for t in tables if t not in rr.SKIPPED_TABLES

@@ -219,6 +219,32 @@ class RingBattery(Base):
     ring_id: Mapped[Optional[int]] = mapped_column(Integer, nullable=True, default=None)  # as heart_rate
 
 
+# --- Apple Health (HEALTH-1) ---
+#
+# What the owner's phone read from Apple Health (health.py writes them, nothing else does). Tables of their own: no score,
+# insight or check reads them, and Oura's own steps and workouts are never overwritten.
+
+class HealthSteps(Base):
+    __tablename__ = "health_steps"
+
+    day: Mapped[date] = mapped_column(Date, primary_key=True)
+    # The whole day's count; null while only a part of the day was sent, whose count is so_far then.
+    steps: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    so_far: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+
+
+class HealthWorkout(Base):
+    __tablename__ = "health_workout"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)  # Apple Health's own id of the workout
+    day: Mapped[date] = mapped_column(Date, index=True)  # the local day it started on
+    start_time: Mapped[datetime] = mapped_column(DateTime)
+    end_time: Mapped[datetime] = mapped_column(DateTime)
+    activity: Mapped[str] = mapped_column(String)
+    calories: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    distance: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)  # metres
+
+
 # --- Metadata ---
 
 class RingConfiguration(Base):

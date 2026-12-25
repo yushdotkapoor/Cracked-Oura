@@ -15,6 +15,9 @@ The ring upload API, /api/ring/v1/ (design v3 A1 and A3).
                                            sync log (a31)
     9  POST /gesture-recordings            keep labelled motion      device token   1,048,576 bytes
                                            recordings (GEST-1)
+    10 POST /health                        replace a window of days  device token   524,288 bytes
+                                           of Apple Health's steps
+                                           and workouts (HEALTH-1)
 
 Rules for every route here:
 
@@ -46,6 +49,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response
 from starlette.requests import ClientDisconnect
 
+from backend.src import health
 from backend.src.api import auth
 from backend.src.ring import recordings, role, service, synclog, wire
 from backend.src.ring.errors import RingError, ring_error
@@ -57,7 +61,7 @@ MAX_BATCH_BYTES = wire.MAX_BODY_BYTES            # endpoint 1
 MAX_SMALL_BODY_BYTES = 4096                      # endpoints 3, 4, 5 and 7, and the reset report
 RATE_MAX_REQUESTS = 300                          # per device token ...
 RATE_WINDOW_S = 600                              # ... in any 10 minutes, then 429 `rate`
-SYNC_LOG_MAX_REQUESTS = 6                        # endpoints 8 and 9, each per device token ...
+SYNC_LOG_MAX_REQUESTS = 6                        # endpoints 8, 9 and 10, each per device token ...
 SYNC_LOG_WINDOW_S = 3600                         # ... in any hour, then 429 `rate`
 BYTE_BUDGET_PER_DAY = 256 * 1024 * 1024          # per device token and UTC day, then 429 `byte_budget`
 MIN_FREE_BYTES = 3 * 1024 ** 3                   # 507 `disk_low` below this on the data directory's volume
@@ -109,7 +113,7 @@ class Limits:
 
     def sync_log_refusal(self, device_id: str) -> Optional[int]:
         """The seconds to wait when 6 sync logs were sent in the last hour, else None. Counts nothing. The gesture
-        recordings have a count of their own, under `_recordings_key`."""
+        recordings and Apple Health have a count of their own, under `_recordings_key` and `_health_key`."""
         return self._wait(self._sync_logs.setdefault(device_id, deque()), _monotonic(),
                           SYNC_LOG_MAX_REQUESTS, SYNC_LOG_WINDOW_S)
 
@@ -396,6 +400,31 @@ async def store_gesture_recordings(request: Request) -> Response:
     limits.count_sync_log(_recordings_key(device_id))
     body = await _read_body(request, device_id, length, "bad_body")
     await asyncio.to_thread(recordings.store, device_id, body)
+    return Response(status_code=204)
+
+
+def _health_key(device_id: str) -> str:
+    return device_id + " health"
+
+
+@router.post("/health")
+@_guarded
+async def store_health(request: Request) -> Response:
+    device_id = _device_only(request)
+    if not synclog.may_store(device_id):  # as for the sync log
+        raise RingError(401, "bad_token")
+    length = _declared_length(request, health.MAX_BYTES)
+    retry_after = limits.sync_log_refusal(_health_key(device_id))
+    if retry_after is not None:
+        raise RingError(429, "rate", retry_after)
+    retry_after = limits.bytes_refusal(device_id, length)
+    if retry_after is not None:
+        raise RingError(429, "byte_budget", retry_after)
+    if _free_bytes() < MIN_FREE_BYTES:
+        raise RingError(507, "disk_low")
+    limits.count_sync_log(_health_key(device_id))
+    body = await _read_body(request, device_id, length, "bad_body")
+    await asyncio.to_thread(health.store, body)
     return Response(status_code=204)
 
 

@@ -510,7 +510,7 @@ def test_the_largest_night_fits(owner, monkeypatch):
     base = {"id": "x", "value": NUMBER, "baseline": NUMBER, "low": NUMBER, "high": NUMBER, "status": "above",
             "good": True}
     monkeypatch.setattr(app_detail, "_baselines", lambda day, ids: {mid: {**base, "id": mid} for mid in ids})
-    monkeypatch.setattr(insights, "baseline_series", lambda mid, s, e: {"points": [
+    monkeypatch.setattr(insights, "baseline_series", lambda mid, s, e, allow_own=False: {"points": [
         {"t": s, "v": NUMBER, "baseline": NUMBER, "low": NUMBER, "high": NUMBER}] * 30})
     res = owner.get(V1 + "/night/latest")
     assert res.status_code == 200 and len(res.content) <= MAX_BYTES, len(res.content)
@@ -551,12 +551,13 @@ def test_the_largest_metric_fits(monkeypatch):
 def test_the_largest_metrics_list_fits(monkeypatch):
     monkeypatch.setattr(data_api, "metrics_overview", lambda: {
         "categories": data_api.CATEGORIES, "data_range": {"first": "2026-01-01", "last": MIXED_RING_DAY}})
-    monkeypatch.setattr(insights, "baseline_series", lambda mid, s, e: {"points": [{"t": s, "v": NUMBER}]})
+    monkeypatch.setattr(insights, "baseline_series", lambda mid, s, e, allow_own=False: {
+        "points": [{"t": s, "v": NUMBER}]})
     monkeypatch.setattr(app_detail, "_baselines", lambda day, ids: {mid: {
         "id": mid, "value": NUMBER, "baseline": NUMBER, "low": NUMBER, "high": NUMBER, "status": "above",
         "good": True} for mid in ids})
     body = app_detail.metrics()
-    assert sum(len(g["metrics"]) for g in body["groups"]) == len(SHARED)  # the own scores are not listed
+    assert sum(len(g["metrics"]) for g in body["groups"]) == len(SHARED) + 1  # Apple Health's steps; no own score
     assert len(JSONResponse(body).body) <= MAX_BYTES
 
 
@@ -629,7 +630,7 @@ def _nap_night(monkeypatch):
         "day": MIXED_RING_DAY, "prev_day": None, "next_day": None, "sessions": [session(0, False), session(1, True)]})
     base = {"value": 1.0, "baseline": 1.0, "low": 0.5, "high": 1.5, "status": "within", "good": None}
     monkeypatch.setattr(app_detail, "_baselines", lambda day, ids: {mid: {**base, "id": mid} for mid in ids})
-    monkeypatch.setattr(insights, "baseline_series", lambda mid, s, e: {"points": [
+    monkeypatch.setattr(insights, "baseline_series", lambda mid, s, e, allow_own=False: {"points": [
         {"t": s, "v": 1.0, "baseline": 1.0, "low": 0.5, "high": 1.5}] * 30})
 
 

@@ -765,6 +765,14 @@ public struct ServerClient: ServerAPI {
                    timeoutSeconds: Self.uploadTimeoutSeconds, maxAnswerBytes: Self.smallAnswerBytes) { _ in () }
     }
 
+    // MARK: Endpoint 10
+
+    /// `POST /health` (HEALTH-1): a window of Apple Health's steps and workouts. Its answer changes nothing about the uploads.
+    func sendHealth(_ body: [UInt8]) async -> ServerCallResult<Void> {
+        await call("POST", "/health", body: body, expect: 204,
+                   timeoutSeconds: Self.uploadTimeoutSeconds, maxAnswerBytes: Self.smallAnswerBytes) { _ in () }
+    }
+
     // MARK: Plumbing
 
     static let refusedLocally = ServerError(status: nil, code: badArgument, retryAfter: nil)

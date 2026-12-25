@@ -3,7 +3,7 @@ Release 2 of the phone app, built on the server (api/app_routes.py): the Sleep t
 metric-detail screen. The wording, formats and value kinds are app_view's (Today), so every screen reads alike.
 
     night(day, session)   GET /night/{day|latest}?session=N
-    metric(id, end, days) GET /metric/{id}?end=YYYY-MM-DD&days=30|90|365 (an own score's id too, while shown)
+    metric(id, end, days) GET /metric/{id}?end=YYYY-MM-DD&days=30|90|365 (health.steps too, and an own score's while shown)
     week(week_end)        GET /week?week_end=YYYY-MM-DD
     metrics()             GET /metrics
 
@@ -34,13 +34,13 @@ import math
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from backend.src import app_view, data_api, insights
+from backend.src import app_view, data_api, health, insights
 from backend.src.app_view import (CONTRACT, EVENT_NOTES, EVENT_TITLES, MAX_ITEMS, MAX_LABEL, MAX_POINTS,
                                   MAX_SENTENCE, _clip, _finite, _info, _item, clock_from_local,
                                   describe_vs_usual, diff_from_usual, format_metric_text, format_range,
                                   value_kind, vs_usual)
 from backend.src.insights.data import snapshot
-from backend.src.metric_catalog import CATALOG, SHARED
+from backend.src.metric_catalog import CATALOG, HEALTH_STEPS, SHARED
 
 METRIC_DAYS = (30, 90, 365)
 SCHEDULE_DAYS = 30
@@ -111,7 +111,8 @@ def daily_series(mid: str, start: date, end: date, points: Optional[List[dict]] 
 
 
 def _baselines(day: str, ids) -> Dict[str, dict]:
-    return {b["id"]: b for b in insights.baselines(day, list(ids))["metrics"]}
+    # allow_own: every caller names its ids itself, and Apple Health's steps are one of them.
+    return {b["id"]: b for b in insights.baselines(day, list(ids), allow_own=True)["metrics"]}
 
 
 # --- /night ------------------------------------------------------------------------------------------
@@ -306,6 +307,13 @@ def metric(mid: str, end: str, days: int) -> dict:
         note, sentence = app_view.partly_covered(data_api.get_day(end_d.isoformat()))
         if note:
             current.update(note=note, sentence=sentence)
+    if mid == HEALTH_STEPS:
+        so_far = health.so_far(end_d) if b["value"] is None else None
+        if so_far is not None:
+            current = {**usual_item(mid, m.label, so_far, None, app_view.SO_FAR_NOTE),
+                       "sentence": app_view.SO_FAR_SENTENCE}
+        elif b["value"] is not None:
+            current["note"] = app_view.HEALTH_NOTE
     values = [p["v"] for p in points]
     if mid == "own.active_calories":  # a day with few hours of data is no worst day (the usual range's own mask)
         snap = snapshot()
@@ -369,16 +377,18 @@ def week(week_end: str) -> dict:
 # --- /metrics ----------------------------------------------------------------------------------------
 
 def metrics() -> dict:
-    """Every catalogue metric with a value in the year to the last data day, grouped, with its latest value."""
+    """Every catalogue metric, and Apple Health's steps, with a value in the year to the last data day, grouped, with
+    its latest value."""
     overview = data_api.metrics_overview()
     if overview["data_range"] is None:
         raise data_api.NotFound("No data yet.")
     last = overview["data_range"]["last"]
     end = date.fromisoformat(last)
     start = end - timedelta(days=METRICS_WINDOW_DAYS - 1)
+    listed = {**SHARED, HEALTH_STEPS: CATALOG[HEALTH_STEPS]}
     latest: Dict[str, str] = {}
-    for mid in SHARED:
-        points = insights.baseline_series(mid, start.isoformat(), last)["points"]
+    for mid in listed:
+        points = insights.baseline_series(mid, start.isoformat(), last, allow_own=True)["points"]
         day = next((p["t"] for p in reversed(points) if p["v"] is not None), None)
         if day is not None:
             latest[mid] = day
@@ -388,7 +398,7 @@ def metrics() -> dict:
     groups = []
     for category in overview["categories"]:
         items = []
-        for mid, m in SHARED.items():
+        for mid, m in listed.items():
             if m.category != category or mid not in latest:
                 continue
             b = by_day[latest[mid]][mid]

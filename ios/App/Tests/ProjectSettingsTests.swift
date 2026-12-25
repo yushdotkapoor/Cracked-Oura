@@ -41,6 +41,7 @@ final class ProjectSettingsTests: XCTestCase {
             "NSBluetoothAlwaysUsageDescription: Reads your ring's recorded data.",
             "NSLocalNetworkUsageDescription: Connects to your own server on your home network.",
             "NSFaceIDUsageDescription: Checks that it is you before your dashboard is shown.",
+            "NSHealthShareUsageDescription: Reads your daily steps and your workouts, and sends them to your own server.",
             "- bluetooth-central",
             "- fetch",
             "- org.crackedoura.ring.refresh",
@@ -155,9 +156,16 @@ final class ProjectSettingsTests: XCTestCase {
 
     func testNothingTheDesignForbids() throws {
         let lines = try projectLines()
-        // The team lives in the untracked Local.xcconfig; there are no entitlements; only two background modes.
+        // The team lives in the untracked Local.xcconfig; only two background modes. One entitlement, on the app alone:
+        // HealthKit (HEALTH-1). With a Keychain group the app's default group could change, and the ring's key be lost.
         XCTAssertFalse(lines.contains { $0.hasPrefix("DEVELOPMENT_TEAM") })
-        XCTAssertFalse(lines.contains { $0.lowercased().contains("entitlements:") })
+        let at = try XCTUnwrap(lines.firstIndex(of: "entitlements:"))
+        XCTAssertEqual(Array(lines[at...].prefix(5)),
+                       ["entitlements:", "path: App/OuraRing.entitlements", "properties:", "com.apple.developer.healthkit: true", "info:"])
+        XCTAssertLessThan(at, try XCTUnwrap(lines.firstIndex(of: "OuraRingJTest:")))
+        XCTAssertEqual(lines.filter { $0.lowercased().contains("entitlements") }.count, 2)
+        XCTAssertEqual(lines.filter { $0.lowercased().contains("healthkit") }, ["com.apple.developer.healthkit: true"], "no background delivery")
+        XCTAssertFalse(lines.contains { $0.contains("NSHealthUpdateUsageDescription") }, "the app writes nothing to Health")
         XCTAssertFalse(lines.contains { $0.contains("keychain-access-groups") })
         XCTAssertFalse(lines.contains { $0.contains("CODE_SIGN_IDENTITY") || $0.contains("PROVISIONING_PROFILE") })
         let modes = ["- audio", "- location", "- voip", "- remote-notification", "- processing",
@@ -174,7 +182,8 @@ final class ProjectSettingsTests: XCTestCase {
         let targets = try XCTUnwrap(raw.firstIndex(of: "targets:"))
         let app = try XCTUnwrap(raw[targets...].firstIndex(of: "  OuraRing:"))
         let end = try XCTUnwrap(raw[app...].firstIndex(of: "  OuraRingJTest:"))
-        let properties = try XCTUnwrap(raw[app ..< end].firstIndex(of: "      properties:"))
+        let info = try XCTUnwrap(raw[app ..< end].firstIndex(of: "    info:"))   // the entitlements have properties too
+        let properties = try XCTUnwrap(raw[info ..< end].firstIndex(of: "      properties:"))
         let keys = raw[(properties + 1) ..< end].prefix { indent($0) > 6 }
         let ats = try XCTUnwrap(keys.firstIndex(of: "        NSAppTransportSecurity:"),
                                 "the app's info properties lack NSAppTransportSecurity")
@@ -192,7 +201,8 @@ final class ProjectSettingsTests: XCTestCase {
         let targets = try XCTUnwrap(raw.firstIndex(of: "targets:"))
         let app = try XCTUnwrap(raw[targets...].firstIndex(of: "  OuraRing:"))
         let end = try XCTUnwrap(raw[app...].firstIndex(of: "  OuraRingJTest:"))
-        let properties = try XCTUnwrap(raw[app ..< end].firstIndex(of: "      properties:"))
+        let info = try XCTUnwrap(raw[app ..< end].firstIndex(of: "    info:"))   // the entitlements have properties too
+        let properties = try XCTUnwrap(raw[info ..< end].firstIndex(of: "      properties:"))
         let types = try XCTUnwrap(raw[properties ..< end].firstIndex(of: "        CFBundleURLTypes:"))
         XCTAssertEqual(Array(raw[types ..< types + 4]), [
             "        CFBundleURLTypes:",
@@ -212,7 +222,8 @@ final class ProjectSettingsTests: XCTestCase {
         let targets = try XCTUnwrap(raw.firstIndex(of: "targets:"))
         let app = try XCTUnwrap(raw[targets...].firstIndex(of: "  OuraRing:"))
         let end = try XCTUnwrap(raw[app...].firstIndex(of: "  OuraRingJTest:"))
-        let properties = try XCTUnwrap(raw[app ..< end].firstIndex(of: "      properties:"))
+        let info = try XCTUnwrap(raw[app ..< end].firstIndex(of: "    info:"))   // the entitlements have properties too
+        let properties = try XCTUnwrap(raw[info ..< end].firstIndex(of: "      properties:"))
         XCTAssertTrue(raw[properties ..< end].contains("        UIUserInterfaceStyle: Dark"))
         XCTAssertEqual(raw.filter { $0.contains("UIUserInterfaceStyle") }.count, 1, "the app only")
     }

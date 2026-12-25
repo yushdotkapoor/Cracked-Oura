@@ -31,7 +31,12 @@ final class LiveMemoryFiles: FileStore, @unchecked Sendable {
             files[from] = nil
         }
     }
-    func remove(_ path: String) throws { lock.withLock { files[path] = nil } }
+    /// Runs just after a removal.
+    var removed: (() -> Void)?
+    func remove(_ path: String) throws {
+        lock.withLock { files[path] = nil }
+        removed?()
+    }
     func list(_ directory: String) throws -> [String] {
         lock.withLock { files.keys.filter { $0.hasPrefix(directory + "/") }.map { String($0.dropFirst(directory.count + 1)) } }
     }

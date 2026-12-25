@@ -1569,7 +1569,7 @@ def test_main_takes_the_server_lock_before_uvicorn_starts(api, monkeypatch):
 def test_the_ring_routes_declare_no_model(api):
     """No ring route takes a body or parameter model, so FastAPI cannot answer 422 with the input in it."""
     ring_paths = list(ring_routes.router.routes)
-    assert len(ring_paths) == 12 and all(route.path.startswith(BASE) for route in ring_paths)
+    assert len(ring_paths) == 13 and all(route.path.startswith(BASE) for route in ring_paths)
     for route in ring_paths:
         assert route.body_field is None
         assert not route.dependant.query_params and not route.dependant.path_params
