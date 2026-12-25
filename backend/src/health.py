@@ -91,6 +91,7 @@ def parse(body: bytes, today: date) -> Window:
         _need(isinstance(data, dict) and {"v", "first", "last"} < set(data)
               and set(data) <= {"v", "first", "last", "steps", "workouts"} and _is_int(data["v"], VERSION, VERSION))
         first, last = _day(data["first"]), _day(data["last"])
+        _need(first.year >= 1000)  # db.sql_datetime writes no earlier year
         _need(0 <= (last - first).days < MAX_DAYS and last <= today + timedelta(days=1))
         steps = workouts = None
         if "steps" in data:

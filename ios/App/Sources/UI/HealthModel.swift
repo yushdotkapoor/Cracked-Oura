@@ -137,8 +137,9 @@ public final class HealthModel: @unchecked Sendable {
     /// Stops at once: a send under way does not go out, or no longer counts.
     public func stop() {
         do {
-            if try files.read(Self.path) != nil { try files.remove(Self.path) }
-            lock.withLock {
+            // One step: a send that ends between the removal and the count would write the file again.
+            try lock.withLock {
+                if try files.read(Self.path) != nil { try files.remove(Self.path) }
                 stops += 1
                 triedMs = nil
                 note = Self.stoppedText

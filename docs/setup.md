@@ -1510,6 +1510,9 @@ the last 14 each time you open it, at most every 15 minutes. It reads nothing in
 reading was refused: Health then returns nothing, and the card says so. To look, open the Health app, tap your picture, then
 **Apps**, then **Cracked Oura**.
 
+If you switch off only **Workouts** there and leave **Steps** on, the next send clears the workouts of the days it covers
+(normally the last 14) on the server: to the app this looks the same as workouts you deleted. Older ones stay.
+
 **Stop sending** on the same card stops it on the phone. What was sent stays on the server until you delete it there (it
 says how much there is and asks first):
 

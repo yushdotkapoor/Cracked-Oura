@@ -37,7 +37,8 @@ final class HealthKitReader: HealthReading {
             return try await query.result(for: store).map { workout in
                 HealthWorkout(id: workout.uuid, type: workout.workoutActivityType.rawValue, start: workout.startDate, end: workout.endDate,
                               zone: (workout.metadata?[HKMetadataKeyTimeZone] as? String).flatMap { TimeZone(identifier: $0) },
-                              // The workout's own totals: they need no permission for energy or distance.
+                              // The workout's own totals. Unconfirmed: whether iOS gives them when only steps and workouts may
+                              // be read. If it withholds them they are nil, and the workout is sent without them.
                               kilocalories: workout.totalEnergyBurned?.doubleValue(for: .kilocalorie()),
                               metres: workout.totalDistance?.doubleValue(for: .meter()))
             }

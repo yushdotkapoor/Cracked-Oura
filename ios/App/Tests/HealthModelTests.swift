@@ -223,6 +223,29 @@ final class HealthModelTests: XCTestCase {
         XCTAssertEqual(try w.files.read(HealthModel.path), nil, "the finished send wrote no time")
     }
 
+    /// The server's answer lands just after Stop removed the file: the send must not write it again.
+    func testAnAnswerInTheMiddleOfAStopDoesNotReconnect() async throws {
+        let w = World()
+        w.walk("2026-12-23T10:00:00Z", 100)
+        let answer = LiveCollected<CheckedContinuation<Void, Never>>()
+        let model = HealthModel(reader: w.health, files: w.files, clock: w.clock, log: w.log, send: { _ in
+            await withCheckedContinuation { answer.add($0) }
+            return nil
+        })
+        let connecting = Task { await model.connect() }
+        await waitUntil("the send waits for its answer") { answer.items.count == 1 }
+        w.files.removed = { [files = w.files] in
+            answer.items[0].resume()
+            // Time for the send to end, were it free to.
+            for _ in 0 ..< 100 where (try? files.read(HealthModel.path)) == .some(nil) { usleep(5000) }
+        }
+        model.stop()
+        await connecting.value
+        XCTAssertEqual(model.card?.isConnected, false)
+        XCTAssertEqual(model.card?.note, HealthModel.stoppedText)
+        XCTAssertEqual(try w.files.read(HealthModel.path), nil)
+    }
+
     // MARK: The days
 
     func testTheFirstSendIs90DaysAndLaterOnesTheLast14() async throws {
@@ -277,6 +300,15 @@ final class HealthModelTests: XCTestCase {
         w.clock.set(Self.ms("2026-12-24T15:00:00Z"))
         await w.model.cameToFront()
         XCTAssertEqual(try w.last().last, "2026-12-25")
+    }
+
+    /// It starts on the evening before the phone's first day, which is that day's morning where it was recorded.
+    func testAWorkoutOnTheFirstDayOfItsOwnZone() async throws {
+        let w = World()
+        w.health.trained = [Self.workout(1, "2026-09-25T20:00:00Z", zone: "Asia/Tokyo")]
+        await w.model.connect()
+        XCTAssertEqual(try w.last().first, "2026-09-26")
+        XCTAssertEqual(try w.last().workouts?.map(\.start), ["2026-09-26T05:00:00"])
     }
 
     func testCorrectedAndDeletedEntriesFollow() async throws {

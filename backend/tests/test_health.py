@@ -24,6 +24,7 @@ from conftest import _empty_data_tables
 from test_backup_data import DB_NAME, _restore, keys, scratch
 from test_ring_api import BASE, CERT, OTHER_CERT, api, assert_error, session_client
 from test_ring_cli import run
+from test_ring_diagnostics import LINE
 
 FIXTURES = (api, keys, scratch)  # pytest finds the fixtures by their names in this module
 URL = f"{BASE}/health"
@@ -119,6 +120,7 @@ def test_the_limits_answer_as_the_sync_log_s_do_and_count_on_their_own(api, monk
     res = client.post(URL, content=body)
     assert_error(res, 429, "rate")
     assert int(res.headers["Retry-After"]) > 0
+    assert client.post(f"{BASE}/diagnostics", content=LINE).status_code == 204  # the sync log has six of its own
     assert client.get(f"{BASE}/status").status_code == 200  # the ring's own requests are not held up
     ring_routes.limits.reset()
     monkeypatch.setattr(ring_routes, "_free_bytes", lambda: 0)
@@ -151,6 +153,7 @@ BAD = {
     "a day as a number": window(first=20261210, steps=[]), "a short day": window(first="2026-1-10", steps=[]),
     "a basic day": window(first="2026W501", steps=[]), "a week day": window(first="2026-W50-1", steps=[]),
     "no such day": window(first="2026-02-30", last="2026-03-02", steps=[]),
+    "a year before 1000": window("0999-12-10", "0999-12-12", workouts=[workout(start="0999-12-11T18:00:00")]),
     "last before first": window(LAST, FIRST, steps=[]),
     "too many days": window("2026-09-10", steps=[]),
     "a day in the future": window("2026-12-24", (date.today() + timedelta(days=2)).isoformat(), steps=[]),
